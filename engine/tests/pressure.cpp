@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <utility>
 using namespace physika;
 using namespace gpu;
 using namespace core;
@@ -13,11 +14,15 @@ static_assert(physika::pressure::Solver::tile_limit(128ull << 20) == 16384);
 static_assert(physika::pressure::Solver::tile_limit(256ull << 20) == 32768);
 static_assert(physika::pressure::Solver::tile_limit(512ull << 20) >= 58254);
 
-int main(int argc, char **argv) try {
+int test(int argc, char **argv, Field &projected, bool narrow) {
   auto device = gpu::open();
   if (device->limits().bindings < pressure::Solver::bindings_count)
     return 77;
-  device->warm_group(pressure::Solver::kernels());
+  auto kernels = pressure::Solver::kernels();
+  if (narrow)
+    for (auto &kernel : kernels)
+      if (kernel.entry == "pressure_coarse") kernel.threads[0] = 128;
+  device->warm_group(kernels);
   std::vector<Key> keys{{-8, 0, 0}, {0, 0, 0}};
   Field aperture(3456), rhs(1024), wall(3456), mac(3456);
   bool scale = argc == 2 && std::string(argv[1]) == "--scale";
@@ -114,6 +119,18 @@ int main(int argc, char **argv) try {
             }};
   Value ready = 0;
   pressure::Solver solver{*device};
+  // A stale active count must fail before any graph work gets recorded.
+  for (uint64_t count : {uint64_t(n) + 1, (uint64_t(1) << 32) + n}) {
+    auto invalid = grid;
+    invalid.directory.keys.capacity = count;
+    try {
+      solver.solve(step, invalid, 1.f / 24, 1.2f);
+      return 8;
+    } catch (const Error &e) {
+      if (e.code != "pressure.capacity" || !chunks.empty() || solver.cache)
+        throw;
+    }
+  }
   auto flush = [&] {
     ready = device->executor().run(chunks, ready, 0, {}).signal;
     device->wait(ready);
@@ -159,6 +176,7 @@ int main(int argc, char **argv) try {
     if (!pass && (argc == 1 || box)) {
       // A truncated solve must not publish just because the command
       // list ended. Keep its result out of the subsequent replay.
+      if (box) projected.assign(u, u + mac.size());
       Field saved(u,u+mac.size());
       std::memcpy(u,mac.data(),mac.size()*4);
       pressure::Solver shortSolve{*device};
@@ -230,6 +248,49 @@ int main(int argc, char **argv) try {
         return 4;
     }
   }
+  // Link every retained row to itself, one structure at a time. Each
+  // bounded walk must stop and the host must refuse the solve by name.
+  auto corrupt = [&](const pressure::Solver &built, unsigned binding) {
+    auto page = built.pages().at(binding);
+    auto src = device->allocate({page.bytes, Memory::upload});
+    auto words = static_cast<uint32_t *>(src->mapped());
+    for (uint32_t k = 0; k < page.bytes / 4; ++k)
+      words[k] = k;
+    chunks.push_back({"corrupt", 1, {Copy{src->view(), page}, Barrier{}}});
+    flush();
+    storage.push_back(std::move(src));
+  };
+  auto run = [&](pressure::Solver &s) {
+    std::copy(mac.begin(), mac.end(), static_cast<float *>(views.at("mac").mapped[0]));
+    s.solve(step, grid, 1.f / 24, 1.2f);
+    s.measure();
+    flush();
+  };
+  auto refused = [&](const pressure::Solver &s, const char *walk) {
+    try {
+      s.check();
+    } catch (const Error &e) {
+      std::cout << e.what() << std::endl;
+      return e.code == "pressure.graph" && std::string(e.what()).find(walk) != std::string::npos;
+    }
+    return false;
+  };
+  if (box) {
+    // The box's shared level can require a strided restriction on
+    // either backend. Check the specific coarse walk at full width.
+    const char *walk = device->group_width("pressure_coarse") == 1024
+                           ? "pressure_coarse restriction child list"
+                           : "restriction child list";
+    pressure::Solver built{*device};
+    run(built);
+    built.check();
+    corrupt(built, 4);
+    pressure::Solver next{*device};
+    next.workspace = built.retain();
+    run(next);
+    if (!refused(next, walk))
+      return 11;
+  }
   if (argc == 1) {
     auto field = [&](const char *name) {
       return static_cast<float *>(views.at(name).mapped[0]);
@@ -264,8 +325,49 @@ int main(int argc, char **argv) try {
     if (solver.report().relative_l2 != 0 ||
         !std::equal(previous.begin(), previous.end(), u))
       return 5;
+
+    // Restore the sealed room so its room lists exist.
+    std::copy(aperture.begin(), aperture.end(), field("aperture"));
+    std::copy(rhs.begin(), rhs.end(), field("expansion"));
+    // A retained hierarchy feeds the next tick's cycle: room lists (23)
+    // and child links (4).
+    for (auto [binding, walk] : {std::pair{23u, "pressure_cycle room sum"},
+                                 std::pair{4u, "restriction child list"}}) {
+      pressure::Solver built{*device};
+      run(built);
+      built.check();
+      corrupt(built, binding);
+      pressure::Solver next{*device};
+      next.workspace = built.retain();
+      run(next);
+      if (!refused(next, walk))
+        return 9;
+    }
+    // A second solve in the same tick re-aggregates from its child links.
+    pressure::Solver same{*device};
+    run(same);
+    corrupt(same, 4);
+    run(same);
+    if (!refused(same, "pressure_graph aggregate child list"))
+      return 10;
   }
   return 0;
+}
+
+int main(int argc, char **argv) try {
+  Field full, narrow;
+  int result = test(argc, argv, full, false);
+#ifdef __APPLE__
+  // Exercise the same Metal shader with fewer lanes than shared rows,
+  // even on Macs where validation leaves the pipeline limit unchanged.
+  if (!result && !full.empty()) {
+    result = test(argc, argv, narrow, true);
+    if (!result && (full.size() != narrow.size() ||
+                    std::memcmp(full.data(), narrow.data(), full.size() * sizeof(float))))
+      return 12;
+  }
+#endif
+  return result;
 } catch (const Error &e) {
   std::cerr << e.what() << std::endl;
   return e.code == "gpu.absent" ? 77 : 1;

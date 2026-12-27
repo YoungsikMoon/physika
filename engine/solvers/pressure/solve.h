@@ -41,6 +41,11 @@ struct Solver {
   gpu::Page compatible_rhs() const;
   void measure(gpu::Page prior_status={});
   Report report() const;
+  // Device pages of the current hierarchy in kernel binding order, e.g.
+  // directory words (3), child links (4) and room lists (23).
+  const gpu::Pages &pages() const;
+  // Throws pressure.graph if any measured solve tripped a bounded walk.
+  void check() const;
   bool complete() const;
   std::shared_ptr<Workspace> retain() const;
 };

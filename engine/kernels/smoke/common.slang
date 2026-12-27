@@ -2,7 +2,13 @@
 #include "params.slang"
 [[vk::binding(1,0)]] StructuredBuffer<int> keys;
 [[vk::binding(2,0)]] StructuredBuffer<uint2> lookup;
+// Transport sweeps bind their shared status here. Only a correction sweep
+// writes it, to report a ray fault (word 6) for the next schedule step.
+#ifdef SMOKE_STATUS_WRITABLE
+[[vk::binding(3,0)]] RWStructuredBuffer<uint> size;
+#else
 [[vk::binding(3,0)]] StructuredBuffer<uint> size;
+#endif
 
 // Pages end between complete tiles. Match the 256 MiB range
 // in the host layout. Keep individual bindings for Metal and Vulkan.
@@ -34,6 +40,19 @@ struct WritableField<let stride : int> {
         }
     }
 }
+// A monotone ray visits a tile only once, crossing at most seven
+// internal planes per axis before leaving it. Both directory and sweep
+// bindings carry the same mask, with at least two slots per active tile.
+// A ray that exhausts this bound stops and reports RAY_FAULT, a status
+// bit of its kernel; the host refuses the step (smoke.trace).
+uint raySteps() { return 1u + 22u*((size[1]+1u)/2u); }
+// Ray fault bits of the tick status word, read back as smoke "active".
+static const uint rayFaultPredict=16, rayFaultCorrect=32, rayFaultEmit=64, rayFaultOutlet=128;
+#ifdef PHYSIKA_CPP
+#define RAY_FAULT_OR(word,bit) do { word|=(bit); } while(false)
+#else
+#define RAY_FAULT_OR(word,bit) InterlockedOr(word,bit)
+#endif
 uint locate(int3 x) {
     uint r=tile_row(tile_origin(x),keys,lookup,size[1]);
     return r==none ? none : r*512+cell(x);

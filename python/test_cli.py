@@ -44,6 +44,43 @@ class TestCLI(unittest.TestCase):
             raise AssertionError(result)
         return result
 
+    def curtain(self, name='Curtain'):
+        path = self.root / "curtain.blend"
+        subprocess.run([self.info["blender"], "-b", "--factory-startup", "--python-exit-code", "1",
+                        "--python-expr", "import bpy; bpy.ops.mesh.primitive_plane_add(); "
+                        f"obj=bpy.context.object; obj.name={name!r}; "
+                        "obj.modifiers.new('Cloth','CLOTH').point_cache.frame_end=3; "
+                        f"bpy.ops.wm.save_as_mainfile(filepath={str(path)!r})"], env=self.env, check=True)
+        return path
+
+    def test_cloth_only(self):
+        scene = self.curtain()
+        result = self.cli("bake", scene, success=False)
+        self.assertIn("--cloth Curtain", result["fix"])
+        for name in ("Hero Curtain", "-Curtain"):
+            result = self.cli("bake", self.curtain(name), success=False)
+            self.assertIn('--cloth="' + name + '"', result["fix"])
+
+        special = "Curtain $HOME"
+        result = self.cli("bake", self.curtain(special), success=False)
+        self.assertIn("--cloth", result["fix"])
+        self.assertIn(special, result["fix"])
+        self.assertNotIn('--cloth="', result["fix"])
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix directory permissions")
+    def test_readonly_destination(self):
+        scene = self.curtain()
+        folder = self.root / "read only"
+        folder.mkdir(mode=0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        if os.access(folder, os.W_OK):
+            self.skipTest("running with write access")
+        for args in [(scene, "--cloth", "Curtain"), (self.root / "dominoes-1k.blend",)]:
+            with self.subTest(args=args):
+                result = self.cli("bake", *args, "-o", folder / "out.blend", success=False)
+                self.assertIn("-o", result["fix"])
+                self.assertIn("writable", result["fix"])
+
     def test_missing_cloth(self):
         scene = self.root / "dominoes-1k.blend"
         target = self.root / "missing-cloth.blend"
@@ -135,7 +172,7 @@ assert not s.rigidbody_world.point_cache.is_baked
 for call, code in [(lambda: v.smoke(wall, voxl=.2), "smoke.unknown_key"),
                    (lambda: v.smoke([], amount=1), "smoke.bad_target"),
                    (lambda: v.smoke(wall, voxel=0), "smoke.unsupported"),
-                   (lambda: v.cloth(wall, wind_x=101), "cloth.unsupported")]:
+                   (lambda: v.cloth(wall, "paper"), "cloth.unsupported")]:
     try:
         call()
         raise AssertionError(code)

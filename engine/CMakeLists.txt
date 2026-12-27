@@ -61,7 +61,12 @@ set(JPH_USE_MTL OFF CACHE BOOL "" FORCE)
 set(JPH_USE_CPU_COMPUTE OFF CACHE BOOL "" FORCE)
 set(GENERATE_DEBUG_SYMBOLS OFF CACHE BOOL "" FORCE)
 set(INTERPROCEDURAL_OPTIMIZATION ON CACHE BOOL "" FORCE)
-# Portable builds: no AVX2/FMA assumptions on x64 (Jolt still uses SSE4.2).
+# Keep Linux source builds (including the performance guard) on the
+# manylinux x86-64 baseline, even with a warm Jolt cache.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(USE_SSE4_1 OFF CACHE BOOL "" FORCE)
+  set(USE_SSE4_2 OFF CACHE BOOL "" FORCE)
+endif()
 set(USE_AVX OFF CACHE BOOL "" FORCE)
 set(USE_AVX2 OFF CACHE BOOL "" FORCE)
 set(USE_FMADD OFF CACHE BOOL "" FORCE)
@@ -776,9 +781,16 @@ void PhysicsSystem::JobFinalizeIslands"
   "JPH_NAMESPACE_BEGIN" "JPH_NAMESPACE_BEGIN
 extern thread_local const Body *physika_cast;
 static thread_local Vec3 physika_ccd_impulse;
+void physika_large_turn(ContactListener *, const Body &);
 bool physika_balanced(ContactListener *, const Body &, Vec3, float, const PhysicsSettings &);
 void physika_candidate(ContactListener *, const Body &, SubShapeID);
 void physika_resolved(ContactListener *, const Body &, const Body &, SubShapeID, Vec3, Vec3, Vec3, Vec3, float, Vec3, Vec3, float);"
+  # Record aliased turns after velocity constraints, before CCD can change spin.
+  "body.AddRotationStep(body.GetAngularVelocity() * delta_time);"
+  "Vec3 rotation_step = body.GetAngularVelocity() * delta_time;
+   if (rotation_step.LengthSq() > Square(0.5f * JPH_PI))
+       physika_large_turn(GetContactListener(), body);
+   body.AddRotationStep(rotation_step);"
   "${candidate}" "{ physika_cast = &body;
     physika_candidate(GetContactListener(), body, manifold.mSubShapeID1);
     ${candidate} physika_cast = nullptr; }"
@@ -1042,9 +1054,27 @@ add_executable(test_world tests/world.cpp)
 target_link_libraries(test_world PRIVATE world)
 add_test(NAME world COMMAND test_world WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests/break.vsim")
 
-add_executable(physika_engine physika_engine.cpp export/vdb.cpp third_party/lz4.c)
-target_include_directories(physika_engine PRIVATE third_party)
-target_link_libraries(physika_engine PRIVATE physika_capi world vsim_json)
+# Blender 5.2 native point-cache channels (BSD-licensed Zstandard).
+set(zstd_url "https://codeload.github.com/facebook/zstd/tar.gz/f8745da6ff1ad1e7bab384bd1f9d742439278e99")
+if(DEFINED ENV{PHYSIKA_DEPS})
+  set(zstd_url "$ENV{PHYSIKA_DEPS}/f8745da6ff1ad1e7bab384bd1f9d742439278e99.tar.gz")
+endif()
+FetchContent_Declare(zstd URL "${zstd_url}"
+  URL_HASH SHA256=4b0bd1f0cfb25e61b9103c35f27395530ff5b4c0d2513a00fd745849e85ea52c
+  SOURCE_SUBDIR build/cmake)
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "")
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "")
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "")
+FetchContent_MakeAvailable(zstd)
+physika_embed(particle_code kernels/particles/step.slang particle_step physika_engine)
+physika_kernel(particle_cpp kernels/particles/step.slang particle_step cpp)
+physika_embed(pose_code kernels/particles/prescribe.slang particle_prescribe physika_engine)
+physika_kernel(pose_cpp kernels/particles/prescribe.slang particle_prescribe cpp)
+set_source_files_properties("${particle_cpp}" "${pose_cpp}" PROPERTIES HEADER_FILE_ONLY TRUE)
+add_executable(physika_engine "${pose_cpp}" "${pose_code}" solvers/particles/prescribe.cpp
+  "${particle_cpp}" "${particle_code}" physika_engine.cpp solvers/particles/solve.cpp export/vdb.cpp third_party/lz4.c)
+target_include_directories(physika_engine PRIVATE third_party "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(physika_engine PRIVATE physika_capi world vsim_json libzstd_static)
 if(WIN32)
   target_link_libraries(physika_engine PRIVATE psapi)
 elseif(APPLE)
@@ -1057,6 +1087,16 @@ file(GLOB_RECURSE engine_inputs CONFIGURE_DEPENDS
 list(APPEND engine_inputs "${CMAKE_CURRENT_SOURCE_DIR}/physika_engine.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${engine_inputs})
 set(build_key "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_CXX_COMPILER_ID}/${CMAKE_CXX_COMPILER_VERSION}/${CMAKE_CXX_FLAGS}")
+# Jolt selects instructions, precision and deterministic math through
+# target definitions, independent of the parent compiler flags.
+get_target_property(jolt_defines Jolt COMPILE_DEFINITIONS)
+string(APPEND build_key "/${jolt_defines}")
+foreach(target Jolt physika_engine)
+  foreach(prop INTERPROCEDURAL_OPTIMIZATION INTERPROCEDURAL_OPTIMIZATION_RELEASE)
+    get_property(ipo TARGET ${target} PROPERTY ${prop})
+    string(APPEND build_key "/${ipo}")
+  endforeach()
+endforeach()
 if(sanitizer)
   string(APPEND build_key "/${sanitizer}")
 endif()
@@ -1195,21 +1235,58 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(liquid PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endif()
 
-physika_embed(cloth_code kernels/deformable/solve.slang cloth_solve physika_engine physika_cloth)
+set(cloth_code)
+foreach(pass links rods solid pressure balls predict update response unpaired walk project)
+  physika_embed(code kernels/deformable/solve.slang cloth_${pass} physika_engine physika_cloth)
+  list(APPEND cloth_code "${code}")
+endforeach()
 physika_kernel(cloth_cpp kernels/deformable/solve.slang cloth_solve cpp)
 set_source_files_properties("${cloth_cpp}" PROPERTIES HEADER_FILE_ONLY TRUE)
-add_library(cloth_solver STATIC solvers/cloth/solve.cpp solvers/deformable/chambers.cpp solvers/deformable/solve.cpp solvers/deformable/cpu.cpp "${cloth_code}" "${cloth_cpp}")
+add_executable(test_cloth_contact tests/cloth_contact.cpp "${cloth_cpp}")
+target_include_directories(test_cloth_contact PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME cloth_contact COMMAND test_cloth_contact)
+add_executable(test_cloth_bending tests/cloth_bending.cpp "${cloth_cpp}")
+target_include_directories(test_cloth_bending PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME cloth_bending COMMAND test_cloth_bending)
+add_executable(test_plastic tests/plastic.cpp)
+add_test(NAME plastic COMMAND test_plastic)
+add_library(cloth_solver STATIC solvers/cloth/solve.cpp solvers/deformable/chambers.cpp solvers/deformable/solve.cpp solvers/deformable/cpu.cpp ${cloth_code} "${cloth_cpp}")
 target_include_directories(cloth_solver PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(cloth_solver PUBLIC world)
+target_link_libraries(cloth_solver PUBLIC world PRIVATE vsim_json)
+# The host shader uses the same floating-point results as the device
+# and never reads errno. Allow inline square roots without a libm branch.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+  set_source_files_properties(solvers/deformable/cpu.cpp PROPERTIES COMPILE_OPTIONS "-fno-math-errno")
+endif()
 add_executable(physika_cloth solvers/cloth/main.cpp)
 target_link_libraries(physika_cloth PRIVATE cloth_solver)
 target_link_libraries(physika_engine PRIVATE cloth_solver)
 target_compile_definitions(cloth_solver PRIVATE PHYSIKA_BUILD="${build_hash}-$<CONFIG>")
 if(Python3_Interpreter_FOUND)
+  add_test(NAME hair COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/hair.py" $<TARGET_FILE:physika_cloth>)
+  add_test(NAME particles COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/particles.py" $<TARGET_FILE:physika_engine>)
+  add_test(NAME particles_device COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/particles.py" $<TARGET_FILE:physika_engine> gpu)
+  set_tests_properties(particles_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_test(NAME cloth COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cloth.py" $<TARGET_FILE:physika_cloth>)
-  set_tests_properties(cloth PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+  # About 75 to 90 s on software Vulkan with four cores. The limit catches a hang, not a slow host.
+  set_tests_properties(cloth PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+  add_test(NAME solid COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/solid.py" $<TARGET_FILE:physika_cloth>)
+  add_test(NAME solid_device COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/solid.py" $<TARGET_FILE:physika_cloth> --device)
+  set_tests_properties(solid_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
+  if(APPLE)
+    add_test(NAME metal_validation COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_validation.py"
+             $<TARGET_FILE:liquid_study> $<TARGET_FILE:test_smoke> $<TARGET_FILE:physika_cloth>
+             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests/break.vsim")
+    set_tests_properties(metal_validation PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
+  endif()
 endif()
 
+# The graph kernel's bounded walks, fed corrupt links and counts on the CPU.
+physika_kernel(graph_cpp kernels/pressure/graph.slang pressure_graph cpp)
+set_source_files_properties("${graph_cpp}" PROPERTIES HEADER_FILE_ONLY TRUE)
+add_executable(test_graph tests/graph.cpp "${graph_cpp}")
+target_include_directories(test_graph PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME graph COMMAND test_graph)
 add_executable(test_pressure tests/pressure.cpp)
 target_link_libraries(test_pressure PRIVATE world)
 add_test(NAME pressure COMMAND test_pressure)

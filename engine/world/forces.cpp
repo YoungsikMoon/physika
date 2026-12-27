@@ -233,7 +233,7 @@ void warm_forces(gpu::Device &device) {
 }
 void evaluate(gpu::Step &step, const gpu::View &records, const gpu::View &payload,
               uint32_t fields, const ForceInputs<gpu::View> &in, uint32_t n,
-              const gpu::View &out) {
+              const gpu::View &out, Receiver receiver) {
   if (!n) return;
   auto &params = step.next.at("forces/params");
   auto one = [](const gpu::View &v, uint64_t bytes) {
@@ -241,12 +241,15 @@ void evaluate(gpu::Step &step, const gpu::View &records, const gpu::View &payloa
     return v.pages[0];
   };
   require(n<=UINT32_MAX/3 && uint64_t(n)*fields<=UINT32_MAX/4);
+  // Deformables append a velocity scale per position and return
+  // magnetic and drag coefficients separately from the traction.
+  bool deformable = receiver == Receiver::deformable;
   gpu::Pages bindings{one(params,16),one(records,128ull*fields),one(payload,4),
-                      one(in.id,8ull*n),one(in.P,12ull*n),one(in.v,12ull*n),
-                      one(in.samples,16ull*n*fields),one(out,12ull*n)};
+                      one(in.id,8ull*n),one(in.P,(deformable ? 20ull : 12ull)*n),one(in.v,12ull*n),
+                      one(in.samples,16ull*n*fields),one(out,(deformable ? 28ull : 12ull)*n)};
   for (uint32_t base=0;base<n;) {
     auto count = std::min(n-base,65536u);
-    uint32_t data[]{n,fields,base,0};
+    uint32_t data[]{n,fields,base,uint32_t(receiver)};
     step.upload(params,{data,sizeof(data)});
     step.chunks.push_back({"forces",count,{gpu::Dispatch{"force_eval",{(count+63)/64,1,1},bindings},
                                            gpu::Barrier{}}});

@@ -1,6 +1,6 @@
 ---
 name: physika
-description: Bake rigid bodies, fracture, cloth, liquid and forces in Python or Blender, simulate smoke and fire (Preview), import Blender Fluid domains and Cloth modifiers, inspect takes and export animation.
+description: Bake rigid bodies, fracture, cloth, liquid and forces in Python or Blender, simulate smoke and fire, import Blender Fluid domains, Cloth and Soft Body modifiers, inspect takes and export animation.
 ---
 
 Choose by deliverable. For standalone exports, install `physika` or the wheel
@@ -21,13 +21,22 @@ For smoke, fire or dust keep the take's VDBs and run `physika export shot.vsim -
 For large destruction takes use `physika export shot.vsim --vat shot.vat`. For standalone cloth export the take directly with `--vat`. For Blender PC2 caches sample with `examples/vat/cloth.py` first.
 
 For a single short animated flag GLB, [sample cloth as morph targets](../../docs/game-engines.md#short-cloth-clips-in-one-glb).
-For an existing Cloth modifier run `physika bake scene.blend --cloth "Flag" --json`.
+For a [Soft Body modifier](../../docs/soft-body.md), save the blend and run
+`v.bake_cloth(obj)`, which bakes soft bodies, too, and check that `unsolved` is 0.
+What has an inside is a solid, also with holes in the mesh. Sheets and wires
+are nets of springs, and `obj.physika_model = "springs"` makes a net of anything.
+Cut thin solids (straps, boards) until their faces are no longer than half the
+thickness, or they bend far too little.
+Leave Young’s modulus, Poisson’s ratio and density unset to derive the
+material from the modifier. For measured values set `physika_young` (Pa),
+`physika_poisson` and `physika_density` (kg/m³) on the object.
+
+For a Cloth modifier call `v.bake_cloth(obj)` in the saved file or run `physika bake scene.blend --cloth "Flag" --json`. The frames go into the modifier's own cache. Check that `unsolved` is 0. [Cloth](../../docs/cloth.md)
 For a new shot delete unwanted startup objects without resetting the Blender profile.
 
 Start with a saved scene containing a Wall mesh, a camera and frames 1–24.
 Use Object Mode in the active scene. Save before baking and save again to keep the cache.
-Use a fresh output path. Clear a previous bake with `v.clear()` before rebaking. Clear keeps declarations.
-With baked cloth, the first call removes cloth playback. Call it again to free rigid and gas playback.
+Use a fresh output path. Clear a previous bake with `v.clear()` before rebaking. Clear keeps declarations. It takes the bakes of what is selected, or the scene's rigid, gas and liquid bakes when nothing selected has one.
 
 ```python
 import bpy, physika as v
@@ -157,15 +166,21 @@ domain, pass `flows=[dict(source=tap, behavior="inflow", velocity=(0,0,-2)), ...
 Use `take.liquid_points(k)` for takes with spray and foam. Inspect `pk.help("liquid")`. Export the
 [take](../../docs/standalone.md#bake-liquid) as USD or Alembic.
 
-## Bake cloth separately
+When creating a noisy force field by script, set `field.seed` explicitly. Blender assigns a time-dependent seed to new fields, so rebuilding the scene can change the motion.
+
+## Standalone cloth
+
+Inspect the fastest motion and several seconds after landing. Inspect gaps between stacked sheets for compression and crossings. Silk heaps can jump and torn sheets can cross themselves. Shift the start slightly or refine the mesh and rescale vertex mass. Try Bending Stiffness 0.10 for Silk skirts only. 
+
+[Cloth weld and stitch loads](../../docs/constraints.md#cloth-loads) can spike when the solver adds steps. Where you can set a minimum step count, raise it and check whether the count stays steady through the fastest motion. The solver can still add steps. Then set strengths with a wide margin and check for early breaks. A break does not measure the load. For a timed release, lower the strength on the chosen frame and check that the link holds until then.
+
+[Bake and verify a deformable shot](../../docs/deformable-agent-guide.md)
 
 In [plain Python](../../docs/standalone.md#bake-cloth), call
 `scene.cloth(mesh, material="cotton", pins=[0, 1], wind=(5, 0, 0))`.
 Use zero-based vertex indices and world m/s. Inspect `pk.help("cloth")`.
+Start with [constraints in five examples](../../docs/constraints-in-five-examples.md) in plain Python. For breakable links, see [authored constraints](../../docs/constraints.md) and `pk.help("constraint")`.
 Bake once, then use `take.surfaces(tick)` or export .abc, .usdc or .vat.
 
-Run `physika help cloth --json`. In a saved project with a selected grid and
-a Hem vertex group, run [the cloth script](../../docs/cloth.md) with Blender's
-`-P` command above. Save after baking and keep each PC2. Use Metal or Vulkan.
 For [cloth VAT](../../python/README.md#vertex-animation-textures-for-game-engines)
 sample the evaluated mesh with fixed topology.

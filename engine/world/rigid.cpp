@@ -1520,4 +1520,10 @@ void add_modules(std::vector<std::unique_ptr<Module>> &modules, const Intent &in
     add_gas(r,name);
   }
 }
+
+void load_collision(PieceSetup &piece, const Assets &assets, Hash shape) {
+  Shapes cache;
+  std::set<Hash> path;
+  collision(piece, assets, shape, path, cache);
+}
 } // namespace physika::world

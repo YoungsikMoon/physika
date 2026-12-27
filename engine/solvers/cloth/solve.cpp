@@ -2,8 +2,13 @@
 #include "solve.h"
 #include "solvers/deformable/solve.h"
 #include "world/field_record.h"
+#include "soft_body.h"
+#include "hair.h"
 #include <algorithm>
+#include <cmath>
 #include <fstream>
+#include <limits>
+#include <locale>
 #include <map>
 #include <queue>
 namespace {
@@ -16,9 +21,28 @@ void check(bool ok, int line) {
                              std::to_string(line));
 }
 #define CHECK(x) check(bool(x), __LINE__)
-void bake(std::istream &in, const std::filesystem::path &raw,
-          Hash key, U target, U threads,
-          std::filesystem::path folder, gpu::Session *session, int64_t &published) {
+// Some standard libraries fail extraction when a value underflows, even
+// though a decaying animation curve is valid input. Parse in double
+// precision, keep gradual underflow and still refuse overflow.
+class Numbers final : public std::num_get<char> {
+  iter_type do_get(iter_type in, iter_type end, std::ios_base &format,
+                   std::ios_base::iostate &state, double &value) const override {
+    in = std::num_get<char>::do_get(in, end, format, state, value);
+    // A malformed token yields zero. Only a parsed subnormal is nonzero here.
+    if (value != 0 && std::abs(value) < std::numeric_limits<double>::min())
+      state &= ~std::ios_base::failbit;
+    return in;
+  }
+  iter_type do_get(iter_type in, iter_type end, std::ios_base &format,
+                   std::ios_base::iostate &state, float &value) const override {
+    double wide = 0;
+    in = do_get(in, end, format, state, wide);
+    value = float(wide);
+    if (std::isfinite(wide) && !std::isfinite(value)) state |= std::ios_base::failbit;
+    return in;
+  }
+};
+Model readCloth(std::istream &in, bool &mapped, std::vector<float> &entrainment) {
   U n, m, frames, bodies;
   float fps;
   U fields = 0;
@@ -30,7 +54,7 @@ void bake(std::istream &in, const std::filesystem::path &raw,
   if (batch)
     in >> sheets;
   // Extended batch carries per-vertex constraints and prescribed surfaces.
-  bool mapped = batch && sheets == 0;
+  mapped = batch && sheets == 0;
   U seams = 0;
   if (mapped)
     in >> sheets;
@@ -53,15 +77,16 @@ void bake(std::istream &in, const std::filesystem::path &raw,
   // Blender stores vertices and playback relative to the rest object,
   // but its analytic field records are in world space.
   Vec3 fieldOrigin{};
-  if (quality && fields && (in >> std::ws).peek() == 'O') {
+  if (fields && (in >> std::ws).peek() == 'O') {
     in.get();
     for (auto &component : fieldOrigin)
       in >> component;
   }
+  std::vector<Model::Crease> creases;
   std::vector<Fabric> fabrics(sheets);
   std::vector<Pressure> pressure(sheets);
   std::vector<double> sheetMass(sheets);
-  std::vector<float> entrainment(sheets);
+  entrainment.resize(sheets);
   std::vector<U> sheetSize(sheets);
   std::vector<U> owner;
   for (U i = 0; i < sheets; ++i) {
@@ -70,10 +95,24 @@ void bake(std::istream &in, const std::filesystem::path &raw,
       in >> size;
     auto &a = fabrics[i];
     in >> a.density >> a.stretch >> a.bend >> a.friction >> a.shell;
+    a.traction = a.fieldVelocity = 1;
+    if (fields && (in >> std::ws).peek() == 'T') {
+      in.get();
+      in >> a.traction >> a.fieldVelocity;
+      CHECK(in && a.traction > 0 && a.fieldVelocity > 0 &&
+            std::isfinite(a.traction * a.fieldVelocity));
+    }
     a.selfGap = 2 * a.shell;
     if (mapped)
       in >> a.selfGap >> a.selfFriction >> a.entrainment >> a.pressure >> a.acceleration[0]
          >> a.acceleration[1] >> a.acceleration[2] >> a.diffusion >> a.backfaceCull >> a.drag;
+    if (mapped && (in >> std::ws).peek() == 'Y') {
+      in.get();
+      creases.resize(sheets);
+      auto &law = creases[i];
+      in >> law.yield >> law.hardening;
+      CHECK(in && law.yield > 0 && law.hardening >= 0);
+    }
     // Optional chamber row after the mapped material. Legacy standalone
     // pressure remains a prescribed normal traction in Pa.
     if (mapped && (in >> std::ws).peek() == 'P') {
@@ -113,6 +152,21 @@ void bake(std::istream &in, const std::filesystem::path &raw,
       in >> nodes[i].goal >> scale[i] >> stretch[i] >> bend[i];
     CHECK(in && scale[i] > 0 && stretch[i] > 0 && bend[i] > 0 &&
           nodes[i].goal >= 0);
+  }
+  // W follows all point rows and addresses the imported sheet only.
+  if (mapped && (in >> std::ws).peek() == 'W') {
+    in.get();
+    for (U i = 0; i < sheetSize[0]; ++i) {
+      auto &factor = nodes[i].pressureWeight;
+      in >> factor;
+      if (!in || !(factor >= 0 && factor <= 1))
+        throw Error("cloth.pressure_weight", "Invalid pressure weight at vertex " +
+                    std::to_string(i), "Provide one weight from zero to one per cloth vertex.");
+    }
+    // A further numeric token would silently shift face IDs and samples.
+    if ((in >> std::ws).get() != 'F')
+      throw Error("cloth.pressure_weight", "Incorrect pressure weight count.",
+                  "End the pressure weights with F before writing the faces.");
   }
   // Q carries two consecutive collision triangles and a single
   // compliance for both shear directions. Only perimeter edges bend.
@@ -163,44 +217,7 @@ void bake(std::istream &in, const std::filesystem::path &raw,
     }
     roots.push_back(i);
   }
-  // Choose the grid from the first connected patch's bounds.
-  // Build the rest metric in the integration frame because
-  // rounding edges in a different frame preloads an unstressed fabric.
-  // Use a power-of-two cell enclosing the patch's span. Snapping the
-  // centre removes the large common translation without introducing
-  // low bits from an unrelated vertex into every subtraction.
-  Vec3 origin{};
-  double span = 0;
-  for (U k = 0; k < 3; ++k) {
-    float lo = x[0][k], hi = lo;
-    for (U i = 1; i < n; ++i) {
-      if (closed[i] != 0) continue;
-      lo = std::min(lo, x[i][k]);
-      hi = std::max(hi, x[i][k]);
-    }
-    origin[k] = .5f * lo + .5f * hi;
-    span = std::max(span, double(hi) - lo);
-  }
-  // Leave a collapsed sheet for the face-area diagnostic below.
-  int exponent = 0;
-  double fraction = std::frexp(span, &exponent);
-  double cell = std::ldexp(1., exponent - (fraction == .5));
-  for (U k = 0; k < 3; ++k) {
-    float shift = float(std::round(origin[k] / cell) * cell);
-    // A common origin must preserve every input coordinate on this
-    // axis. A small patch near zero can otherwise collapse when the
-    // first patch is far away. Zero always preserves the source bits.
-    for (const auto &point : x)
-      if (point[k] - shift + shift != point[k]) {
-        shift = 0;
-        break;
-      }
-    origin[k] = shift;
-  }
-  for (U i = 0; i < n; ++i) {
-    nodes[i].rest = x[i];
-    x[i] = sub(x[i], origin);
-  }
+  Vec3 origin = localize(x, nodes, closed);
   struct Side {
     U opposite, left, right, row;
     float area;
@@ -315,6 +332,12 @@ void bake(std::istream &in, const std::filesystem::path &raw,
         float compliance = fabric.bend * lever*lever * (4*lever) / (width * (bend[u]+bend[v]));
         float ratio = .25f * (scale[u] + scale[v] + scale[i] + scale[j]);
         float initial = length(gap);
+        if (!(compliance > 0 && std::isfinite(compliance * count)))
+          throw Error("cloth.degenerate", "Invalid bending stencil.",
+                      "Check face areas and material scale.");
+        if (!creases.empty() && creases[owner[u]].yield &&
+            (initial > 1e-4f * lever || ratio != 1))
+          throw std::runtime_error("For plastic creases use flat cloth without shrink.");
         hinges.add({u, v, initial*ratio, compliance*count, initial, std::sqrt(std::abs(1-ratio)),
                     0, i, j, fraction, projection, .2f*lever},
                    pin[u] && pin[v] && pin[i] && pin[j]);
@@ -370,6 +393,27 @@ void bake(std::istream &in, const std::filesystem::path &raw,
   for (auto e : membrane) {
     auto &phase = e.limit && closed[e.a] != UINT32_MAX ? perimeter : distances;
     phase.add(e, quality && pin[e.a] && pin[e.b]);
+  }
+  // Optional ordered list of rest-ray pairs and axial stiffnesses in N/m.
+  if (mapped && (in >> std::ws).peek() == 'I') {
+    in.get();
+    U count;
+    float pullDrag, pushDrag;
+    in >> count >> pullDrag >> pushDrag;
+    CHECK(in && count <= n && pullDrag >= 0 && pushDrag >= 0);
+    std::pair<U, U> previous{};
+    for (U k = 0; k < count; ++k) {
+      U a, b;
+      float tension, compression;
+      in >> a >> b >> tension >> compression;
+      CHECK(in && a < b && b < n && owner[a] == owner[b] &&
+            tension >= 0 && compression >= 0 && previous < std::make_pair(a, b));
+      previous = {a, b};
+      float span = length(sub(x[a], x[b]));
+      CHECK(span > 0);
+      distances.internal(a, b, span, std::sqrt(scale[a] * scale[b]), tension,
+                         compression, pullDrag, pushDrag, pin[a] && pin[b]);
+    }
   }
   std::vector<bool> dynamicSheet(sheets);
   for (U i = 0; i < n; i++) {
@@ -531,7 +575,8 @@ void bake(std::istream &in, const std::filesystem::path &raw,
   // Use the least step count that keeps it at most 100 on a typical patch
   // of each fabric. Below contact resolution use the two-shell footprint.
   float minShell = shell;
-  U baseSteps = std::max(1u, U(std::ceil(720 / fps)));
+  double demand = std::ceil(720 / fps);
+  std::vector<double> acoustic(sheets);
   for (U i = 0; i < sheets; ++i) {
     if (!dynamicSheet[i]) continue;
     const auto &a = fabrics[i];
@@ -539,7 +584,11 @@ void bake(std::istream &in, const std::filesystem::path &raw,
     double patch = std::max(sheetMass[i] / sheetSize[i],
                             4. * a.shell * a.shell * a.density);
     double required = 1 / (fps * std::sqrt(100. * patch * a.stretch));
-    baseSteps = std::max(baseSteps, U(std::ceil(std::min(512., required))));
+    // Pressure is an explicit follower force. Its direction and area
+    // depend on the membrane metric, so retain the coupled clock.
+    if (a.pressure != 0 || pressure[i].enabled)
+      demand = std::max(demand, required);
+    acoustic[i] = required;
   }
 
   for (U k = 0; k < 3; ++k)
@@ -549,16 +598,379 @@ void bake(std::istream &in, const std::filesystem::path &raw,
               {std::move(faces), std::move(offset), std::move(incident),
                std::move(fabrics), std::move(dynamicSheet), std::move(closed), {}},
               std::move(schedule), frames, bodies, fields, quality,
-              baseSteps, fps, shell, minShell, {}, {}, baseSteps, origin, fieldOrigin};
-  buildChambers(model, pressure, diagonal);
+              0, fps, shell, minShell, {}, {}, 0, origin, fieldOrigin};
+  model.creases = std::move(creases);
+  // The implicit XPBD row leaves 1/(1 + dt² J M^-1 J^T / C)
+  // of a predicted length error. Beyond the acoustic resolution of
+  // the clock it approaches an inextensible projection. Try the finest
+  // schedule there, but only accept it after checking the actual yarn
+  // strains after contact at every material step. Pressure, motion and
+  // other explicit rates still have to pass admission independently.
+  double elastic = demand;
+  buildChambers(model, pressure, diagonal, elastic);
+  model.baseSteps = admitSteps(elastic, model.maxSteps);
+  model.contactSteps = admitSteps(demand, model.maxSteps);
+  for (U i = 0; i < sheets; ++i) {
+    if (acoustic[i] > model.maxSteps) {
+      model.surface.materials[i].unresolvedSteps = float(std::ceil(acoustic[i]));
+      model.contactSteps = model.maxSteps;
+    } else {
+      model.contactSteps = std::max(model.contactSteps, admitSteps(acoustic[i], model.maxSteps));
+    }
+  }
+  model.baseSteps = std::max(model.baseSteps, model.contactSteps);
+  // Keep all component roots until every owner has been assembled.
+  model.surface.patches = std::move(roots);
+  return model;
+}
+
+// Each declaration supplies one existing rest stream. Motion, fields,
+// colliders and links follow once in global point order.
+Model readMixed(std::istream &in) {
+  std::string version;
+  U count = 0;
+  Model m{};
+  // Different declarations share no distance endpoints. Join matching
+  // phases across parts without crossing any part's hinge boundary.
+  Distances::Schedule phases[3];
+  in >> version >> count >> m.bodies >> m.fields;
+  CHECK(in && version == "M1" && count && count <= 4096 && m.bodies <= 4096 && m.fields <= 4096);
+  auto &p = m.points;
+  auto &s = m.surface;
+  auto &h = m.strands;
+  std::vector<U> neighbors, starts, suffix;
+  auto append = [](auto &to, const auto &from) { to.insert(to.end(), from.begin(), from.end()); };
+  for (U owner = 0; owner < count; ++owner) {
+    bool mapped = true;
+    std::vector<float> wind;
+    // An explicit mixed surface coefficient overrides the H4 material.
+    float friction = 0;
+    bool surfaceFriction = (in >> std::ws).peek() == 'F';
+    if (surfaceFriction) {
+      in.get();
+      in >> friction;
+      CHECK(in && std::isfinite(friction) && friction >= 0);
+    }
+    auto kind = (in >> std::ws).peek();
+    Model part = kind == 'H' ? readHair(in, true) :
+                 kind == 'B' ? readSoftBody(in) : readCloth(in, mapped, wind);
+    for (const auto &chamber : part.chambers)
+      if (chamber.density != 0)
+        throw Error("cloth.mixed_density", "Mixed bakes do not support inflatable fluid density.",
+                    "Set Fluid Density to zero or bake the inflatable separately.");
+    auto &q = part.points;
+    auto &t = part.surface;
+    U base = p.nodes.size(), n = q.nodes.size(), face = s.triangles.size()/3;
+    CHECK(in && mapped && t.materials.size() == 1 && !part.bodies && !part.fields &&
+          !part.plastic && n <= 1000000-base && t.triangles.size()/3 <= 2000000-face);
+    if (!owner) {
+      m.frames = part.frames;
+      m.fps = part.fps;
+      m.minShell = part.minShell;
+    }
+    CHECK(part.frames == m.frames && part.fps == m.fps);
+    m.minShell = std::min(m.minShell, part.minShell);
+    m.shell = std::max(m.shell, part.shell);
+    m.baseSteps = std::max(m.baseSteps, part.baseSteps);
+    m.maxSteps = std::min(m.maxSteps, part.maxSteps);
+    if (surfaceFriction && (kind == 'H' || kind == 'B')) t.materials.front().friction = friction;
+    append(s.materials, t.materials);
+    append(s.dynamic, t.dynamic);
+    if (!part.creases.empty()) {
+      if (m.creases.empty()) m.creases.resize(count);
+      m.creases[owner] = part.creases.front();
+    }
+    append(p.inverseMass, q.inverseMass);
+    append(p.velocity, q.velocity);
+    append(p.pin, q.pin);
+    append(p.spacing, q.spacing);
+    p.owner.insert(p.owner.end(), n, owner);
+    for (U v : t.triangles) s.triangles.push_back(base+v);
+    for (U v : t.closed) s.closed.push_back(v == UINT32_MAX ? v : base+v);
+    for (U v : t.patches) s.patches.push_back(base+v);
+    for (U i = 0; i < n; ++i) {
+      s.offsets.push_back(s.incident.size());
+      for (U j = t.offsets[i]; j < t.offsets[i+1]; ++j) s.incident.push_back(face+t.incident[j]);
+      starts.push_back(neighbors.size());
+      for (U j = t.offsets[n+1+i]; j < t.offsets[n+2+i]; ++j) neighbors.push_back(base+t.incident[j]);
+      auto a = q.nodes[i];
+      p.position.push_back(a.rest);
+      if (a.anchor >= 0) a.anchor += base;
+      if (a.farPin >= 0) a.farPin += base;
+      a.patch += base;
+      if (a.partners) {
+        U j = a.partners, size = t.incident[j];
+        a.partners = suffix.size()+1;
+        suffix.push_back(size);
+        for (U k = 1; k <= size; ++k) suffix.push_back(base+t.incident[j+k]);
+      }
+      if (a.chamber) {
+        // Standalone pressure uses uniform loads, with point triples
+        // for the gradient and no hydrostatic face-moment table.
+        a.chamber += m.chambers.size();
+        U start = suffix.size();
+        for (U j = a.first; j < a.end; ++j) suffix.push_back(base+t.incident[j]);
+        a.first = start;
+        a.end = suffix.size();
+      }
+      p.nodes.push_back(a);
+    }
+    append(m.chamberRates, part.chamberRates);
+    for (auto row : part.chambers) {
+      row.root += base;
+      row.first += m.blocks.size();
+      m.chambers.push_back(row);
+    }
+    for (auto b : part.blocks) {
+      b.root += base;
+      U start = suffix.size();
+      for (U j = 0; j < b.size; ++j) suffix.push_back(base+t.incident[b.points+j]);
+      b.points = start;
+      b.faces = 0;
+      m.blocks.push_back(b);
+    }
+    U phase = 0, cursor = 0;
+    for (U size : part.distances.counts) {
+      if (!size) continue;
+      if (part.distances.edges[cursor].c != UINT32_MAX) phase = 1;
+      else if (phase == 1) phase = 2;
+      phases[phase].counts.push_back(size);
+      for (U j = 0; j < size; ++j) {
+        auto e = part.distances.edges[cursor++];
+        e.a += base;
+        e.b += base;
+        if (e.c != UINT32_MAX) { e.c += base; e.d += base; }
+        phases[phase].edges.push_back(e);
+      }
+    }
+
+    for (auto tet : part.tets) {
+      for (auto &v : tet.vertices) v += base;
+      m.tets.push_back(tet);
+    }
+    auto &r = part.strands;
+    if (!r.points.empty()) {
+      if (h.offsets.empty()) h.offsets.push_back(0);
+      for (size_t j = 1; j < r.offsets.size(); ++j) h.offsets.push_back(h.points.size()+r.offsets[j]);
+      for (U v : r.points) h.points.push_back(base+v);
+      append(h.radii, r.radii);
+      append(h.directors, r.directors);
+      append(h.preload, r.preload);
+      append(h.segments, r.segments);
+      append(h.joints, r.joints);
+    }
+  }
+  admitSteps(m.baseSteps, m.maxSteps);
+  CHECK(p.nodes.size()*m.fields <= UINT32_MAX/4);
+  for (auto &phase : phases) {
+    append(m.distances.edges, phase.edges);
+    append(m.distances.counts, phase.counts);
+  }
+  m.quality = m.contactSteps = m.baseSteps;
+  m.origin = m.fieldOrigin = localize(p.position, p.nodes, p.owner);
+  s.offsets.push_back(s.incident.size());
+  for (U j : starts) s.offsets.push_back(s.incident.size()+j);
+  append(s.incident, neighbors);
+  U end = s.incident.size();
+  s.offsets.push_back(end);
+  for (auto &node : p.nodes) {
+    if (node.partners) node.partners += end-1;
+    if (node.chamber) { node.first += end; node.end += end; }
+  }
+  for (auto &b : m.blocks) b.points += end;
+  append(s.incident, suffix);
+  return m;
+}
+
+std::string bake(std::istream &in, const std::filesystem::path &raw,
+          Hash key, U target, U threads,
+          std::filesystem::path folder, gpu::Session *session, int64_t &published, physika::cloth::Progress progress) {
+  std::vector<float> entrainment;
+  bool mapped = true;
+  const bool growing = (in >> std::ws).peek() == 'T';
+  float density = 0;
+  if (growing) {
+    in.get();
+    in >> density;
+    CHECK(folder.empty() && target == UINT32_MAX && !std::filesystem::is_directory(raw));
+  }
+  auto kind = (in >> std::ws).peek();
+  Model model = kind == 'M' ? readMixed(in) : kind == 'H' ? readHair(in) : kind == 'B' ? readSoftBody(in) : readCloth(in, mapped, entrainment);
+  if (kind != 'M' && model.quality) {
+    model.modifierSheet = 0;
+    // Fixed-topology cloth has no authored Max Step. Keep the explicit
+    // budgets on Soft Body, hair, mixed and changing-topology streams.
+    if (!growing && kind != 'B' && kind != 'H') model.maxSteps = Model::motionSteps;
+  }
+  // Component containment is a relation between owners. Select the
+  // query roots only after remapping, before any clock adjustments.
   auto &surface = model.surface;
-  auto cloth = [&](U i) { return model.isCloth(model.points.owner[i]); };
-  if (std::any_of(roots.begin(), roots.end(), [&](U i) {
-        return surface.closed[i] != UINT32_MAX && !cloth(i);
-      }))
-    for (U i : roots)
-      if (cloth(i)) surface.patches.push_back(i);
+  auto &patches = surface.patches;
+  auto mobile = [&](U i) { return model.isCloth(model.points.owner[i]); };
+  if (std::any_of(patches.begin(), patches.end(), [&](U i) {
+        return surface.closed[i] != UINT32_MAX && !mobile(i);
+      })) {
+    patches.erase(std::remove_if(patches.begin(), patches.end(),
+                                 [&](U i) { return !mobile(i); }), patches.end());
+  } else {
+    patches.clear();
+  }
+  const U n = model.points.position.size(), bodies = model.bodies, fields = model.fields;
+  const U sheets = model.surface.materials.size();
+  auto xyz = [&](Vec3 &a) { in >> a[0] >> a[1] >> a[2]; };
+  if (in.good() && (in >> std::ws).peek() == 'X') {
+    CHECK(!growing);
+    in.get();
+    model.pose.resize(n);
+    for (U i = 0; i < n; ++i) {
+      xyz(model.pose[i]);
+      xyz(model.points.velocity[i]);
+      CHECK(in);
+    }
+  }
+  if ((in >> std::ws).peek() == 'R') {
+    // A propagating crack replaces surface edges after each split.
+    // The free-body contact table is built for fixed topology.
+    if (growing)
+      throw Error("cloth.fracture", "Free rigid contact requires fixed surface topology.",
+                  "Use static colliders with propagating cracks.");
+    in.get();
+    U count = 0;
+    in >> count;
+    CHECK(in && count && count <= 4096);
+    xyz(model.gravity);
+    U assets, joints;
+    in >> assets >> joints;
+    CHECK(in && assets && assets <= 65536 && joints <= 65536);
+    std::vector<Hash> hashes;
+    for (U i = 0; i < assets; ++i) {
+      std::string hexData;
+      in >> hexData;
+      CHECK(in && hexData.size() % 2 == 0);
+      Bytes data(hexData.size()/2);
+      auto digit = [](char c) {
+        if ('0' <= c && c <= '9') return c-'0';
+        CHECK('a' <= c && c <= 'f');
+        return c-'a'+10;
+      };
+      for (size_t j = 0; j < data.size(); ++j)
+        data[j] = std::byte(16*digit(hexData[2*j])+digit(hexData[2*j+1]));
+      hashes.push_back(model.rigidShapes.insert(std::move(data)));
+    }
+    auto pose = [&](auto &p, auto &q) {
+      for (auto &v : p) in >> v;
+      float norm = 0;
+      for (auto &v : q) { in >> v; norm += v*v; }
+      CHECK(in && std::abs(norm-1) < 1e-4f);
+    };
+    model.freeBodies.resize(count);
+    for (auto &body : model.freeBodies) {
+      U shape;
+      in >> shape >> body.active >> body.margin >> body.mass >> body.linearDrag >> body.angularDrag;
+      // Material is optional in the original attachment stream.
+      if ((in >> std::ws).peek() == 'M') {
+        in.get();
+        in >> body.friction >> body.restitution;
+        CHECK(in && body.friction >= 0 && body.restitution >= 0 && body.restitution <= 1);
+      }
+      CHECK(in && shape < assets && body.margin >= 0 && body.margin <= coordinate_limit && body.mass > 0 &&
+            body.linearDrag >= 0 && body.linearDrag <= 1 && body.angularDrag >= 0 && body.angularDrag <= 1);
+      body.shape = hashes[shape];
+      pose(body.position, body.rotation);
+      xyz(body.velocity);
+      xyz(body.spin);
+      CHECK(in);
+    }
+    model.joints.resize(joints);
+    for (auto &joint : model.joints) {
+      in >> joint.type >> joint.a >> joint.b;
+      CHECK(in && joint.a < count && joint.b < count && joint.a != joint.b &&
+            (model.freeBodies[joint.a].active || model.freeBodies[joint.b].active));
+      CHECK(joint.type == "HINGE" || joint.type == "FIXED" || joint.type == "SLIDER" ||
+            joint.type == "PISTON" || joint.type == "POINT");
+      joint.enabled = joint.nocoll = 1;
+      joint.local_frames = true;
+      pose(joint.xf.p, joint.xf.q);
+      pose(joint.frame_b.p, joint.frame_b.q);
+    }
+    model.quality = model.baseSteps;
+  }
+  std::vector<bool> live;
+  auto drive = [&](Drive &d, const deformable::Link &r) {
+    in >> d.strength >> d.rest >> d.force >> d.strain;
+    xyz(d.target);
+    CHECK(in && d.strength >= 0 && d.rest >= 0 && d.force >= 0 && d.strain >= 0);
+    CHECK(!d.strain || d.rest > 0 || r.gauge > 0);
+    CHECK(r.kind != LinkKind::volume || d.rest > 1e-6f);
+    CHECK((r.kind != LinkKind::attach && r.kind != LinkKind::weld) || d.rest == 0);
+    if (r.kind < LinkKind::volume && d.strength > 0)
+      CHECK(r.compliance || model.points.inverseMass[r.a] ||
+            live[&r-model.links.data()] ||
+            (r.b != UINT32_MAX && model.points.inverseMass[r.b]));
+    d.target = sub(d.target, model.origin);
+  };
+  if (in.good() && (in >> std::ws).peek() == 'L') {
+    in.get();
+    U count;
+    in >> count;
+    CHECK(in && count && count <= 1000000);
+    model.links.resize(count);
+    live.resize(count);
+    for (auto &r : model.links) {
+      U kind;
+      in >> r.a >> r.b >> kind >> r.release >> r.compliance >> r.gauge;
+      CHECK(in && kind <= U(LinkKind::shape) && r.compliance >= 0 && r.gauge >= 0);
+      r.kind = LinkKind(kind);
+      if (r.kind == LinkKind::shape) {
+        CHECK(r.a < n && r.b == UINT32_MAX);
+        if (!model.tets.empty())
+          throw std::runtime_error("Remove animated rest shapes from volumetric bodies.");
+        if (!model.creases.empty() && model.creases[model.points.owner[r.a]].yield)
+          throw std::runtime_error("Remove animated rest shape from plastic cloth.");
+      } else if (r.kind == LinkKind::volume) {
+        CHECK(r.a < n && model.points.nodes[r.a].chamber);
+        U sheet = model.points.owner[r.a];
+        CHECK(std::count_if(model.chambers.begin(), model.chambers.end(), [&](auto &c) {
+          return model.points.owner[c.root] == sheet;
+        }) == 1);
+        r.a = model.points.nodes[r.a].chamber - 1;
+      } else {
+        CHECK(r.a < n && (r.b == UINT32_MAX || (r.b < n && r.a != r.b)));
+      }
+      if ((in >> std::ws).peek() == 'R') {
+        in.get();
+        RigidLink anchor{U(&r-model.links.data())};
+        in >> anchor.body;
+        xyz(anchor.local);
+        CHECK(in && r.kind < LinkKind::volume && r.b == UINT32_MAX && anchor.body < model.freeBodies.size());
+        CHECK(model.freeBodies[anchor.body].active && model.freeBodies[anchor.body].linearDrag < 1);
+        if ((in >> std::ws).peek() == 'S') {
+          in.get();
+          xyz(anchor.rayEnd);
+          CHECK(in);
+          anchor.surface = true;
+        }
+        live[anchor.row] = true;
+        model.anchors.push_back(anchor);
+      }
+      drive(r.end, r);
+      r.start = r.end;
+    }
+  }
   Source source;
+  source.progress = progress;
+  if (progress) progress(UINT32_MAX);
+  source.growing = growing;
+  source.density = density;
+  if (growing) {
+    CHECK(in && source.density > 0);
+    CHECK(sheets == 1 && !fields && !model.plastic && model.creases.empty() &&
+          model.chambers.empty() && model.tets.empty() &&
+          model.strands.directors.empty() && !model.surface.materials[0].ballCount &&
+          !model.surface.materials[0].aero &&
+          (kind == 'B' || (!model.quality && mapped)));
+    for (auto &link : model.links) CHECK(link.kind == LinkKind::weld && !link.release);
+  }
   auto rotation = [&](Quat &q) {
     for (auto &x : q)
       in >> x;
@@ -606,7 +1018,7 @@ void bake(std::istream &in, const std::filesystem::path &raw,
       // Blender has separate isotropic air damping. Only an incident
       // wind field adds relative pressure, including when keyed on/off.
       // Scripted sheets carry their own entrainment coefficient.
-      if (quality)
+      if (model.quality && !entrainment.empty())
         a.entrainment = length(a.wind) > 0 ? entrainment[i] : 0.f;
       if (mapped)
         xyz(a.acceleration);
@@ -636,33 +1048,54 @@ void bake(std::istream &in, const std::filesystem::path &raw,
         world::append_field(batchFields, field, 0, 0);
       }
     }
+    auto &directors = model.strands.directors;
+    std::vector<Vec3> samples;
+    U cursor = 0;
+    if (kind == 'H') {
+      CHECK(in.get() == '\n');
+      U pins = model.strands.targets;
+      samples = hairColumn<Vec3>(in, pins + directors.size());
+    }
     for (U i = 0; i < n; ++i)
-      if (model.points.pin[i] || model.points.nodes[i].goal > 0)
-        xyz(motion.targets[i]);
+      if (model.points.pin[i] || model.points.nodes[i].targeted()) {
+        if (kind != 'H') xyz(motion.targets[i]);
+        else {
+          motion.targets[i] = samples.at(cursor++);
+          CHECK(std::isfinite(length(motion.targets[i])));
+        }
+      }
+    for (auto &d : directors) {
+      Vec3 previous = d;
+      if (kind == 'H') d = samples.at(cursor++);
+      else xyz(d);
+      if (length(sub(d, previous)) > 1.99999f)
+        throw Error("hair.roll", "Ambiguous half-turn between root samples.",
+                    "Add an intermediate animation sample or raise the frame rate.");
+      CHECK(in && std::abs(length(d)-1) < 1e-3f);
+    }
     for (U i = 0; i < bodies; ++i) {
       xyz(motion.positions[i]);
       rotation(motion.rotations[i]);
     }
+    for (U i = 0; i < model.links.size(); ++i)
+      drive(motion.links[i], model.links[i]);
     CHECK(in);
   };
-  deformable::solve(model, source, raw, key, target, threads, folder, session, published);
+  return deformable::solve(model, source, raw, key, target, threads, folder, session, published);
 }
 } // namespace
 
-void physika::cloth::warm(gpu::Device &device) {
-  deformable::warm(device);
-}
-
-void physika::cloth::solve(const Path &source, const Path &raw, const Path &folder,
-                           uint32_t target, uint32_t threads, gpu::Session *session) {
-  std::ifstream file(source, std::ios::binary);
+std::string physika::cloth::solve(std::istream &file, const Path &raw, const Path &folder,
+                           uint32_t target, uint32_t threads, gpu::Session *session, Progress progress) {
   CHECK(file);
+  file.imbue(std::locale(file.getloc(), new Numbers));
 
   // The world adds device, driver and adapter identity for GPU modules.
   std::string identity = std::string(PHYSIKA_BUILD) + "/";
   std::vector<char> chunk(1 << 20);
   while (file.read(chunk.data(), chunk.size()) || file.gcount()) {
     identity += hex(hash({chunk.data(), size_t(file.gcount())}));
+    if (progress) progress(UINT32_MAX);
   }
   CHECK(file.eof());
   auto key = hash({identity.data(), identity.size()});
@@ -673,10 +1106,12 @@ void physika::cloth::solve(const Path &source, const Path &raw, const Path &fold
     file.clear();
     file.seekg(0);
     try {
-      bake(file, raw, key, target, threads, folder, session, published);
-      return;
+      return bake(file, raw, key, target, threads, folder, session, published, progress);
     } catch (const core::Error &e) {
-      if (!retries.wait(e.code)) throw;
+      // Interactive crack edits cannot be replayed from the scene alone.
+      file.clear();
+      file.seekg(0);
+      if ((file >> std::ws).peek() == 'T' || !retries.wait(e.code)) throw;
       if (!session) session = &recovery;
       session->discard();
     }

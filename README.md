@@ -18,8 +18,8 @@
 <p align="center"><b>The free, open-source physics engine for AI agents, starting in Blender.</b></p>
 
 <p align="center">
-  Bake Blender Cloth with Physika. Simulate liquids, rigid bodies and fracture in Blender or Python.
-  Smoke and fire are available in Preview.
+  <a href="docs/cloth.md">Cloth</a>, <a href="docs/soft-body.md">soft bodies</a>, <a href="docs/hair.md">hair</a>, <a href="docs/particles.md">particles</a>, <a href="blender/README.md#fracture">destruction</a> and rigid bodies.
+  Keep your Blender setup and press bake, or write the scene in Python.
 </p>
 
 <p align="center">
@@ -47,15 +47,33 @@
 | | Best for | Start |
 | --- | --- | --- |
 | **Agent or CLI** | Describe the shot or run a headless bake with [JSON reports](python/README.md) | [Copy the prompt](#paste-this-into-your-agent) or install the skill with `npx skills add voyager-so/physika` |
-| **Blender** | Bake rigid bodies or import [Fluid domains](docs/bake-with-physika.md) and [Cloth modifiers](docs/cloth.md) | [Install the extension](#install) |
+| **Blender** | Bake rigid bodies or import [Fluid domains](docs/bake-with-physika.md), [Cloth, Soft Body and hair](docs/drop-in.md) or [particles](docs/particles.md) | [Install the extension](#install) |
 | **Plain Python** | Build a scene, resume a take and export USD, Alembic, [glTF or VAT](docs/game-engines.md) | [Bake a wall](docs/standalone.md) |
 
-<!-- Insert approved release reel and stills here. -->
+## New in 0.4: everything soft
+
+Select the object, keep its modifiers and bake. Physika reads the settings you already have and
+plays the result back in Blender.
+
+| | What it does | Start |
+| --- | --- | --- |
+| **Cloth** | Blender's own Cloth modifier with real fabrics: cotton, denim, silk, jersey. Pins, wind, sewing, pressure, no layer goes through another | Physics Properties → Cloth → **Bake with Physika** · [Guide](docs/cloth.md) |
+| **Soft bodies** | What has an inside is solid all the way through, so jelly squashes and flesh keeps its volume, also with small holes in the mesh. Sheets and wires are springs, as in Blender | Physics Properties → Soft Body → **Bake with Physika** · [Guide](docs/soft-body.md) |
+| **Hair and fur (preview)** | Particle hair and Curves, each in its own panel. How it moves can still change | Hair Dynamics → **Bake with Physika** · [Guide](docs/hair.md) |
+| **Particles** | Sparks, rain, debris and flocks of boids, with moving emitters and force fields | Particle Properties → **Bake particles with Physika** · [Guide](docs/particles.md) |
+| **Tears** | Cloth rips along edges that you mark, seams burst, pins let go. In plain Python folds and dents can stay, too | Cloth → Physika → **Tear Strength** · [Guide](docs/tearing.md) |
+| **Attachments** | Hang, glue, stitch and tie things together, with links that break under load | [Five examples](docs/constraints-in-five-examples.md) |
+
+A Soft Body with an inside bakes as a solid. Choose **Material Model → Springs** for a net of springs as in Blender.
+[Which setups it bakes](docs/drop-in.md) · [What it can't do](docs/limits.md)
 
 ## Examples
 
-After [installation](#install), try a four-frame bake. Change `physika` to `blender` for the built-in
-solver or remove `--tiny` for the complete shot.
+After [installation](#install), download and extract this repository using **Code → Download ZIP**
+or clone it. Run the example from the repository root with `blender` on your `PATH`.
+Change `physika` to `blender` for the built-in solver. For a complete shot, remove
+`--tiny`. Give each repeat a fresh output root, for example `--output renders-full`,
+to keep the previous bake.
 
 ```sh
 blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- tower-split physika --tiny
@@ -94,8 +112,15 @@ blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- tower-s
 > Run `"$BLENDER" -b --disable-autoexec input.blend --python-exit-code 1 -P script.py`
 > on a working copy. Omit input.blend for a new scene. Import `bpy` and `physika as v`.
 > Save before baking. For existing Mantaflow gas **or liquid**, activate the domain and call
-> `bpy.ops.physika.bake_gas()`. For an existing Cloth modifier use `bpy.ops.physika.bake_cloth()`.
+> `bpy.ops.physika.bake_gas()`. For a Cloth modifier use `v.bake_cloth(obj)`,
+> for Soft Body `bpy.ops.physika.bake_soft()`.
 > Check FINISHED and translation blockers. Use `v.help("mantaflow")` for domains.
+>
+> **Soft things in Blender** — Keep the scene's own modifiers. Soft Body meshes with an inside bake as solids, sheets and wires as springs.
+> For hair and fur call `v.bake_hair(obj)`. For an emitter select its particle system and call
+> `bpy.ops.physika.particles(device="CPU")`, once. For tears use `physika.tearing`, and for things that hang,
+> stick or snap use `scene.constraint(...)`. Read docs/deformable-agent-guide.md for the entry points and
+> what to check in each result. Bake a short range through the first contact before the full shot.
 >
 > **New Blender destruction** — Match scene and rigid cache end frames. Leave the wall without
 > a rigid body for material density. Use `v.fracture(wall, material="concrete", count=200)`,
@@ -106,12 +131,14 @@ blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- tower-s
 > motion and output files before delivering the shot with its external caches.
 
 Blender workflows need Blender 4.5+. Gas and liquids require Metal or Vulkan.
-Small [Blender Cloth imports](docs/cloth.md#how-the-importer-chooses-a-device) can run on CPU.
+<!-- supported -->
+Cloth, soft bodies and hair need an NVIDIA GTX 16, RTX 20 or later with driver 520 or later, or a Mac with an Apple chip. [What is tried](docs/cloth.md#which-computer-it-needs)
+<!-- /supported -->
 [Agent manual](skills/physika/SKILL.md) · [Command line](python/README.md) · [Install by hand](#install)
 
 ## Why Physika
 
-- **[Smoke and fire (Preview)](docs/smoke-fire.md).** Attach fuel to a moving object, time a burst
+- **[Smoke and fire](docs/smoke-fire.md).** Attach fuel to a moving object, time a burst
   or emit dust when a wall breaks. For an existing gas or liquid domain choose
   [Bake with Physika](docs/bake-with-physika.md) in Fluid settings and review the translation report.
   Without a usable GPU, combined bakes skip gas and continue rigid motion, fracture and debris.
@@ -124,14 +151,17 @@ Small [Blender Cloth imports](docs/cloth.md#how-the-importer-chooses-a-device) c
   [dust](blender/README.md#volume-playback) that settle against the solids.
 - **Renders without the add-on.** Blender stores rigid motion in the .blend. Geometry Nodes
   instances read chip motion from mesh caches and dust uses a Volume sequence.
-  Send the .blend, debris and dust folders, cloth `.pc2` files and imported `physika_gas_*`
+  Baked cloth, soft bodies and hair are in Blender's own caches.
+  Send the .blend, `blendcache_*`, debris and dust folders and imported `physika_gas_*`
   folders together to the render farm. Include `physika_liquid_*` for imported liquids. [Make imported Volume paths relative](docs/bake-with-physika.md)
   before moving the project.
 - **Control motion.** [Drive a body](docs/standalone.md#apply-forces) with forces and torque
   calculated every substep. Weld pieces into rigid compounds and read [impact events](engine/README.md#impact-events)
   to time sound or animation.
-- **Cloth.** [Pin a flag](docs/cloth.md), set wind and bake several sheets together.
-  Keep the PC2 files with the scene for playback.
+- **Cloth that doesn't go through itself.** Contact is checked all along the way of every step, not only at its end. What starts partly
+  inside something is moved apart before the first frame where that takes a short way.
+- **Soft bodies with an inside.** [What has an inside is solid](docs/soft-body.md) all the way through and keeps its volume,
+  also when its mesh has holes.
 - **Game engines.** [Play a GLB in Godot](docs/game-engines.md) or animate a single mesh
   with textures. Unity and Unreal shader examples are untested.
 - **Built for agents.** Use `pk.help("bake")` in Python or `v.help("mantaflow")` in Blender.
@@ -177,17 +207,42 @@ The same works from a terminal: `uvx physika bake scene.blend --json` and
 
 ## Benchmarks
 
-In development tests on Apple M2 Pro and NVIDIA L4, three 12 cm liquid scenes ran **1.9–2.4× as fast as Mantaflow**.
-These are ratios of median solve and mesh times with prescribed motion. Startup matters on
-short shots. On the L4 a 20-frame Quick Smoke bake took 1,508 ms immediately after install,
-271 ms warm and 459 ms in Blender's native solver.
-[See all six liquid comparisons, warm-up costs, Quick Smoke and cloth results](docs/benchmarks.md).
+**Cloth** against Blender 5.2.1, in 61 scenes that were made to be hard. *Clean* means that the cloth never goes through itself and at most a little into a body.
+
+* The same file, one press of each program's button, with the scene's own settings: ours is clean in 58, Blender in 17.
+* Tuned scene by scene Blender gets better. With the best of up to 8 usual settings it is clean in 30, with other weights, distances and quality up to 80 in 42.
+  The 12 that needed such care took about 22 tries in the middle one. In the other 19 we found no clean setting, which says how far we looked, not what Blender can do.
+* In three ours isn't clean: a skirt when its wearer sits down, trousers in a deep squat, and a stray point in the mesh.
+* **Time:** in our tests on an NVIDIA L4, Physika finished sooner than Blender's quickest clean setting in 34 of 40 cloth scenes: typically 1.6 times as fast, and 4 times with more than 5,000 points.
+  Blender ran on 8 threads of an AMD EPYC 7R13; a faster processor makes the lead smaller. Small cloth is about level, and some is faster in Blender. [All times](docs/benchmarks.md#how-long-it-takes)
+* **[On a Mac](docs/benchmarks.md#on-a-mac) small cloth takes longer than Blender's.**
+
+[All scenes, and what we counted](docs/benchmarks.md#cloth-against-blender)
+
+**Soft bodies** against Blender 5.2.1, 59 scenes, by how they hold and look, not by time. With the same file and one press each ours is better in 41 and alike in 18.
+With other settings, found scene by scene, Blender gets as good a result in most: then ours is better in 4, 50 are alike, and Blender's is better in 5.
+[How we judged, and those settings](docs/benchmarks.md#soft-bodies-against-blender). For hair there are no such measurements yet.
+
+**Particles** against Blender 5.2.1 for the same scene, at default settings. Above 1× Physika is faster.
+Each figure is the median scene on the second and later bakes.
+
+| | Particles | Boids |
+| --- | ---: | ---: |
+| Mac, M2 Pro | 2.65× | 1.91× |
+| Linux, NVIDIA L4 | 2.57× | 1.55× |
+| Windows, no GPU | 1.81× | 1.25× |
+
+These are mostly small scenes. Very small ones and the first bake of a session can take longer than Blender.
+
+[Rigid body and liquid timings](docs/benchmarks.md#liquid-against-mantaflow) come from 0.3.0.
 
 ## Install
 
-Blender 4.5+ on Apple Silicon (macOS 13+), Linux x64 (glibc 2.28+) or Windows x64.
+Blender 4.5+ on Apple Silicon (macOS 13+), Linux x64 (glibc 2.28+) or Windows x64. Look at [which computer cloth needs](docs/cloth.md#which-computer-it-needs) first.
 
-**From PyPI.** Install into your Blender profile, check it and bake a saved scene:
+**From PyPI.** Install into your Blender profile and check it. The last command expects
+a saved `scene.blend` with an active, dynamic rigid body. For a Cloth modifier on
+a mesh named Curtain, use `uvx physika bake scene.blend --cloth Curtain --json`.
 
 ```sh
 uvx physika install-blender
@@ -200,23 +255,28 @@ another destination or `--in-place` to replace the input. [Command line](python/
 
 **In Blender.** Download your platform's extension ZIP and `dominoes.blend` from the
 latest GitHub release. In Preferences → Add-ons → menu → **Install from Disk**, select the ZIP and
-enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**, then save.
+enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**, then save. For cloth start with
+[the first bake](docs/cloth.md#the-first-bake).
 
 [Build from source](blender/README.md#build-from-source)
 
 ## Limits
 
-- Rigid bodies and destruction run on the CPU. Bake cloth separately. It cannot push rigid colliders back.
+- Rigid bodies and destruction run on the CPU. Bake prescribed Blender colliders separately. Standalone [attachments](docs/constraints.md) can transmit forces back to rigid bodies.
 - Moving meshes collide as convex pieces, so gaps under about 1% of an object's size can close.
 - Detailed cut surfaces affect rendering. Collision hulls stay simple. Chips bounce off solids and do not push them.
 - Gas uses sparse grids. If a plume exceeds available tiles, increase voxel width.
+- Loads on standalone cloth welds and stitches can spike and break them early when fast motion raises the step count. [Leave a wide margin](docs/constraints.md#cloth-loads) and check the fastest motion.
+- A particle can still slip through a surface on a rare grazing hit, more often hundreds of metres from the origin.
+- Smoke, fire, liquids, hair and fur are previews.
+- Cloth, soft bodies and hair have [limits of their own](docs/limits.md): the graphics card, coarse meshes, a few settings that are refused.
 - Keep external caches beside the .blend and use **Clear** before editing a baked scene.
 
 [Coverage and differences from Blender](blender/README.md#coverage)
 
 ## Roadmap
 
-Future work includes soft bodies, sand, snow and mud.
+Future work includes sand, snow and mud.
 
 ## Licence
 

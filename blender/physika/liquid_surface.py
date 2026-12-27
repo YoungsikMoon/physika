@@ -77,6 +77,15 @@ def _contour(grid, level):
         native.physika_free(ptr)
 
 
+def _free_slabs(domain,solids,r):
+    free = [(domain[0]+r,domain[1]-r)]
+    for lo,hi in solids:
+        free = [piece for a,b in free for piece in subtract(a,b,lo-r,hi+r)]
+    if not free:
+        raise ValueError("No space for a liquid sample between solid boundaries.")
+    return free
+
+
 def _project(vertices,bounds,solids,radii=None):
     # Project onto the complement of the union. Resolving the nearest
     # face of each obstacle in turn can push a point through the floor.
@@ -98,11 +107,7 @@ def _project(vertices,bounds,solids,radii=None):
     domain = bounds if bounds is not None else np.array([[-np.inf]*3,[np.inf]*3])
     for r in ([0.] if radii is None else np.unique(radii[hits])):
         rows = hits if radii is None else hits[radii[hits]==r]
-        free = [(domain[0]+r,domain[1]-r)]
-        for lo,hi in solids:
-            free = [piece for a,b in free for piece in subtract(a,b,lo-r,hi+r)]
-        if not free:
-            raise ValueError("No space for a liquid sample between solid boundaries.")
+        free = _free_slabs(domain,solids,r)
         p = vertices[rows]
         best = np.full(len(rows),np.inf)
         for lo,hi in free:
@@ -150,66 +155,25 @@ def _polygons(grid,target,peak,bounds,solids):
     # Keep clipped coordinates in the precision of the boundary planes.
     # Rounding inward to float32 would mark a pinned face as free again.
     vertices = vertices.astype(float)
-    _project(vertices,bounds,solids)
     if bounds is not None or len(solids) or best[0]>.003*target:
-        faces = np.vstack((tris,quads[:,[0,1,2]],quads[:,[0,2,3]]))
-        # The quarter-sample displacement bound can require many steps
-        # after clipping. Keep improving while the measured error falls.
-        previous = np.inf
-        # Bound work even for an infeasible target by the number of
-        # quarter steps across the entire reconstruction grid.
+        domain = np.asarray(bounds if bounds is not None else [[-np.inf]*3,[np.inf]*3],dtype="<f8")
+        free = _free_slabs(domain,solids,0.)
+        fit = _native().physika_liquid_fit
+        doubles = np.ctypeslib.ndpointer(dtype="<f8",flags="C_CONTIGUOUS")
+        integer = ctypes.c_int
+        fit.argtypes = [doubles,integer,np.ctypeslib.ndpointer(dtype="<i4",ndim=2,flags="C_CONTIGUOUS"),
+                        integer,ctypes.c_double,doubles,doubles,integer,doubles,integer,integer,
+                        ctypes.c_double,ctypes.POINTER(ctypes.c_double)]
+        fit.restype = ctypes.c_bool
+        volume = ctypes.c_double()
         limit = int(np.ceil(4*np.linalg.norm(grid.shape)))
-        for iteration in range(limit+1):
-            a,b,c = vertices[faces].transpose(1,0,2)
-            normals = np.cross(b-a,c-a)
-            volume = np.sum(a*normals,dtype=float)/6
-            error = np.copysign(target,volume)-volume
-            if abs(error)<=.003*target:
-                break
-            if iteration and abs(error)>=previous:
-                # Signed volume is cubic along the linearized normal
-                # step. Backtrack from the last accepted configuration
-                # if clipping or an overshoot makes the residual worse.
-                vertices = accepted.copy()
-                step *= .5
-                if iteration==limit or abs(step)<=np.spacing(float(max(grid.shape))):
-                    break
-                vertices += normal*step
-                _project(vertices,bounds,solids)
-                continue
-            if iteration==limit:
-                break
-            accepted = vertices.copy()
-            previous = abs(error)
-            gradient = np.zeros_like(vertices)
-            for corner in faces.T:
-                np.add.at(gradient,corner,normals/6)
-            if bounds is not None:
-                # Pinned coordinates cannot contribute work against a
-                # solid. Redistribute the residual over the free surface.
-                gradient[((vertices<=bounds[0]) & (error*gradient<0)) |
-                         ((vertices>=bounds[1]) & (error*gradient>0))] = 0
-            if len(solids):
-                # Probe the permitted direction at the active faces of
-                # the solid union, including corners shared by two boxes.
-                probe = np.nextafter(vertices, vertices+np.sign(error)*gradient)
-                _project(probe,bounds,solids)
-                gradient[probe==vertices] = 0
-            # Use normal displacement per unit area. Otherwise a few
-            # stretched quads set the step for the whole component and
-            # the fit stalls as soon as a thin sheet touches a wall.
-            area = np.linalg.norm(gradient,axis=1,keepdims=True)
-            free = area.sum()
-            if not free:
-                break
-            normal = np.divide(gradient,area,out=gradient,where=area>0)
-            step = np.clip(error/free,-.25,.25)
-            vertices += normal*step
-            _project(vertices,bounds,solids)
-        a,b,c = vertices[faces].transpose(1,0,2)
-        volume = abs(np.sum(a*np.cross(b-a,c-a),dtype=float)/6)
-        if abs(volume-target)>.003*target:
-            warnings.warn(f"Liquid component volume residual {volume/target-1:+.3%}",RuntimeWarning)
+        if not fit(vertices,len(vertices),quads,len(quads),target,np.ascontiguousarray(domain),
+                   np.ascontiguousarray(solids,dtype="<f8"),len(solids),
+                   np.ascontiguousarray(free,dtype="<f8"),len(free),limit,
+                   np.spacing(float(max(grid.shape))),ctypes.byref(volume)):
+            raise ValueError("Cannot fit liquid contour.")
+        if abs(volume.value-target)>.003*target:
+            warnings.warn(f"Liquid component volume residual {volume.value/target-1:+.3%}",RuntimeWarning)
     return vertices,tris,quads
 
 
@@ -217,6 +181,8 @@ def _mesh_planes(box, inward):
     # Pick representable boundary planes before fitting. Rounding the
     # fitted vertices to float32 can then never cross these planes.
     exact = np.asarray(box,float)
+    if exact.shape!=(2,3):
+        raise ValueError("Expected two liquid boundary corners.")
     planes = exact.astype("f")
     sign = np.array([[1.],[-1.]]) * (1 if inward else -1)
     wrong = sign*planes < sign*exact
@@ -226,7 +192,7 @@ def _mesh_planes(box, inward):
 
 def surface(points, voxel, smoothing=4, samples=3, bounds=None, solids=()):
     points = np.asarray(points)
-    if not len(points) or not (voxel>0 and samples>0 and smoothing>=0):
+    if points.ndim!=2 or points.shape[1]<3 or not len(points) or not (voxel>0 and samples>0 and smoothing>=0):
         raise ValueError("Invalid liquid surface dimensions.")
     xyz = np.ascontiguousarray(points[:,:3],dtype="<f8")
     weight = points[:,3] if points.shape[1]>3 else np.ones(len(points))
@@ -345,13 +311,16 @@ def _component(points, voxel, smoothing, samples, bounds, solids):
     # in contiguous storage instead of issuing one atomic update per sample.
     density = np.zeros(shape, dtype=np.float32)
     index = np.ravel_multi_index(tuple(lo.T),shape)
-    dx,dy,dz = (q-lo).T
-    amount = weight*(~micro)*scale**3
-    for i,j,k in np.ndindex(2,2,2):
-        offset = (i*shape[1]+j)*shape[2]+k
-        w = amount*(dx if i else 1-dx)*(dy if j else 1-dy)*(dz if k else 1-dz)
-        bins = np.bincount(index,w)
-        density.ravel()[offset:offset+len(bins)] += bins
+    amount = np.ascontiguousarray(weight*(~micro)*scale**3,dtype="<f8")
+    deposit = _native().physika_liquid_density
+    array = np.ctypeslib.ndpointer
+    deposit.argtypes = [array(dtype="<f4",ndim=3,flags="C_CONTIGUOUS"),
+                        ctypes.c_int,ctypes.c_int,ctypes.c_int,
+                        array(dtype="<f8",ndim=2,flags="C_CONTIGUOUS"),
+                        array(dtype="<f8",ndim=1,flags="C_CONTIGUOUS"),ctypes.c_int]
+    deposit.restype = ctypes.c_bool
+    if not deposit(density,*shape,np.ascontiguousarray(q),amount,len(q)):
+        raise ValueError("Cannot rasterize liquid density.")
     # Smooth across a marker spacing before contouring the bulk.
     if smoothing:
         smooth = _native().physika_liquid_smooth

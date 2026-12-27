@@ -22,9 +22,10 @@ struct Params {
   float sootColor[3];
   uint32_t sinks;
   float flameLow;
+  uint32_t emitPass, emitRows;
 };
 struct Source {
   float p[3], area, v[3], birth, kick, end, incident[3], scale=1;
 };
-static_assert(sizeof(Params) == 260 && sizeof(Source) == 56);
+static_assert(sizeof(Params) == 268 && sizeof(Source) == 56);
 }

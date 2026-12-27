@@ -25,7 +25,9 @@ static float damping_for_step(float damping, float dt) {
   // Blender stores the fraction lost in one second. Give Jolt's linear
   // step the same velocity multiplier, even for high damping or large steps.
   if (dt == 0) return 0;
-  return damping == 1 ? 1.f / dt : -std::expm1(dt * std::log1p(-damping)) / dt;
+  // Round upward so max(0, 1 - rate*dt) is exactly zero even with FMA.
+  if (damping == 1) return std::nextafter(1.f / dt, std::numeric_limits<float>::infinity());
+  return -std::expm1(dt * std::log1p(-damping)) / dt;
 }
 
 RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, bool dynamic, bool cache) {

@@ -15,7 +15,7 @@ Select the ZIP in Preferences → Add-ons → menu → Install from Disk and ena
 
 ## Use
 
-See [cloth](../docs/cloth.md) for pinned meshes and [game engines](../docs/game-engines.md) for export.
+See [particles and bake fixes](../docs/particles.md), [cloth](../docs/cloth.md) for pinned meshes and [game engines](../docs/game-engines.md) for export.
 To apply a force at every substep, call `v.force(ball, "-inputs.k * p.velocity", inputs={"k": 2})`
 on an active rigid body before baking. See [force programs](../docs/standalone.md#apply-forces).
 
@@ -170,7 +170,7 @@ Catch `v.Error` and inspect `exc.report` for `ok`, `code`, `module`, `message`, 
 `path` and `estimate`. For example, `smoke.unknown_key` suggests a spelling and lists valid keys.
 Use `v.help("debris")` or `physika help debris --json` for the schema.
 
-**Smoke and fire (Preview)** require a Metal or Vulkan GPU. Fireballs can split or fade early. Attach a small rigid emitter at the wick or fuel surface.
+Fire needs a Metal or Vulkan GPU. Attach a small rigid emitter at the wick or fuel surface.
 A kinematic target can burn without breaking. The fuel outlet follows the piece origin. A large
 solid can enclose the outlet and block it. Use several exposed emitters for a larger fire.
 `v.fire(wick, material="wood", start=.5, duration=2, wind_x=1.5)` ignites half a second
@@ -316,33 +316,6 @@ Presets include water, honey, mud. Water, with 24 voxels along the longest dimen
 | vx | m/s | -100–100 | 0, 0, 0 |
 | vy | m/s | -100–100 | 0, 0, 0 |
 | vz | m/s | -100–100 | 0, 0, 0 |
-
-### cloth
-
-`v.cloth(banner, material="cotton", pins="Hem", wind_x=5)`
-
-One triangle or polygon mesh. Pins follow a named vertex group.
-
-Bake cloth records to native PC2 Mesh Caches beside the saved blend.
-
-Presets include cotton, silk, denim, leather, rubber_sheet, sail. Cotton unless specified.
-
-| Preset | density (kg/m²) | stretch (m/N) | bend (1/(N·m)) | friction (ratio) | shell (m) |
-| --- | --- | --- | --- | --- | --- |
-| cotton | 0.18 | 8e-05 | 0.08 | 0.45 | 0.006 |
-| silk | 0.065 | 0.00015 | 0.3 | 0.22 | 0.004 |
-| denim | 0.42 | 3e-05 | 0.012 | 0.55 | 0.008 |
-| leather | 0.8 | 6e-05 | 0.004 | 0.62 | 0.009 |
-| rubber_sheet | 1.1 | 0.003 | 0.05 | 0.85 | 0.006 |
-| sail | 0.25 | 1.2e-05 | 0.02 | 0.3 | 0.006 |
-
-| Override | Unit | Range | Defaults in preset order |
-| --- | --- | --- | --- |
-| pins | vertex group | name | unpinned |
-| wind_x | m/s | -100–100 | 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 |
-| wind_y | m/s | -100–100 | 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 |
-| wind_z | m/s | -100–100 | 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 |
-
 
 ### Chip playback
 

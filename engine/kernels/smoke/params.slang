@@ -20,7 +20,16 @@ struct Params {
     float sootColor[3];
     uint sinks;
     float flameLow; // authored reaction curve, in excess K
+    // Dust emission: each cell walks the sources of its tile in passes of
+    // emitCost. Later passes run on the rows listed from word emitRows of the
+    // source directory, those whose cells can have work left.
+    uint emitPass;
+    uint emitRows;
 };
+// A source within reach of a cell costs a march to it, any other a distance.
+// The host counts on emitCost/emitNear sources per pass (passes.h).
+static const uint emitNear=16;
+static const uint emitCost=64*emitNear;
 [[vk::binding(0,0)]] StructuredBuffer<Params> parameters;
 int3 boxLow(Params c) { return int3(c.lowX,c.lowY,c.lowZ); }
 int3 boxHigh(Params c) { return int3(c.highX,c.highY,c.highZ); }

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <vector>
 #include "smoke_emit.cpp"
+#include "../solvers/smoke/passes.h"
 
 // A clipped stationary segment in open air. The inlet displaces the
 // requested volume and supplies unit-concentration fuel regardless of
@@ -29,9 +32,10 @@ int main() {
   p.premix_0=.08f;
   float mixed[512]{}, heating[512]{};
   float color[1536]{}, tint[1536]{}, sink[512]{};
+  uint32_t faults[1]{};
   GlobalParams_0 globals{{&p,1},{keys,3},{lookup,2},{size,2},{{field,512}},
                          {{mac,1728}},{{aperture,1728}},{source,14},{{result,512}},
-                         {{dv,512}},{before,512},{bins,8},{mixed,512},{heating,512},{color,1536},{tint,1536},{sink,512}};
+                         {{dv,512}},{before,512},{bins,8},{mixed,512},{heating,512},{color,1536},{tint,1536},{sink,512},{faults,1}};
   ComputeVaryingInput range{};
   range.endGroupID={1,1,1};
   auto emit=[&](Q inlet=Q{}) {
@@ -161,5 +165,107 @@ int main() {
   std::fill_n(aperture,1728,0.f);
   emit(supply);
   if(result[i].x!=0 || result[i].y!=0 || result[i].z!=0 || dv[i].w!=0) return 16;
+  if(faults[0]) return 40;
+  // An obstacle test two cells from the outlet takes two occlusion steps.
+  // A consistent one-tile directory (mask 1) admits 23. A corrupt slot
+  // count (mask 0) admits one: the march must stop and report its bit.
+  std::fill_n(aperture,1728,1.f);
+  p.obstacles_0=1;
+  p.base_0=5+3*8+3*64;
+  emit();
+  if(faults[0]) return 41;
+  size[1]=0;
+  emit();
+  if(faults[0]!=64) return 42;
+  size[1]=1;
+  faults[0]=0;
+  // A long dust window takes passes of emitSources sources in reach of the
+  // threadgroup. Each carries density, velocity and its place through its
+  // output, so the result is that of a pass for every single source, bit for
+  // bit. Fillers reach the group's layer of cells but not this cell.
+  constexpr uint32_t many=150, pass=physika::smoke::emitSources, fill=(many+1)*pass;
+  static_assert(pass==64);
+  std::vector<float> burst(14*(many+fill+1));
+  for (uint32_t k=0;k<many+fill+1;++k) {
+    float* u=&burst[14*k];
+    u[0]=(3+.03f*(k%7))*h; u[1]=(3+.05f*(k%5))*h; u[2]=(2.6f+.04f*(k%11))*h;
+    u[3]=.0001f*(1+k%3); u[4]=.3f*(k%4); u[5]=-.2f; u[6]=.1f*(k%2);
+    u[7]=0; u[8]=.5f; u[9]=0; u[13]=1;
+    if (k>=many) { u[0]=10.8f*h; u[1]=u[2]=3*h; }
+  }
+  // The rows of later passes follow the directory. The tile is row 0.
+  auto batched=globals;
+  batched.source_0={burst.data(),burst.size()};
+  auto walk=[&](std::vector<uint32_t> runs, uint32_t n) {
+    std::vector<uint32_t> bins{1,0,0,0,6,uint32_t(6+runs.size())};
+    bins.insert(bins.end(),runs.begin(),runs.end());
+    p.emitRows_0=uint32_t(bins.size());
+    bins.push_back(0);
+    batched.bins_0={bins.data(),bins.size()};
+    p.emitPass_0=n;
+    smoke_emit(&range,nullptr,&batched);
+  };
+  auto unfinished=[&] { return std::signbit(result[i].x); };
+  p.burn_0=p.premixed_0=0;
+  p.obstacles_0=1;
+  p.base_0=i;
+  p.first_source_0=0;
+  p.sources_0=many+fill+1;
+  for (int k=0;k<512;++k) field[k]=Q{.2f,0,0,0};
+  result[i]=dv[i]=Q{};
+  walk({many,many+pass+1},0);
+  if (!unfinished() || dv[i].x!=pass) return 43;
+  for (uint32_t k=0;k<many;++k) {
+    auto before=(k+1)*pass;
+    walk({many,many+before,k,k+1,many,many+pass-(k+1==many ? 1u : 0u)},k+1);
+    if (unfinished()!=(k+1<many)) return 43;
+  }
+  Q whole=result[i], push=dv[i];
+  if (whole.x<=.2f) return 43;
+  auto equal=[&](Q a, Q b) { return !std::memcmp(&a,&b,sizeof(Q)); };
+  // A gap between two runs doesn't count, and a finished cell stays as it is.
+  result[i]=dv[i]=Q{};
+  for (uint32_t n=0;n<5;++n) {
+    walk({0,90,90,many},n);
+    if (unfinished()!=(n<2)) return 44;
+  }
+  if (!equal(result[i],whole) || !equal(dv[i],push)) return 44;
+  // Only sources of the window count.
+  p.first_source_0=100;
+  p.sources_0=1;
+  walk({100,101},0);
+  Q single=result[i], kick=dv[i];
+  walk({0,many},0);
+  if (!equal(result[i],single) || !equal(dv[i],kick)) return 45;
+  if (faults[0]) return 46;
+
+  // Tiles that fill up one after another, as pieces of a wall do, share
+  // their passes. A cut through the common source list took one for each.
+  using namespace physika::smoke;
+  constexpr uint32_t active=1300, longest=5*emitSources+1;
+  std::vector<uint32_t> counts(active);
+  for (uint32_t row=0;row<active;++row) counts[row]=row%3 ? row%200 : 0;
+  counts[700]=longest;
+  std::vector<Walk> walks;
+  for (uint32_t row=0;row<active;++row) if (counts[row]) walks.push_back({row,counts[row]});
+  auto passes=emission(walks,active,false);
+  std::vector<uint32_t> walked(active);
+  uint32_t last=0, later=0;
+  for (auto& e:passes) {
+    if (!e.rows || e.rows>emitRows || !e.units) return 47;
+    last=std::max(last,e.pass);
+    later+=e.pass>0;
+    for (uint32_t k=e.row;k<e.row+e.rows;++k) {
+      auto row=e.pass ? walks.at(k).row : k;
+      // A later pass holds nothing but tiles that have sources left.
+      if (e.pass && counts[row]<=e.pass*emitSources) return 48;
+      if (walked[row]!=std::min(counts[row],e.pass*emitSources)) return 49;
+      walked[row]=std::min(counts[row],(e.pass+1)*emitSources);
+    }
+  }
+  if (walked!=counts || last!=(longest-1)/emitSources) return 50;
+  if (passes.size()-later!=3 || later>5*3) return 51;
+  walks={{3,5000}};
+  if (emission(walks,active,true).size()!=3 || !walks.empty()) return 52;
   return 0;
 }

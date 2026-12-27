@@ -88,6 +88,7 @@ struct ConstraintRec {
 };
 
 struct Solver::State {
+  const Body &anchor_body(size_t row) const;
   std::vector<Shard> births;
   std::vector<size_t> roots;
   std::set<size_t> live_shards;

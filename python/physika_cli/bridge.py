@@ -1,5 +1,6 @@
 """Executed by Blender's Python in background mode."""
 from contextlib import nullcontext, suppress
+import errno
 import json
 import os
 from pathlib import Path
@@ -144,12 +145,57 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
                         path.unlink()
                 raise
 
+    def embed():
+        """The output holds its frames itself. The files of the project's disk caches are the user's: they are neither
+        written over nor, when the timeline goes to an unbaked cache's first frame, deleted by Blender."""
+        found = False
+        for m in (m for obj in bpy.data.objects for m in obj.modifiers):
+            of = m if m.type in {"CLOTH", "SOFT_BODY"} else m.particle_system if m.type == "PARTICLE_SYSTEM" else None
+            chosen = of.point_cache.point_caches.active_index if of else 0
+            for i in range(len(of.point_cache.point_caches) if of else 0):
+                of.point_cache.point_caches.active_index = i  # a list that was got from another one of them sets nothing
+                c = of.point_cache
+                if c.use_disk_cache and not c.use_external:
+                    if not c.is_baked:
+                        c.use_external = True  # so that Blender looks for nothing there
+                        c.filepath = os.path.join(bpy.app.tempdir, "physika-none", "")
+                    c.use_disk_cache = False
+                    c.use_external = False
+                    found = True
+            if of:
+                of.point_cache.point_caches.active_index = chosen
+        folder = Path(bpy.data.filepath)
+        folder = folder.with_name("blendcache_" + folder.stem)
+        return dict(note=f"The cache files in {folder} stay as they were. The new frames are in {output}.") if found and folder.is_dir() else {}
+
     if overwrite and sys.platform == "win32":
         windows_output("--check-replacement")
     if cloth is not None:
-        save(addon.cloth_import.bake_modifier(bpy.context, scene.objects.get(cloth), addon.ENGINE, target))
+        sheet = scene.objects.get(cloth)
+        kinds = {m.type: m for m in sheet.modifiers} if sheet else {}
+        note = embed()
+        if "SOFT_BODY" in kinds or "CLOTH" in kinds:
+            save(addon.bake_cloth(sheet) | note)
+        else:
+            raise ValueError(f"{cloth} is no mesh with Cloth or Soft Body.")
     else:
-        addon.bake_project(scene, target, save)
+        try:
+            addon.bake_project(scene, target, save)
+        except addon.Error as exc:
+            if exc.code == "bake.unsupported" and not scene.rigidbody_world:
+                sheet = next((o for o in scene.objects if o.type == "MESH"
+                              and any(m.type == "CLOTH" for m in o.modifiers)), None)
+                if sheet:
+                    name = sheet.name
+                    if name.isidentifier():
+                        hint = f"Pass --cloth {name}"
+                    elif all(c.isalnum() or c in " ._-" for c in name):
+                        hint = f'Pass --cloth="{name}"'
+                    else:
+                        hint = f"Use --cloth with the object name {name!r} as a single literal argument"
+                    exc.report["fix"] = (f"{hint} to bake its Cloth modifier "
+                                         "or add a rigid body world with a dynamic body.")
+            raise
 
 
 def write_report(result):
@@ -169,5 +215,10 @@ try:
 except Exception as exc:
     result = getattr(exc, "report", dict(ok=False, code="cli.failed", module="cli", message=str(exc),
                                          fix="Check the project and run physika doctor --json."))
+    cause = exc if isinstance(exc, OSError) else exc.__cause__
+    if (command == "bake" and isinstance(cause, OSError) and cause.filename
+            and cause.errno in (errno.EACCES, errno.EROFS, errno.EPERM)
+            and Path(cause.filename).is_relative_to(Path(paths[1]).parent)):
+        result["fix"] = "Choose a writable project folder with -o /path/to/result.blend."
 if result is not None:
     write_report(result)

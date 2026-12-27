@@ -24,7 +24,7 @@ from .take import Take
 @contextmanager
 def executable(binary="physika_engine"):
     with TemporaryDirectory() as tmp, ZipFile(physika_cli.HERE / "extension.zip") as archive:
-        (member,) = [n for n in archive.namelist() if Path(n).stem == binary]
+        (member,) = [n for n in archive.namelist() if n.startswith("bin/") and Path(n).stem == binary]
         path = Path(archive.extract(member, tmp))
         path.chmod(0o700)
         yield path
@@ -57,9 +57,7 @@ def solve(source, output, threads, checkpoint_every, resume=None, *, export_gas=
             terminal = message.splitlines()[-1] if message else ""
             if terminal.startswith("ERROR {"):
                 detail = json.loads(terminal[6:])
-                error = Error(detail["module"], "engine", detail["message"], detail["fix"])
-                error.report, error.code = detail, detail["code"]
-                raise error
+                raise Error.from_engine(detail)
             raise ValueError(message or f"Engine exit {process.returncode}")
         for line in messages.splitlines():
             if line.startswith("WARNING "):
@@ -132,18 +130,29 @@ class Writer(intent_v2.Writer):
     @staticmethod
     def local_frame(pieces, identifier, anchor):
         i = identity.row(identifier)
-        inv = pieces["orient"][i] * np.array([-1, -1, -1, 1])
+        return Writer.relative_frame(pieces["P"][i], pieces["orient"][i], anchor)
+
+    @staticmethod
+    def relative_frame(position, orient, anchor):
+        inv = orient * np.array([-1, -1, -1, 1])
         a, b = inv[:3], anchor[3:6]
         return (
-            rotate(inv, anchor[:3] - pieces["P"][i]),
+            rotate(inv, anchor[:3] - position),
             (*(inv[3] * b + anchor[6] * a + np.cross(a, b)), inv[3] * anchor[6] - a @ b),
         )
 
-    def emit(self, o, order):
+    def collision_shape(self, o, *, active=None):
+        if active is None:
+            active = not o.static
         params = dict(data=o.data)
-        if o.kind == "MESH" and not o.static:
+        if o.kind == "MESH" and active:
             params["mean_square"] = np.mean(o.vertices**2, axis=0)
-        shape = self.shape(o.kind, params)
+        children = [dict(shape=self.collision_shape(c, active=active), P=c.position, orient=c.orient,
+                         scale=(1, 1, 1), margin=c.margin) for c in getattr(o, "children", ())]
+        return self.shape(o.kind, params, children)
+
+    def emit(self, o, order):
+        shape = self.collision_shape(o)
         # Native prototype layout: points, triangle indices, corner UVs,
         # corner normals, face material slots. No authored attributes yet.
         mesh = self.asset(
@@ -191,6 +200,12 @@ class Scene:
     @staticmethod
     @public("help", "Pass a module name.")
     def help(module):
+        if module == "constraint":
+            from .constraints import KINDS
+            return dict(ok=True, module=module, kinds=KINDS[:-1],
+                        example='scene.constraint("attach", (sheet, 0), target=(0, 0, 1), break_force=5)',
+                        targets="Deformable (mesh, index), world XYZ, or a rigid body with a local "
+                                "anchor or surface=(start, end) segment. Key by frame or call with seconds.")
         spec = schema.help(module)
         if module == "bake":
             return dict(ok=True, module=module, example='take = scene.bake("shot.vsim", frames=48)',
@@ -198,7 +213,7 @@ class Scene:
                         output="Check take.inspect()['report'].get('gas_skipped') for gas. See pk.help('export').")
         if module == "rigid":
             return dict(ok=True, module=module, example='scene.sphere("Ball", .2, position=(0, 0, 2), mass=10)',
-                        targets="Use scene.box, scene.sphere or scene.mesh. SI units, Z up. Set static=True "
+                        targets="Use box, sphere, capsule, cylinder, mesh or compound. SI units, Z up. Set static=True "
                                 "for a fixed collider or velocity=(x, y, z) in m/s for a moving body.")
         if module == "export-vdb":
             spec["example"] = 'take.export_vdb("volumes")'
@@ -268,6 +283,10 @@ class Scene:
         self.stepping = steps("substeps", substeps), steps("iterations", iterations)
         self.bodies, self.joints, self.records = [], [], []
         self._cloth = {}
+        self._winds = {}
+        self._links = []
+        self._volumes = {}
+        self._shapes = {}
         self._flows = {}
         self._names = {}
         self._items = {}
@@ -302,6 +321,8 @@ class Scene:
             raise ValueError("Static colliders cannot have velocity")
         if not 0 < mass <= 1e9 or not isinstance(material, Material):
             raise ValueError("Use positive mass up to 1e9 kg and a Material")
+        if not 0 <= margin <= 1e9:
+            raise ValueError("Use a finite nonnegative margin in metres")
         o = self._add(name)
         o.kind, o.data = kind, data
         o.vertices, o.faces = np.asarray(vertices, float), np.asarray(triangles, int)
@@ -323,14 +344,56 @@ class Scene:
             faces.extend([(i, j, j + 4), (i, j + 4, i + 4)])
         return self._body(name, vertices * half, faces, "BOX", tuple(half), **kw)
 
+    @public("capsule", "Give a radius and total height including caps, along local Z.")
+    def capsule(self, name, radius=.25, height=1, **kw):
+        if not 0 < 2*radius <= height < math.inf:
+            raise ValueError("Height must be at least the diameter")
+        return self._round(name, radius, height/2-radius, "CAPSULE", **kw)
+
+    @public("cylinder", "Give a positive radius and height along local Z.")
+    def cylinder(self, name, radius=.25, height=1, **kw):
+        if not 0 < radius < math.inf or not 0 < height < math.inf:
+            raise ValueError("Invalid cylinder dimensions")
+        vertices = [(radius*math.cos(i*math.pi/16), radius*math.sin(i*math.pi/16), z)
+                    for z in (-height/2, height/2) for i in range(32)]
+        faces = []
+        for i in range(32):
+            j = (i+1)%32
+            faces.extend([(i,j,j+32),(i,j+32,i+32)])
+            if 0 < i < 31:
+                faces.extend([(0,j,i),(32,i+32,j+32)])
+        return self._body(name, vertices, faces, "CYLINDER", (radius,height/2), **kw)
+
+    @public("compound", "Create the children in a separate Scene, in parent-local metres.")
+    def compound(self, name, children, **kw):
+        parts = list(children)
+        if not parts or kw.get("margin", 0):
+            raise ValueError("Supply parts and set margins on the individual parts")
+        vertices, faces, offset = [], [], 0
+        for part in parts:
+            if (not isinstance(part, Item) or not hasattr(part, "vertices") or part in self.bodies
+                    or part.velocity.any() or part.angular_velocity.any()):
+                raise ValueError("Use stationary shape templates from a separate scene")
+            vertices.append(rotate(part.orient, part.vertices) + part.position)
+            faces.append(part.faces + offset)
+            offset += len(part.vertices)
+        obj = self._body(name, np.vstack(vertices), np.vstack(faces), "COMPOUND", (), **kw)
+        obj.children = deepcopy(parts)
+        return obj
+
     @public("sphere", "Use a positive radius in metres.")
     def sphere(self, name, radius=0.5, **kw):
         if not 0 < radius < math.inf:
             raise ValueError("Invalid radius")
-        vertices, faces = [(0, 0, -1)], []
-        for j in range(1, 12):
-            z = -math.cos(j * math.pi / 12)
-            r = math.sin(j * math.pi / 12)
+        return self._round(name, radius, 0, "SPHERE", **kw)
+
+    def _round(self, name, radius, half, kind, **kw):
+        vertices, faces = [(0, 0, -radius-half)], []
+        rings = [*range(1, 7), *range(6 if half else 7, 12)]
+        top = 1 + len(rings)*24
+        for row, j in enumerate(rings):
+            z = -radius*math.cos(j * math.pi / 12) + (-half if row < 6 else half)
+            r = radius*math.sin(j * math.pi / 12)
             for i in range(24):
                 a = i * math.pi / 12
                 vertices.append((r * math.cos(a), r * math.sin(a), z))
@@ -341,9 +404,10 @@ class Scene:
                 else:
                     faces.extend([(k - 24, n - 24, n), (k - 24, n, k)])
                 if j == 11:
-                    faces.append((k, n, 265))
-        vertices.append((0, 0, 1))
-        return self._body(name, np.array(vertices) * radius, faces, "SPHERE", (radius,), **kw)
+                    faces.append((k, n, top))
+        vertices.append((0, 0, radius+half))
+        data = (radius,) if kind == "SPHERE" else (radius, radius+half)
+        return self._body(name, vertices, faces, kind, data, **kw)
 
     @public("mesh", "Pass local XYZ vertices and zero-based triangle indices.")
     def mesh(self, name, vertices, triangles, *, convex=True, **kw):
@@ -596,6 +660,72 @@ class Scene:
         box.mass = mass
         return box
 
+    @public("constraint", "Use a declared point and a second point, rigid body or world target in SI units.")
+    def constraint(self, kind, a, b=None, **options):
+        from .constraints import declare
+        return declare(self, kind, a, b, **options)
+
+    @public("constraint", "Give one world XYZ per vertex in the original mesh order.")
+    def rest_shape(self, mesh, positions):
+        from .constraints import point, shape_channel
+        point(self, (mesh, 0))
+        self._shapes[mesh] = shape_channel(mesh, positions)
+
+    @public("constraint", "Choose a closed cloth mesh and a positive volume in cubic metres.")
+    def rest_volume(self, mesh, volume, *, pressure_scale):
+        from .constraints import channel, number, point
+        point(self, (mesh, 0))
+        self._volumes[mesh] = channel(volume, "volume", positive=True), number(pressure_scale, "pressure_scale", True)
+
+    @public("cloth", "Use outward boundary faces, positive tetrahedra and SI material values.")
+    def volumetric(self, mesh, tetrahedra, *, pins=(), young=30000, poisson=.45,
+                   density=1000, thickness=.001, friction=0, steps=24):
+        """Fill a boundary mesh using tetrahedra indexed into its vertex array."""
+        from .constraints import number
+        cells = np.asarray(tetrahedra)
+        if (mesh not in self.bodies or cells.ndim != 2 or cells.shape[1] != 4
+                or cells.dtype.kind not in "iu" or not 0 < len(cells) <= 1000000
+                or cells.min() < 0 or cells.max() >= len(mesh.vertices)
+                or not -1 < poisson < .5 or type(steps) is not int or not 1 <= steps <= 512):
+            raise ValueError("Use four in-range indices per tet, -1 < Poisson ratio < .5 and 1–512 steps")
+        data = dict(element="solid", cells=cells.tolist(), young=number(young, "young", True),
+                    poisson=float(poisson), density=number(density, "density", True), steps=steps)
+        row = self.cloth(mesh, pins=pins, friction=friction, thickness=number(thickness, "thickness", True))
+        self._cloth[row["name"]].update(data)
+        return dict(row, **data)
+
+    @public("cloth", "Supply ordered world-space XYZ guides and finite elastic constants.")
+    def hair(self, name, guides, *, radius=.001, density=1300, young=4e9, shear=1.5e9,
+             drag=0, friction=0, root_pins=0, steps=24):
+        """Return a point owner. Link unpinned roots using flattened guide indices."""
+        from .constraints import number
+        if (type(root_pins) is not int or root_pins not in (0, 1, 2)
+                or type(steps) is not int or not 1 <= steps <= 512):
+            raise ValueError("Choose 0–2 root pins and 1–512 steps")
+        data = dict(element="hair", radius=number(radius, "radius", True),
+                    density=number(density, "density", True), young=number(young, "young", True),
+                    shear=number(shear, "shear", True), drag=number(drag, "drag"),
+                    root_pins=root_pins, steps=steps, offsets=[0])
+        if not (1e-7 <= radius <= 1 and 1 <= density <= 1e5 and 1 <= young <= 1e13 and 1 <= shear <= 1e13):
+            raise ValueError("Hair material outside the supported SI range")
+        points, segments, pins = [], [], []
+        for guide in guides:
+            keys = np.asarray(guide, float)
+            if (keys.ndim != 2 or keys.shape[1] != 3 or not 2 <= len(keys) <= 1024
+                    or not np.isfinite(keys).all() or np.any(np.linalg.norm(np.diff(keys, axis=0), axis=1) <= 1e-8)):
+                raise ValueError("Use 2–1024 finite keys per guide with nonzero segment lengths")
+            start = len(points)
+            points.extend(keys)
+            data["offsets"].append(len(points))
+            pins.extend(range(start, start+root_pins))
+            segments.extend((i, i+1, i+1) for i in range(start, len(points)-1))
+        if not points:
+            raise ValueError("Supply at least one guide")
+        obj = self.mesh(name, points, segments, convex=False)
+        row = self.cloth(obj, pins=pins, friction=friction)
+        self._cloth[row["name"]].update(data)
+        return obj
+
     @public("cloth", "Use a scene mesh, zero-based pin indices and wind in m/s.")
     def cloth(self, mesh, name=None, material=None, *, pins=(), wind=None, **overrides):
         if mesh not in self.bodies:
@@ -604,6 +734,11 @@ class Scene:
         if any(isinstance(i, bool) or not isinstance(i, (int, np.integer))
                or not 0 <= i < len(mesh.vertices) for i in indices):
             raise ValueError("Invalid cloth pin index")
+        drive = None
+        if isinstance(wind, dict) or callable(wind):
+            from .constraints import channel
+            drive = channel(wind, "wind", xyz=True)
+            wind = drive(1, float(self._registry.render.fps))
         if wind is not None:
             for axis, value in zip("xyz", vector(wind)):
                 if "wind_" + axis in overrides:
@@ -613,6 +748,10 @@ class Scene:
         options = controls(len(mesh.vertices), indices, overrides)
         row = self._declare("cloth", mesh, name, material, overrides)
         self._cloth[row["name"]] = options
+        if drive:
+            self._winds[row["name"]] = drive
+        else:
+            self._winds.pop(row["name"], None)
         return dict(row, **deepcopy(options))
 
     @public("debris", "Check help('debris') and the target meshes.")
@@ -644,6 +783,7 @@ class Scene:
             if (row["kind"], row["name"]) == (kind, name):
                 if kind == "cloth":
                     del self._cloth[name]
+                    self._winds.pop(name, None)
                 if kind == "liquid":
                     self._flows.pop(name, None)
                 del self.records[index]
@@ -674,10 +814,12 @@ class Scene:
             return {item.key for o in objects for item in (o, o.parent) if item}
 
         kinds = {row["kind"] for row in self.records}
+        if (self._links or self._volumes or self._shapes) and "cloth" not in kinds:
+            raise ValueError("Restore the cloth declarations for authored constraints")
         if "cloth" in kinds:
             from .fabric import bake
-            if kinds != {"cloth"} or self.joints or checkpoint_every is not None or emitters:
-                raise ValueError("Bake cloth separately without joints, fracture or checkpoints")
+            if kinds != {"cloth"} or checkpoint_every is not None or emitters:
+                raise ValueError("Bake cloth separately without fracture or checkpoints")
             return bake(self, path, frames)
         sources = self._sources()
         if sources:

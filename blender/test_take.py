@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run in factory-startup Blender with --disable-autoexec."""
+"""Run with the installed extension, in a fresh profile and with --disable-autoexec."""
 import hashlib
+from importlib import import_module
 import json
 from pathlib import Path
-import sys
 import tempfile
 
 import bpy
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).parent))
-from physika import cache, identity, take
-from physika.schema import Error
+from physika import _addon as addon
+cache, identity, take, physika_vsim, intent_v2 = (import_module(f'{addon.__name__}.{n}') for n in ('cache', 'identity', 'take', 'physika_vsim', 'intent_v2'))
+chips, dust, export, Error, Writer = addon.chips, addon.dust, addon.export, addon.Error, intent_v2.Writer
 
 scene = bpy.context.scene
 cube = scene.objects["Cube"]
@@ -50,7 +50,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert digest.hexdigest() == "1eb01666ba754b53e0af7bab2e8439437e25e328cf3258042bb925cad8116c29"
     print("PASS BPHYSICS fixed", digest.hexdigest())
 
-from physika import chips, dust, export, physika_vsim
 import openvdb
 
 bpy.context.view_layer.objects.active = cube
@@ -72,7 +71,6 @@ with tempfile.TemporaryDirectory() as tmp:
     print("PASS packed scene, deleted piece and fractional rate")
 
 
-from physika.intent_v2 import Writer
 
 writer = Writer(scene, [cube], [cube], [], [], 1, 4)
 positive = writer.shape("CONVEX_HULL", dict(data=(0., 0., 0.)))

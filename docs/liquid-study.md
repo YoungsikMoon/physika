@@ -3,10 +3,14 @@
 For an existing Mantaflow setup, use [Bake with Physika](bake-with-physika.md#liquid).
 The declaration below is for adding liquid to a rigid world.
 
-Use a saved, metre-scale Blender scene with a rigid world, a passive floor
-and a stationary box mesh named Water. Leave the source out of the rigid
-world. A box emitter uses its world bounds at export. Keep it unparented,
-unanimated and aligned with the axes.
+In a metre-scale Blender scene, give the floor a passive rigid body.
+Add a small cube above the water as an active rigid body. Leave **Dynamic**
+on and **Animated** off. The rigid world needs at least one dynamic body.
+
+Use a separate stationary box mesh named Water for the liquid. Leave it
+out of the rigid world. A box emitter uses its world bounds at export.
+Keep it unparented, unanimated and aligned with the axes. Save the scene
+before running this script. Liquid requires a Metal or Vulkan GPU.
 
 ```python
 import bpy

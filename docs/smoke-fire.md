@@ -1,6 +1,6 @@
 # Smoke and fire
 
-## Smoke and fire (Preview)
+## Fire (Preview)
 
 Compare a short bake with Mantaflow before rendering the full sequence.
 Keep the same material, camera and exposure. Check these differences.
@@ -11,7 +11,7 @@ Keep the same material, camera and exposure. Check these differences.
   about one-shot fuel, animated inflow switches and the explosion preset.
 
 The original Fluid setup remains available for a Mantaflow bake.
-For smoke, check `pk.help("smoke")["known_differences"]`. For fire, read `pk.help("fire")["known_differences"]` in Python.
+Agents can read `pk.help("fire")["known_differences"]` in Python.
 
 For Blender Quick Smoke or an existing Fluid domain use [Bake with Physika](bake-with-physika.md).
 For a new effect choose a source below. Save the project before the bake
@@ -29,9 +29,8 @@ and keep its volume folders beside it after saving.
   so keep it exposed. An origin buried inside a solid can block emission.
   Try several small outlets for a broad source.
 
-Start with a free rigid cache. Before rebaking, call `v.clear()`. If the scene
-has baked cloth, the first call removes cloth playback. Call it again to
-free the rigid cache.
+Start with a free rigid cache. Before rebaking, call `v.clear()`. It deletes
+the scene's cloth bakes, too.
 Save as `fire.py` and run `blender -b --disable-autoexec wick.blend --python-exit-code 1 -P fire.py`
 on a working copy. For the standalone API, see [Declare effects](standalone.md#declare-effects).
 

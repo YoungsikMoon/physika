@@ -208,7 +208,7 @@ struct Projection {
 // Return pre-compaction row numbers so the world can preserve particle IDs.
 inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Marker> &points, Step &step,
              const world::Colliders &service, const std::function<void()> &flush,
-             float h, float viscosity, float duration, Vec3 gravity, uint32_t subdivisions,
+             float h, float viscosity, float duration, Vec3 gravity, float wallTravel,
              float density, std::vector<Load> &loads, uint64_t tick, ParticleIds ids, Whitewater water={},
              const world::FluidFields &external = {}, std::vector<Affine> *affine=nullptr, Projection *report=nullptr,
              const FlowBudget &flows={},Balance *ledger=nullptr) {
@@ -242,6 +242,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
   if (!((duration>0 || (!tick && duration==0 && points.empty())) && duration<=.1f))
     throw Error("liquid.interval","Invalid liquid frame interval",
                 "Use a positive frame interval of at most 0.1 seconds.");
+  auto subdivisions=world::Sweep::subdivisions(wallTravel);
   if (subdivisions>128)
     throw Error("liquid.interval","Liquid collider sweep requires too many subdivisions",
                 "Reduce collider travel per frame or increase the voxel size.");
@@ -279,11 +280,25 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
     chunks.push_back({"liquid.upload",1,{Copy{b.view(),dst},Barrier{}}});
     return dst;
   };
+  // Even with zero boxes, Metal requires one complete element at binding 28.
+  auto flowBoxes=[&]() {
+    return flows.boxes.empty() ? alloc(sizeof(FlowBox)).view()
+                               : upload(flows.boxes.data(),flows.boxes.size()*sizeof(FlowBox));
+  };
+  // Immutable parameters stay mapped until the submission retires.
+  // Bind them directly instead of issuing a copy and barrier per pass.
+  auto parameters=[&](const Config &c) {
+    auto &b=alloc(sizeof(c),Memory::upload);
+    std::memcpy(b.mapped(),&c,sizeof(c));
+    return b.view();
+  };
   // A packet and the bulk use the same contact integration. A newly
   // delivered centroid only travels for its own fraction of the step.
   auto sweep=[&](int s,float portion,uint32_t n,float maximum,Pages &p) {
     float span=portion*dt;
-    float relative=maximum*span/h+2.f*subdivisions*portion/steps;
+    // Wall motion contributes both to the relative approach and to
+    // the velocity inherited at impact. Round only the final sample count.
+    float relative=maximum*span/h+2.f*wallTravel*portion/steps;
     if (!(relative<=256)) throw Error("liquid.interval","Projected liquid travel exceeds the contact budget",
         "Reduce the frame interval or increase the voxel size.");
     int samples=std::max(1,int(std::ceil(relative/.22f)));
@@ -302,7 +317,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
       c.elapsed=span*float(j)/samples;
       c.sources=flows.sources;
       c.boxes=uint32_t(flows.boxes.size());
-      p[0]=upload(&c,sizeof(c));
+      p[0]=parameters(c);
       Dispatch d{"liquid_step",{(n+127)/128,1,1},p};
       chunks.push_back({"liquid.contact",n,{d,Barrier{}}});
     }
@@ -394,7 +409,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
     pages.push_back(affine ? upload(affine->data(),count*sizeof(Affine)) : alloc(4).view());
     pages.push_back(alloc(4*count).view());
     pages.push_back(alloc(44*cells).view());
-    pages.push_back(flows.boxes.empty() ? pages[1] : upload(flows.boxes.data(),flows.boxes.size()*sizeof(FlowBox)));
+    pages.push_back(flowBoxes());
     pages.push_back(alloc(std::max(4u,seeds*8)).view());
     Page area{};
     if (water.types) {
@@ -416,7 +431,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
       impulses={{upload(loads.data(),loads.size()*sizeof(Load))},loads.size(),sizeof(Load),uint32_t(loads.size())};
     std::array<Page,21> configs{};
     {
-      auto pass=[&](uint32_t op) {
+      auto pass=[&](uint32_t op, Chunk *batch=nullptr) {
         uint32_t items=op==1 || op==6 ? count:cells;
         if (op==14) items=seeds;
         if (op==15) items=count;
@@ -424,10 +439,15 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
         Config c{op,items,grid.lookup.count()-1,cells,h,dt,
                  viscosity*dt/(h*h),density,gravity[0],gravity[1],gravity[2],duration,dt,external.count,uint32_t(affine!=nullptr),water,
                  flows.sources,uint32_t(flows.boxes.size()),0};
-        if (!configs[op].bytes) configs[op]=upload(&c,sizeof(c));
+        if (!configs[op].bytes) configs[op]=parameters(c);
         pages[0]=configs[op];
         Dispatch d{"liquid_step",{(items+127)/128,1,1},pages};
-        chunks.push_back({"liquid."+std::to_string(op),items,{d,Barrier{}}});
+        if (!batch) {
+          chunks.push_back({"liquid."+std::to_string(op),items,{}});
+          batch=&chunks.back();
+        }
+        batch->commands.emplace_back(std::move(d));
+        batch->commands.emplace_back(Barrier{});
       };
       pass(0);
       service.stencils(step,float(s)/steps,h,markers,count,pages[26]);
@@ -456,24 +476,42 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
       }
       pass(3); pass(16); pass(4);
       solver.solve(step,lattice,dt,density);
+      solver.measure();
       pages[9]=solver.compatible_rhs();
       pass(19);
-      auto &defect=alloc(sizeof(Projection),Memory::readback);
+      struct Transport { Projection error; float speed; } trial;
+      auto &defect=alloc(sizeof(trial),Memory::readback);
       auto residual=pages[15];
       residual.offset+=4;
-      residual.bytes=sizeof(Projection);
+      residual.bytes=sizeof(trial);
       // A complementarity defect in 1/s integrated over dt is the
       // erroneous fraction of one cell volume. Bound it in every cell,
       // even if the caller did not request diagnostic output.
       for (unsigned pairs=8,done=0;;pairs*=2) {
-        for (;done<pairs;++done) { pass(11); pass(12); }
+        // Keep both colors in one encoder, with a storage barrier
+        // between them. Bound each batch by its total cell visits.
+        while (done<pairs) {
+          unsigned length=std::min({pairs-done,8u,std::max(1u,262144u/cells)});
+          chunks.push_back({"liquid.relax",length*cells,{}});
+          auto &batch=chunks.back();
+          batch.commands.reserve(4*length);
+          for (unsigned i=0;i<length;++i) {
+            pass(11,&batch);
+            pass(12,&batch);
+          }
+          done+=length;
+        }
         pass(7);
         pass(13);
+        // Gather only on convergence. Return the measured transport speed
+        // and pressure diagnostics together at the contact scheduling fence.
+        pass(6);
         chunks.push_back({"liquid.residual",1,{Copy{residual,defect.view()},Barrier{}}});
         flush();
-        Projection error;
-        std::memcpy(&error,defect.mapped(),sizeof error);
-        if (error.residual*dt<=.001f && std::isfinite(error.discarded)) {
+        solver.check();
+        std::memcpy(&trial,defect.mapped(),sizeof trial);
+        auto error=trial.error;
+        if (trial.speed>=0) {
           balance.error=std::max(balance.error,double(error.residual*dt));
           break;
         }
@@ -481,7 +519,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
           throw Error("liquid.projection","Pressure projection failed, cell volume error "+
                       std::to_string(error.residual*dt)+", discarded divergence "+
                       std::to_string(error.discarded)+" /s","Reduce the frame interval.");
-        chunks.push_back({"liquid.reset",1,{Copy{upload(zero,sizeof(Projection)),residual},Barrier{}}});
+        chunks.push_back({"liquid.reset",1,{Copy{upload(zero,sizeof(trial)),residual},Barrier{}}});
       }
       pages[9]=fields.at("expansion").pages.front();
       if(!loads.empty()) {
@@ -489,18 +527,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
         // Integration uses the physical volume source and incident flux.
         service.integrate(step,float(s+1)/steps,lattice,dt,impulses,nullptr);
       }
-      pass(6);
-      // A pressure-driven jet can start from rest. Measure actual transport
-      // after projection, including the ballistic and buoyant phases.
-      auto &maximum=alloc(4,Memory::readback);
-      auto speedPage=pages[15];
-      speedPage.offset+=12;
-      speedPage.bytes=4;
-      chunks.push_back({"liquid.travel",1,{Copy{speedPage,maximum.view()},Barrier{}}});
-      flush();
-      float maximumSpeed;
-      std::memcpy(&maximumSpeed,maximum.mapped(),4);
-      sweep(s,1,count,maximumSpeed,pages);
+      sweep(s,1,count,trial.speed,pages);
       if (seeds) {
         pass(14);
         pass(15);
@@ -756,7 +783,7 @@ inline std::vector<uint32_t> advance(gpu::FrameStorage &device, std::vector<Mark
       p[13]=alloc(12*n).view();
       p[14]=alloc(12*n).view();
       p[22]=upload(batch.velocity.data(),12*n);
-      if (!flows.boxes.empty()) p[28]=upload(flows.boxes.data(),flows.boxes.size()*sizeof(FlowBox));
+      p[28]=flowBoxes();
       sweep(s,quarter*.25f,n,batch.maximum,p);
       auto &out=alloc(32*n,Memory::readback);
       chunks.push_back({"liquid.inlet",n,{Copy{p[4],out.view()},Barrier{}}});

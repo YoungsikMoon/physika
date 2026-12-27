@@ -34,7 +34,7 @@ def stop():
         cache.cleanup()
 
 
-def _get(engine):
+def start(engine):
     global _child, _identity, _mesh_cache
     if _active is not None:
         raise RuntimeError("Another Physika bake is in progress")
@@ -56,9 +56,17 @@ def _get(engine):
 
 
 def warm(engine):
+    _prepare(engine, b"warm")
+
+
+def prepare_sheet(engine, contact):
+    _prepare(engine, b"prepare-contact" if contact else b"prepare-sheet")
+
+
+def _prepare(engine, command):
     if _active is None:
-        child = _get(engine)
-        child.stdin.write(b"warm\0")
+        child = start(engine)
+        child.stdin.write(command + b"\0")
         child.stdin.flush()
 
 
@@ -70,13 +78,17 @@ class Request:
 
     def __init__(self, engine, *fields):
         global _active
-        self.child = _get(engine)
+        self.child = start(engine)
         _active = self
         try:
-            self.send(b"".join(export_path(field) for field in fields))
+            if fields:
+                self.send_fields(*fields)
         except BaseException:
             self.close()
             raise
+
+    def send_fields(self, *fields):
+        self.send(b"".join(export_path(field) for field in fields))
 
     def send(self, data):
         try:

@@ -14,7 +14,11 @@ uint fingerprint(int3 origin) {
 uint tile_row(int3 origin, StructuredBuffer<int> keys, StructuredBuffer<uint2> lookup, uint mask) {
     uint h = fingerprint(origin);
     uint i = h & mask;
-    for (uint probe = 0; probe <= mask; ++probe) {
+    // Grid::reserve admits at most UINT32_MAX/512 tiles. Reject a
+    // wrapped slot count before indexing, including an empty - 1 mask.
+    uint slots = mask + 1u;
+    if (slots > (1u << 24) || (slots & mask) != 0) return 0xffffffffu;
+    for (uint probe = 0; probe < slots; ++probe) {
         uint2 slot = lookup[i];
         if (slot.y == 0xffffffffu) return slot.y;
         if (slot.x == h) {

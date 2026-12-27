@@ -62,12 +62,12 @@ uint lookup(int3 p, bool air, uint insert) {
     uint slot=hashPoint(air?p:p/8)%size;
     for(uint k=0;k<size;++k) {
         uint j=start+slot, id;
-        if(insert!=none) InterlockedCompareExchange(directory[j],none,insert,id);
+        if(insert!=none) ATOMIC_CAS(directory[j],none,insert,id);
         else id=directory[j];
         if(id==none) return insert;
         int3 q=air?airPoint(id):origin(id);
         if(all(p==q)) {
-            if(insert!=none) InterlockedMin(directory[j],insert);
+            if(insert!=none) ATOMIC_MIN0(directory[j],insert);
             return id;
         }
         slot=(slot+1)%size;
@@ -209,7 +209,7 @@ void assemble(uint i) {
         shell[13*s]=count;
     }
     topology=topology || row.end!=oldEnd;
-    if(!cold && topology) InterlockedOr(info[7],1);
+    if(!cold && topology) ATOMIC_OR(info[7],1);
     if(changed || topology) setRow(i,row);
     if(cold) info[meta+i]=i|(parity(position(i,0))<<31);
     dirty[i]=topology?2:changed?1:0;
@@ -252,25 +252,36 @@ bool preserved(uint i) {
     return count==r.count && countbits(seen)==r.end-r.begin;
 }
 
+void fault(uint bit) { ATOMIC_OR(info[faultWord],bit); }
 // Monotone hooking never creates cycles. If another thread has already
 // hooked the larger index, the displaced link remains to be joined.
+// A valid label is never above its own index, so each step descends.
 uint root(uint i) {
     while(i!=0) {
         uint next;
-        InterlockedAdd(labels[i],0,next);
+        ATOMIC_ADD(labels[i],0,next);
         if(next==i) break;
+        if(next>i) {
+            fault(faultUnion);
+            break;
+        }
         i=next;
     }
     return i;
 }
+// max(i,j) strictly decreases on every retry.
 void join(uint i,uint j) {
     for(;;) {
         i=root(i);
         j=root(j);
         if(i==j) return;
         uint hi=max(i,j),lo=min(i,j),old;
-        InterlockedMin(labels[hi],lo,old);
+        ATOMIC_MIN(labels[hi],lo,old);
         if(old==hi) return;
+        if(old>hi) {
+            fault(faultUnion);
+            return;
+        }
         i=old; j=lo;
     }
 }
@@ -286,15 +297,24 @@ void connect(uint i,uint level) {
 void reserveParent(uint i,uint level) {
     if(labels[i+1]!=i+1 || load_rows(i).diagonal==0) return;
     uint slot;
-    InterlockedAdd(info[levelSize(level)],1,slot);
+    ATOMIC_ADD(info[levelSize(level)],1,slot);
     heads[i]=info[levelBase(level)]+slot;
 }
+// The root of a row's set lies in the same level and reserved a parent
+// slot in the next level.
 void attach(uint i,uint level) {
     Row row=load_rows(i);
     row.parent=none;
     if(row.diagonal>0) {
-        uint parent=heads[root(i+1)-1], prev;
-        InterlockedExchange(heads[parent],i,prev);
+        uint below=info[levelBase(level-1)], first=info[levelBase(level)];
+        uint leader=root(i+1);
+        uint parent=leader>below && leader<=first ? heads[leader-1] : none;
+        if(parent-first>=info[levelSize(level)]) {
+            fault(faultParent);
+            return;
+        }
+        uint prev;
+        ATOMIC_EXCHANGE(heads[parent],i,prev);
         links[i]=prev;
         row.parent=parent;
     }
@@ -302,12 +322,22 @@ void attach(uint i,uint level) {
 }
 // Sort by the lowest descendant voxel. This is independent of the
 // allocation order of the rows, including disconnected sibling pieces.
+// Children are distinct rows of the level below, at most its size.
 void sortChildren(uint i,uint level) {
     Row r={0,0,0,none,none,0};
     uint j=heads[i], slots=0;
+    uint first=info[levelBase(level-1)], count=info[levelSize(level-1)];
     while(j!=none) {
+        if(j-first>=count || r.count>=count) {
+            fault(faultChildren);
+            return;
+        }
         uint next=links[j], prev=none, p=r.first;
-        while(p!=none && rep(p)<rep(j)) {
+        for(uint left=r.count;p!=none && rep(p)<rep(j);--left) {
+            if(left==0) {
+                fault(faultChildren);
+                return;
+            }
             prev=p; p=links[p];
         }
         links[j]=p;
@@ -321,26 +351,45 @@ void sortChildren(uint i,uint level) {
         }
         j=next;
     }
+    // Every reserved parent receives at least its own root.
+    if(r.count==0) {
+        fault(faultChildren);
+        return;
+    }
     uint start;
-    InterlockedAdd(info[3],slots,start);
+    ATOMIC_ADD(info[3],slots,start);
     r.begin=start;
     r.end=start;
     setRow(i,r);
     uint id=rep(r.first);
     info[meta+i]=id|(parity(position(id,level))<<31);
 }
+// A sorted child list holds exactly r.count rows of the level below.
+bool childOverrun(uint j,uint left,uint i) { return left==0 || j>=i; }
 void aggregate(uint i,uint level) {
     Row r=load_rows(i);
     bool rebuild=info[6]!=0;
     if(!rebuild) {
         bool changed=false;
-        for(uint j=r.first;j!=none;j=links[j]) if(dirty[j]!=0) changed=true;
+        uint left=r.count;
+        for(uint j=r.first;j!=none;j=links[j],--left) {
+            if(childOverrun(j,left,i)) {
+                fault(faultAggregate);
+                return;
+            }
+            if(dirty[j]!=0) changed=true;
+        }
         dirty[i]=changed?1:0;
         if(!changed) return;
     }
     r.end=r.begin;
     uint fine=level==1?info[0]:none;
-    for(uint j=r.first;j!=none;j=links[j]) {
+    uint left=r.count;
+    for(uint j=r.first;j!=none;j=links[j],--left) {
+        if(childOverrun(j,left,i)) {
+            fault(faultAggregate);
+            return;
+        }
         Row c=load_rows(j);
         for(uint e=c.begin;e<c.end;++e) {
             Edge edge=load_edges(e);
@@ -388,17 +437,23 @@ void labelRoom(uint i) {
         j=p;
     }
     uint group=root(j+1);
-    if(group!=0) InterlockedMin(heads[group-1],i);
+    if(group!=0) ATOMIC_MIN0(heads[group-1],i);
 }
+// A room lists distinct fine rows, at most the size of the fine level.
 void growRoom(uint i) {
     // One thread per sealed component, ordered flood for compensated sums.
     uint seed=heads[i];
     if(seed==none) return;
-    InterlockedOr(info[9],1);
+    ATOMIC_OR(info[9],1);
     info[meta+seed]|=0x40000000u;
     room[seed]=none;
     uint tail=seed;
-    for(uint j=seed;j!=none;j=room[j]) {
+    uint size=info[levelSize(0)], left=size;
+    for(uint j=seed;j!=none;j=room[j],--left) {
+        if(j>=size || left==0) {
+            fault(faultRoom);
+            return;
+        }
         Row row=load_rows(j);
         for(uint e=row.begin;e<row.end;++e) {
             uint t=load_edges(e).to;
@@ -426,7 +481,7 @@ void pressure_graph(uint3 tid:SV_DispatchThreadID) {
         if(info[7]==0 || dirty[k]!=2) return;
         uint parent=load_rows(k).parent;
         if(k>=fine || info[4]<2 || parent==none || !preserved(parent))
-            InterlockedOr(info[6],1);
+            ATOMIC_OR(info[6],1);
         return;
     }
     if(p.op==5) {
@@ -459,7 +514,7 @@ void pressure_graph(uint3 tid:SV_DispatchThreadID) {
     }
     if(p.op==12) {
         if(info[6]==0 || info[8]!=l) return;
-        if(info[3]>info[2]) {
+        if(info[faultWord]!=0 || info[3]>info[2]) {
             info[8]=0;
             info[levelSize(l)]=0;
         } else info[4]=l+1;

@@ -44,7 +44,7 @@ function(physika_kernel out source entry target)
   get_property(options SOURCE "${source}" PROPERTY SLANG_OPTIONS)
   if(target STREQUAL "spirv")
     # Optimize the fixed SPIR-V at build time to reduce cold driver work.
-    list(APPEND options -O2 -fvk-use-entrypoint-name)
+    list(APPEND options -O2 -fvk-use-entrypoint-name -DPHYSIKA_SPIRV)
     set(ext spv)
   elseif(target MATCHES "^(cpp|metal)$")
     set(ext "${target}")

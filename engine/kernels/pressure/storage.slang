@@ -17,7 +17,8 @@ struct Params { uint op, base, count, mode, pageShift; };
 [[vk::binding(11,0)]] StructuredBuffer<float> aperture2;
 [[vk::binding(12,0)]] RWStructuredBuffer<uint> seam;
 #else
-[[vk::binding(3,0)]] StructuredBuffer<uint> order;
+// Graph directory words (see below). Cycles only report faults in word 10.
+[[vk::binding(3,0)]] RWStructuredBuffer<uint> order;
 [[vk::binding(4,0)]] StructuredBuffer<uint> children;
 [[vk::binding(5,0)]] RWStructuredBuffer<float> x;
 [[vk::binding(6,0)]] RWStructuredBuffer<float> r;
@@ -68,7 +69,35 @@ Edge load_edges(uint index) {
 static const uint none=0xffffffffu;
 // Directory words: fine cells, face page length, edge capacity, used edges,
 // level count, cold start, graph changed, connectivity changed, candidate
-// level, sealed component present. Level spans start at word 16.
+// level, sealed component present, fault bits. Level spans start at word 16.
+// Every data-driven walk below is bounded by the structure it walks. A walk
+// that exceeds its bound sets one fault bit and stops; the host refuses the
+// solve (pressure::Solver::complete). Valid hierarchies never set a bit.
+static const uint faultWord=10;
+static const uint faultUnion=1;        // pressure_graph: union-find label not below its row
+static const uint faultParent=2;       // pressure_graph: parent slot outside its level
+static const uint faultChildren=4;     // pressure_graph: child list repeats or leaves its level
+static const uint faultAggregate=8;    // pressure_graph: child list longer than its count
+static const uint faultRoom=16;        // pressure_graph: room flood revisits or leaves the fine level
+static const uint faultRestrict=32;    // pressure_cycle: child list longer than its count
+static const uint faultCoarse=64;      // pressure_coarse: child list longer than its count
+static const uint faultRoomSum=128;    // pressure_cycle: room list longer than the fine level
+// The C++ target has no atomics. Its single-threaded tests use plain updates.
+#ifdef PHYSIKA_CPP
+#define ATOMIC_ADD(dst,v,old) do { old=dst; dst+=(v); } while(false)
+#define ATOMIC_MIN(dst,v,old) do { old=dst; dst=min(dst,(v)); } while(false)
+#define ATOMIC_MIN0(dst,v) do { dst=min(dst,(v)); } while(false)
+#define ATOMIC_OR(dst,v) do { dst|=(v); } while(false)
+#define ATOMIC_EXCHANGE(dst,v,old) do { old=dst; dst=(v); } while(false)
+#define ATOMIC_CAS(dst,cmp,v,old) do { old=dst; if(old==(cmp)) dst=(v); } while(false)
+#else
+#define ATOMIC_ADD(dst,v,old) InterlockedAdd(dst,v,old)
+#define ATOMIC_MIN(dst,v,old) InterlockedMin(dst,v,old)
+#define ATOMIC_MIN0(dst,v) InterlockedMin(dst,v)
+#define ATOMIC_OR(dst,v) InterlockedOr(dst,v)
+#define ATOMIC_EXCHANGE(dst,v,old) InterlockedExchange(dst,v,old)
+#define ATOMIC_CAS(dst,cmp,v,old) InterlockedCompareExchange(dst,cmp,v,old)
+#endif
 uint levelBase(uint l) { return 16+2*l; }
 uint levelSize(uint l) { return 17+2*l; }
 static const uint meta=64;

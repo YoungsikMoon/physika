@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "backend.h"
+#include "timing.h"
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #ifdef _WIN32
@@ -57,7 +58,7 @@ struct Api {
 #define FUNCTIONS(X) \
   X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2)\
   X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties)\
-  X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue)\
+  X(EnumerateDeviceExtensionProperties) X(GetPhysicalDeviceExternalBufferProperties) X(GetDeviceProcAddr) X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue)\
   X(CreateSemaphore) X(DestroySemaphore) X(GetSemaphoreCounterValue)\
   X(WaitSemaphores) X(CreateCommandPool) X(DestroyCommandPool)\
   X(ResetCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer)\
@@ -148,6 +149,7 @@ struct Pipeline {
 };
 struct Vulkan : Backend, Api {
   bool owned = false;
+  bool fdEnabled = false;
   VkDevice dev{};
   VkPhysicalDevice physical{};
   VkPhysicalDeviceProperties props{};
@@ -162,6 +164,7 @@ struct Vulkan : Backend, Api {
     VkCommandPool pool{};
     VkCommandBuffer cmd{};
     size_t count = 0;
+    timing::Clock::time_point submitted;
   };
   std::array<Batch, in_flight> batches{};
   VkCommandBuffer cmd{}; // currently recording
@@ -180,7 +183,7 @@ struct Vulkan : Backend, Api {
     if (dev) {
       drain();
       for (auto& batch : batches) {
-        auto& [queries, descriptors, pool, cmd, count] = batch;
+        auto& [queries, descriptors, pool, cmd, count, submitted] = batch;
         if (pool) DestroyCommandPool(dev, pool, nullptr);
         if (descriptors) DestroyDescriptorPool(dev, descriptors, nullptr);
         if (queries) DestroyQueryPool(dev, queries, nullptr);
@@ -276,6 +279,7 @@ struct Vulkan : Backend, Api {
     VkPhysicalDeviceIDProperties ids{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &ids};
     GetPhysicalDeviceProperties2(physical, &properties);
+    caps.vendor = props.vendorID;
     caps.software = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     caps.identity = "vulkan";
     for (auto uuid : {ids.deviceUUID, ids.driverUUID})
@@ -295,6 +299,19 @@ struct Vulkan : Backend, Api {
           VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, family, 1, &priority};
       timelineFeature.timelineSemaphore = VK_TRUE;
       VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &timelineFeature, 0, 1, &qi};
+#ifdef __linux__
+      const char* extension = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+      uint32_t count = 0;
+      vk(EnumerateDeviceExtensionProperties(physical, nullptr, &count, nullptr));
+      std::vector<VkExtensionProperties> available(count);
+      vk(EnumerateDeviceExtensionProperties(physical, nullptr, &count, available.data()));
+      for (auto& e : available) {
+        if (strcmp(e.extensionName, extension) != 0) continue;
+        di.enabledExtensionCount = 1;
+        di.ppEnabledExtensionNames = &extension;
+        fdEnabled = true;
+      }
+#endif
       vk(CreateDevice(physical, &di, nullptr, &dev));
       GetDeviceQueue(dev, family, 0, &queue);
     }
@@ -303,7 +320,7 @@ struct Vulkan : Backend, Api {
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
     vk(CreateSemaphore(dev, &si, nullptr, &event));
     for (auto& batch : batches) {
-      auto& [queries, descriptors, pool, cmd, count] = batch;
+      auto& [queries, descriptors, pool, cmd, count, submitted] = batch;
       VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, family};
       vk(CreateCommandPool(dev, &pi, nullptr, &pool));
       VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
@@ -349,14 +366,21 @@ struct Vulkan : Backend, Api {
     auto queries = batch.queries;
     if (v == last) invalidate();
     if (count) {
-      vk(GetQueryPoolResults(dev, queries, 0, uint32_t(count * 2), sizeof(stamps), stamps.data(), 8,
-                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+      auto wall = timing::wall_ns(batch.submitted);
+      // The timeline has completed. Missing results cannot justify another
+      // wait, but genuine driver errors (including device loss) still fail.
+      auto result = GetQueryPoolResults(dev, queries, 0, uint32_t(count * 2), sizeof(stamps),
+                                        stamps.data(), 8, VK_QUERY_RESULT_64_BIT);
+      if (result == VK_NOT_READY) {
+        std::fill_n(stamps.begin(), count, wall);
+      } else {
+        vk(result);
+        timing::vulkan_samples(stamps.data(), count, mask, props.limits.timestampPeriod, wall);
+      }
       batch.count = 0;
     }
   }
-  uint64_t elapsed(size_t i) override {
-    return uint64_t(double((stamps[2 * i + 1] - stamps[2 * i]) & mask) * props.limits.timestampPeriod);
-  }
+  uint64_t elapsed(size_t i) override { return stamps[i]; }
   struct AllocationInfo {
     VkBuffer buf;
     VkDeviceSize bytes;
@@ -369,6 +393,19 @@ struct Vulkan : Backend, Api {
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (a.usage & VS_VERTEX) info.usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (a.usage & VS_INDEX) info.usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    if (a.export_fd) {
+      VkPhysicalDeviceExternalBufferInfo query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+      query.usage = info.usage;
+      query.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+      VkExternalBufferProperties result{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+      GetPhysicalDeviceExternalBufferProperties(physical, &query, &result);
+      if (!fdEnabled || !(result.externalMemoryProperties.externalMemoryFeatures &
+                          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
+        fail("Opaque FD buffer export unsupported");
+      ext.handleTypes = query.handleType;
+      info.pNext = &ext;
+    }
     if (!owned && families.size() > 1) {
       info.sharingMode = VK_SHARING_MODE_CONCURRENT;
       info.queueFamilyIndexCount = uint32_t(families.size());
@@ -415,6 +452,19 @@ struct Vulkan : Backend, Api {
     VkBuffer buf{};
     VkDeviceMemory mem{};
     void* ptr = nullptr;
+    uint64_t exportedBytes = 0;
+    int export_fd(uint64_t& bytes) override {
+      if (!exportedBytes) return -1;
+      auto getFd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(v.GetDeviceProcAddr(v.dev, "vkGetMemoryFdKHR"));
+      if (!getFd) return -1;
+      VkMemoryGetFdInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+      info.memory = mem;
+      info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+      int fd = -1;
+      if (getFd(v.dev, &info, &fd) != VK_SUCCESS) return -1;
+      bytes = exportedBytes;
+      return fd;
+    }
     explicit BufferVk(Vulkan& b) : Storage(b), v(b) {}
     ~BufferVk() {
       v.noncoherent.erase(page.buffer);
@@ -429,6 +479,15 @@ struct Vulkan : Backend, Api {
     auto info = describe(a);
     b->buf = info.buf;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, info.bytes, info.index};
+    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    if (a.export_fd) {
+      dedicated.buffer = b->buf;
+      exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+      exportInfo.pNext = &dedicated;
+      ai.pNext = &exportInfo;
+      b->exportedBytes = info.bytes;
+    }
     vk(AllocateMemory(dev, &ai, nullptr, &b->mem));
     vk(BindBufferMemory(dev, b->buf, b->mem, 0));
     b->publish((uint64_t)b->buf, a.bytes);
@@ -520,21 +579,23 @@ struct Vulkan : Backend, Api {
     }
     DestroyShaderModule(dev, shader, nullptr);
   }
-  void dispatch(const Dispatch& d) {
+  void dispatch(const Dispatch& d, std::vector<VkDescriptorBufferInfo>& infos) {
     auto& p = pipelines.at(d.entry);
     VkDescriptorSet set;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptors,
                                    1, &p.set};
     vk(AllocateDescriptorSets(dev, &ai, &set));
-    std::vector<VkDescriptorBufferInfo> infos;
-    std::vector<VkWriteDescriptorSet> writes;
-    infos.reserve(d.bindings.size());
-    for (auto b : d.bindings) {
+    // The layout above uses consecutive, identical storage bindings.
+    // A single Vulkan write can span them all, including cloth's 31.
+    infos.clear();
+    for (auto b : d.bindings)
       infos.push_back({(VkBuffer)b.buffer, b.offset, b.bytes});
-      writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, uint32_t(writes.size()), 0,
-                        1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &infos.back(), nullptr});
+    if (!infos.empty()) {
+      VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0,
+                                 uint32_t(infos.size()), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                 nullptr, infos.data(), nullptr};
+      UpdateDescriptorSets(dev, 1, &write, 0, nullptr);
     }
-    UpdateDescriptorSets(dev, uint32_t(writes.size()), writes.data(), 0, nullptr);
     CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.handle);
     CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, nullptr);
     CmdDispatch(cmd, d.groups[0], d.groups[1], d.groups[2]);
@@ -555,11 +616,26 @@ struct Vulkan : Backend, Api {
                                 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vk(BeginCommandBuffer(cmd, &bi));
     CmdResetQueryPool(cmd, queries, 0, uint32_t(2 * n));
+    std::vector<VkDescriptorBufferInfo> infos;
     std::set<VkDeviceMemory> touched;
     auto track = [&](Page p) {
       auto it = noncoherent.find(p.buffer);
       if (it != noncoherent.end()) touched.insert(it->second);
     };
+    // A global barrier separates two runs of commands. Keep full scope
+    // on both sides of copies and external ownership changes. Between
+    // compute-only runs, only shader accesses need ordering. Timeline
+    // semaphore waits cover the boundary between submissions.
+    std::vector<bool> transfers(1, false);
+    for (size_t i = 0; i < n; ++i) {
+      for (auto& c : chunks[i].commands) {
+        if (auto b = std::get_if<Barrier>(&c); b && !b->external.buffer)
+          transfers.push_back(false);
+        else if (!std::holds_alternative<Dispatch>(c))
+          transfers.back() = true;
+      }
+    }
+    size_t run = 0;
     for (uint32_t i = 0; i < n; i++) {
       CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, i * 2);
       // The timestamp waits for earlier work, but following dispatches could
@@ -569,15 +645,34 @@ struct Vulkan : Backend, Api {
       for (auto& c : chunks[i].commands) {
         if (auto d = std::get_if<Dispatch>(&c)) {
           for (auto b : d->bindings) track(b);
-          dispatch(*d);
+          dispatch(*d, infos);
         } else if (auto x = std::get_if<Copy>(&c)) {
           track(x->src);
           track(x->dst);
           VkBufferCopy region{x->src.offset, x->dst.offset, x->src.bytes};
           CmdCopyBuffer(cmd, (VkBuffer)x->src.buffer, (VkBuffer)x->dst.buffer, 1, &region);
-        } else
-          barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                  VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        } else if (auto& transfer = std::get<Barrier>(c); transfer.external.buffer) {
+          VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+          b.srcQueueFamilyIndex = transfer.acquire ? VK_QUEUE_FAMILY_EXTERNAL : family;
+          b.dstQueueFamilyIndex = transfer.acquire ? family : VK_QUEUE_FAMILY_EXTERNAL;
+          b.srcAccessMask = transfer.acquire ? 0 : VK_ACCESS_MEMORY_WRITE_BIT;
+          b.dstAccessMask = transfer.acquire ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+          b.buffer = (VkBuffer)transfer.external.buffer;
+          b.size = VK_WHOLE_SIZE;
+          CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 1, &b, 0, nullptr);
+        } else {
+          ++run;
+          if (transfers[run - 1] || transfers[run]) {
+            barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+          } else {
+            VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+            CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+          }
+        }
       }
       CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, i * 2 + 1);
     }
@@ -609,6 +704,7 @@ struct Vulkan : Backend, Api {
     VkTimelineSemaphoreSubmitInfo ts{
         VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr, waits, values, 1, &signal};
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts, waits, sems, stages, 1, &cmd, 1, &event};
+    batch.submitted = timing::Clock::now();
     vk(QueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
     dirty.swap(ranges);
     batch.count = n;

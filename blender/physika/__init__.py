@@ -32,11 +32,12 @@ from time import perf_counter
 import bpy
 from bpy.app.handlers import persistent
 
+from .dynamics import frame_position
 from .liquid import (bake_liquid, export_liquid, float_box, install as install_liquid, generated as liquid_objects,
                      is_generated as is_liquid_frame,
                      retire as retire_liquid)
-from . import worker, intent_v2, cache, debris as chips, dust, take, impact, manta_import, cloth_import
-from .records import cloth, debris, fire, liquid, force, smoke, intent, remove, OWNERS
+from . import worker, intent_v2, cache, debris as chips, dust, take, impact, manta_import, cloth as sheets, cloth_panel, soft, soft_panel, strands, strands_panel
+from .records import debris, fire, liquid, force, smoke, intent, remove, old_notes, OWNERS
 from .schema import Error, help, public
 from .preview import preview
 from .fracture import PHYSIKA_OT_fracture, fracture
@@ -151,7 +152,7 @@ def _check_scene(scene):
         raise RuntimeError("Use the active editable scene in Object Mode")
     if active_bake is not None:
         raise RuntimeError("A bake is already running")
-    if baked(scene) and not any(r["kind"] == "cloth" for r in intent()):
+    if baked(scene):
         raise RuntimeError("Free the existing rigid body bake first")
 
 
@@ -160,22 +161,29 @@ def inspect():
     """Describe saved declarations and current playback without running a solver."""
     scene = bpy.context.scene
     outputs = _outputs(scene)
-    for kind, playback in (("cloth", cloth_import.playback), ("gas", manta_import.playback)):
-        for obj in playback(scene):
-            source = obj.get("physika_domain")
-            outputs.append(dict(kind=kind, name=getattr(source, "name", None), object=obj.name))
+    for obj in manta_import.playback(scene):
+        outputs.append(dict(kind="gas", name=getattr(obj.get("physika_domain"), "name", None), object=obj.name))
     return dict(ok=True, intent=intent(), baked=baked(scene) or bool(outputs),
-                resumable=False, take=None, outputs=outputs)
+                resumable=False, take=None, outputs=outputs, warnings=old_notes())
 
 
 def _outputs(scene):
-    return [dict(kind="liquid", name=o["physika_liquid"], object=o.name)
-            for o in liquid_objects(scene) if o.get("physika_first")] + [dict(kind="cloth", name=o["physika_cloth_record"], object=o.name)
-            for o in _cloth_outputs(scene)] + [
+    return [
+            dict(kind="liquid", name=o["physika_liquid"], object=o.name)
+            for o in liquid_objects(scene) if o.get("physika_first")] + [dict(kind="cloth", name=o.name, object=o.name)
+            for o in sheets.baked(scene)] + [
             dict(kind=o.get("physika_kind", "smoke"), name=o.get("physika_record"), object=o.name)
             for o in dust.generated(scene)] + [
             dict(kind="debris", name=name, object=o.name)
             for o in chips.generated(scene) for name in json.loads(o.get("physika_records", "[]"))]
+
+
+@public("hair", "Pass a mesh whose hair has Hair Dynamics on, or a Curves object.")
+def bake_hair(obj=None):
+    """Bake one hair system with Hair Dynamics, or Curves hair, into its own cache."""
+    if active_bake is not None:
+        raise RuntimeError("A bake is already running")
+    return strands.bake(obj or bpy.context.object)
 
 
 @public("bake", "Use the active editable scene in Object Mode.")
@@ -190,12 +198,6 @@ def bake_project(scene, destination, save):
     job.save = save
     try:
         _check_scene(scene)
-        rows = intent()
-        if any(row["kind"] == "cloth" for row in rows):
-            if destination or save:
-                raise ValueError("Use v.bake() in the saved Blender project for cloth.")
-            from .fabric import bake_cloth
-            return bake_cloth(scene, rows, executable())
         job.start_engine(bpy.context)
         while job.consume():
             pass
@@ -206,6 +208,20 @@ def bake_project(scene, destination, save):
         raise Error("bake", "unsupported", str(exc), "Check the active scene and rigid body settings.") from exc
     finally:
         job.cleanup()
+
+
+@public("cloth", "Pass a local mesh of this scene, a material from help('cloth') and an existing vertex group.")
+def cloth(obj, material="cotton", pins=None):
+    """Give a mesh Blender's Cloth modifier with a fabric's preset, or set the one that it has."""
+    return sheets.dress(obj, material, pins)
+
+
+@public("cloth", "Pass a mesh with a Cloth modifier, or a closed one with a Soft Body modifier.")
+def bake_cloth(obj=None, from_this_frame=False):
+    """Bake one Cloth modifier, or a solid Soft Body, into its own cache. from_this_frame keeps the frames up to the current one."""
+    if active_bake is not None:
+        raise RuntimeError("A bake is already running")
+    return sheets.bake(obj or bpy.context.object, from_this_frame)
 
 
 def _redraw_properties():
@@ -229,7 +245,7 @@ class _Bake:
     def export_and_launch(self, context):
         global active_bake
         active_bake = self
-        self.warnings = []
+        self.warnings = old_notes()
         self.start = perf_counter()
         self.scene = context.scene
         self.wm = context.window_manager
@@ -328,10 +344,7 @@ class _Bake:
                                 message = detail["message"].removeprefix(target + ": ")
                                 detail["message"] = f'{row["name"]}: {message}'
                                 break
-                    error = Error(detail["module"], "engine", detail["message"], detail["fix"])
-                    error.report = detail
-                    error.code = detail["code"]
-                    raise error
+                    raise Error.from_engine(detail)
                 if self.error.startswith("ERROR budget "):
                     code, size, message = self.error[13:].split(" ", 2)
                     module, reason = code.split(".")
@@ -446,6 +459,18 @@ class _Bake:
                 _redraw_properties()
 
 
+def _operator_error(exc):
+    message = str(exc)
+    if message.startswith("ERROR {"):
+        detail = json.loads(message.splitlines()[0][6:])
+        return f"{detail['message'].rstrip('.')}. {detail['fix']}"
+    if isinstance(exc, Error):
+        fix = exc.report["fix"]
+        if fix and fix not in message:
+            return f"{message.rstrip('.')}. {fix}"
+    return message
+
+
 class PHYSIKA_OT_bake(bpy.types.Operator):
     bl_idname = "physika.bake"
     bl_label = "Bake"
@@ -457,11 +482,11 @@ class PHYSIKA_OT_bake(bpy.types.Operator):
             cls.poll_message_set("Switch to Object Mode before baking")
             return False
         return (active_bake is None and context.scene and context.scene.is_editable
-                and (not baked(context.scene) or any(r["kind"] == "cloth" for r in intent())))
+                and not baked(context.scene))
 
     def execute(self, context):
         try:
-            if bpy.app.background or any(r["kind"] == "cloth" for r in intent()):
+            if bpy.app.background:
                 return self.complete(bake())
             self.job = _Bake()
             self.job.start_engine(context)
@@ -475,7 +500,7 @@ class PHYSIKA_OT_bake(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         except Exception as exc:
             self.cancel(context)
-            self.report({'ERROR'}, str(exc))
+            self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
 
     def modal(self, context, event):
@@ -498,7 +523,7 @@ class PHYSIKA_OT_bake(bpy.types.Operator):
                         break
             except Exception as exc:
                 self.cancel(context)
-                self.report({'ERROR'}, str(exc))
+                self.report({'ERROR'}, _operator_error(exc))
                 return {'CANCELLED'}
         return {'RUNNING_MODAL'}
 
@@ -530,46 +555,91 @@ def scene_updated(scene, graph):
         active_bake.changed = True
 
 
-def _cloth_outputs(scene):
-    return (o for o in scene.objects if o.get("physika_cloth_record") and "Physika Cloth" in o.modifiers)
+def _rigid_baked(sc):
+    """Whether the scene holds a rigid bake or anything that came with one."""
+    return (baked(sc) or impact.CACHE in sc or cache.SYNC in sc or any(cache.orphan_sync(sc)) or cache.PARENTS in sc
+            or any(dust.generated(sc)) or chips.CACHE in sc or any(chips.generated(sc)))
+
+
+def _may_clear(context):
+    return active_bake is None and context.scene and context.scene.is_editable and context.mode == 'OBJECT'
 
 
 def _can_clear(context):
-    return (active_bake is None and context.scene and context.scene.is_editable
-            and context.mode == 'OBJECT' and (baked(context.scene) or any(_cloth_outputs(context.scene))
-                                               or any(manta_import.playback(context.scene))
-                                               or any(cloth_import.playback(context.scene))
-                                               or impact.CACHE in context.scene or cache.SYNC in context.scene
-                                               or any(cache.orphan_sync(context.scene))
-                                               or cache.PARENTS in context.scene or any(dust.generated(context.scene))
-                                               or chips.CACHE in context.scene or any(chips.generated(context.scene))
-                                               or any(liquid_objects(context.scene))))
+    return _may_clear(context) and (_rigid_baked(context.scene) or any(sheets.baked(context.scene))
+                                    or any(manta_import.playback(context.scene))
+                                    or any("physika_particles" in o for o in context.scene.objects)
+                                    or any(liquid_objects(context.scene)))
 
 
-@public("clear", "Bake the active editable scene first and use Object Mode.")
+@public("clear", "Use the active editable scene in Object Mode.")
 def clear(scene=None):
     context = bpy.context
-    sc = context.scene if scene is None else scene
-    if sc != context.scene or not _can_clear(context):
-        raise RuntimeError("Clear requires a baked active editable scene in Object Mode")
-    imported = dust.cached(sc, cloth_import.playback)
-    if imported:
-        with dust.detached(imported):
-            manta_import.restore(sc, imported)
-        dust.cleanup(cloth_import.retire, imported)
-        return
-    cloth_outputs = list(_cloth_outputs(sc))
-    if cloth_outputs:
-        for obj in cloth_outputs:
-            obj.modifiers.remove(obj.modifiers["Physika Cloth"])
-            del obj["physika_cloth_record"]
-        return
-    cache.sync_owner(sc)  # Validate ownership before freeing the native bake.
-    gas_links = dust.cached(sc, manta_import.playback)
-    links = dust.cached(sc)
-    chip_links = dust.cached(sc, chips.generated)
-    water = dust.cached(sc, liquid_objects)
-    with dust.detached(water), dust.detached(links), dust.detached(gas_links), chips.detached(sc, chip_links):
+    if scene not in (None, context.scene) or not _may_clear(context):
+        raise RuntimeError("Clear requires the active editable scene in Object Mode and no bake that runs")
+    if _can_clear(context): # a script may clear before its first bake
+        _clear(context, context.scene)
+
+
+def _clear(context, sc):
+    """Whether there was anything to clear."""
+    selected = set(context.selected_objects)
+
+    # Select a whole take via any frame or its source. Rigid world,
+    # impact, chips and dust share a single scene-wide point cache.
+    def owner(obj):
+        return obj.get("physika_domain") or obj.get("physika_water_source") or obj
+
+    def liquid_key(obj):
+        return obj.get("physika_domain") or obj.get("physika_liquid")
+
+    liquids = list(liquid_objects(sc))
+    water_keys = {liquid_key(o) for o in liquids if o in selected or owner(o) in selected}
+    owners = {owner(o) for o in selected}
+    emitters = [o for o in sc.objects if "physika_particles" in o]
+    scoped = bool(selected)
+
+    def chosen(objects):
+        return (o for o in objects if not scoped or owner(o) in owners)
+
+    systems, cloths = list(chosen(emitters)), list(chosen(sheets.baked(sc)))
+    rigid = _rigid_baked(sc) and (not scoped or any(
+        o.rigid_body or o.rigid_body_constraint or o.get("physika_dust_cache")
+        or chips.is_generated(o) or "physika_birth" in o for o in selected))
+    if scoped and not (rigid or water_keys or systems or cloths or any(chosen(manta_import.playback(sc)))):
+        # What is selected has no bake, a camera for one. Then the scene's goes, as before 0.4. Cloth, soft bodies and
+        # particles keep theirs, each is an object's own.
+        scoped, rigid = False, _rigid_baked(sc)
+        if not (rigid or liquids or any(manta_import.playback(sc))):
+            return False
+
+    gas_links = dust.cached(sc, lambda scene: chosen(manta_import.playback(scene)))
+    water = dust.cached(sc, lambda _: (o for o in liquids if not scoped or liquid_key(o) in water_keys))
+    if rigid:
+        cache.sync_owner(sc)
+        links = dust.cached(sc)
+        chip_links = dust.cached(sc, chips.generated)
+    # Particle Clear owns the selected system. Validate all of them
+    # before changing any native cache.
+    from . import particles
+    for obj in systems:
+        particles.clear_system(obj)
+    for obj in systems:
+        particles.clear(obj)
+    for obj in cloths:
+        sheets.free(obj)
+    sheets.restack()
+    with dust.detached(gas_links), dust.detached(water):
+        if rigid:
+            _clear_rigid(context, sc, links, chip_links)
+        manta_import.restore(sc, gas_links + water)
+    dust.cleanup(dust.retire, gas_links)
+    retire_liquid(water)
+    return True
+
+
+def _clear_rigid(context, sc, links, chip_links):
+    with dust.detached(links), chips.detached(sc, chip_links):
         if baked(sc):
             with context.temp_override(point_cache=sc.rigidbody_world.point_cache):
                 if 'FINISHED' not in bpy.ops.ptcache.free_bake():
@@ -577,10 +647,7 @@ def clear(scene=None):
         impact.clear(sc)
         cache.clear_sync(sc)
         cache.restore_parents(sc)
-        manta_import.restore(sc, gas_links + water)
-    dust.cleanup(dust.retire, gas_links)
     dust.retire(links)
-    retire_liquid(water)
 
 
 class PHYSIKA_OT_clear(bpy.types.Operator):
@@ -593,8 +660,10 @@ class PHYSIKA_OT_clear(bpy.types.Operator):
         return _can_clear(context)
 
     def execute(self, context):
-        clear(context.scene)
-        return {'FINISHED'}
+        if _clear(context, context.scene):
+            return {'FINISHED'}
+        self.report({'INFO'}, "Nothing selected has a bake to clear. Select the cloth, soft body or emitter whose bake should go")
+        return {'CANCELLED'}
 
 
 def _bake_label(point):
@@ -607,14 +676,12 @@ def _bake_label(point):
 
 
 def _fire_preview(scene, domain=None):
-    """Return whether this setup contains a gas effect and a pulsed fuel supply."""
+    """Return whether this setup contains fire and a pulsed fuel supply."""
     from .export import action_bindings, action_curves
     present = False
     if domain is None:
         try:
             for row in intent():
-                if row["kind"] == "smoke":
-                    present = True
                 if row["kind"] == "fire":
                     present = True
                     if row["material"] == "explosion" or row.get("blast_strength", 0) > 0:
@@ -651,9 +718,9 @@ def _fire_preview(scene, domain=None):
 
 
 def _draw_fire_preview(layout, scene, domain=None):
-    present, burst = _fire_preview(scene, domain)
-    if present or domain is not None:
-        layout.label(text="Smoke and fire · Preview", icon='INFO')
+    fire, burst = _fire_preview(scene, domain)
+    if fire:
+        layout.label(text="Fire · Preview", icon='INFO')
     if burst:
         layout.label(text="Fireballs may split or fade early.", icon='ERROR')
 
@@ -686,6 +753,7 @@ class PHYSIKA_PT_scene(bpy.types.Panel):
 
 class PHYSIKA_OT_bake_gas(bpy.types.Operator):
     bl_idname = "physika.bake_gas"
+    bl_options = {"UNDO"}
     bl_label = "Bake with Physika"
     bl_description = "Bake a gas or liquid domain with its existing material"
 
@@ -701,7 +769,7 @@ class PHYSIKA_OT_bake_gas(bpy.types.Operator):
         try:
             volume, report = bake_domain(context, context.object, executable())
         except (ValueError, RuntimeError, OSError, Error) as exc:
-            self.report({'ERROR'}, str(exc))
+            self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
         self.report({'INFO'}, f"Baked {volume.name}. Translation report saved to {report}")
         return {'FINISHED'}
@@ -739,7 +807,7 @@ class PHYSIKA_OT_export_flipbook(bpy.types.Operator):
                    stride=self.stride, loop=self.loop, crossfade=self.crossfade,
                    temperature=self.temperature, depth=self.depth)
         except (ValueError, RuntimeError, OSError, Error) as exc:
-            self.report({'ERROR'}, str(exc))
+            self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
         self.report({'INFO'}, f"Exported flipbook to {self.output}")
         return {'FINISHED'}
@@ -753,31 +821,77 @@ def draw_gas_bake(self, context):
         self.layout.operator("physika.bake_gas")
 
 
-class PHYSIKA_OT_bake_cloth(bpy.types.Operator):
-    bl_idname = "physika.bake_cloth"
-    bl_label = "Bake with Physika"
-    bl_description = "Bake the Cloth modifier to a separate PC2 playback mesh"
+_PARTICLE_DEVICES = [("CPU", "CPU", "CPU particle solver"), ("GPU", "GPU", "Metal or Vulkan particle solver")]
+
+
+class PHYSIKA_OT_resume_particles(bpy.types.Operator):
+    bl_idname = "physika.resume_particles"
+    bl_options = {"UNDO"}
+    bl_label = "Resume Physika particle bake"
+    bl_description = "Continue from the last complete frame using the original build, device and emitter"
+
+    folder: bpy.props.StringProperty(name="Particle bake folder", subtype='DIR_PATH')
+    device: bpy.props.EnumProperty(name="Original device", items=_PARTICLE_DEVICES)
+
+    @classmethod
+    def poll(cls, context):
+        return PHYSIKA_OT_particles.poll(context) and "physika_particles" not in context.object
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=480)
+
+    def execute(self, context):
+        from . import particles
+        try:
+            if not self.folder:
+                raise ValueError("Choose the particle bake folder containing the cache directory.")
+            particles.bake(context, context.object, executable(), resume=bpy.path.abspath(self.folder),
+                           device=self.device)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, _operator_error(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class PHYSIKA_OT_particles(bpy.types.Operator):
+    bl_idname = "physika.particles"
+    bl_options = {"UNDO"}
+    bl_label = "Bake particles with Physika"
+    device: bpy.props.EnumProperty(items=_PARTICLE_DEVICES)
 
     @classmethod
     def poll(cls, context):
         obj = context.object
-        return active_bake is None and obj is not None and any(m.type == 'CLOTH' for m in obj.modifiers)
+        return active_bake is None and obj is not None and obj.particle_systems.active is not None
 
     def execute(self, context):
+        from . import particles
+        obj = context.object
         try:
-            result = cloth_import.bake_modifier(context, context.object, ENGINE)
-        except (ValueError, RuntimeError, OSError, Error) as exc:
-            self.report({'ERROR'}, str(exc))
+            if "physika_particles" in obj:
+                particles.clear(obj)
+            else:
+                particles.bake(context, obj, executable(), device=self.device)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Translation report saved to {result['translation']}")
         return {'FINISHED'}
 
 
-def draw_cloth_bake(self, context):
-    self.layout.operator("physika.bake_cloth")
+def draw_particles(self, context):
+    obj = context.object
+    if obj and obj.particle_systems.active and obj.particle_systems.active.settings.type == 'EMITTER':
+        label = "Clear Physika particle bake" if "physika_particles" in obj else "Bake particles with Physika"
+        if "physika_particles" in obj and "mesh" in obj["physika_particles"]:
+            self.layout.label(text="Clear restores the source mesh and discards playback mesh edits.", icon='INFO')
+        self.layout.operator("physika.particles", text=label).device = "CPU"
+        if "physika_particles" not in obj:
+            self.layout.operator("physika.particles", text="Bake particles on GPU").device = "GPU"
+        if "physika_particles" not in obj:
+            self.layout.operator("physika.resume_particles", text="Resume particle bake…")
 
 
-classes = (PHYSIKA_OT_export_flipbook, PHYSIKA_OT_bake_cloth, PHYSIKA_OT_bake_gas, PHYSIKA_OT_fracture, PHYSIKA_OT_bake, PHYSIKA_OT_clear, PHYSIKA_PT_scene)
+classes = (PHYSIKA_OT_particles, PHYSIKA_OT_resume_particles, PHYSIKA_OT_export_flipbook, PHYSIKA_OT_bake_gas, PHYSIKA_OT_fracture, PHYSIKA_OT_bake, PHYSIKA_OT_clear, PHYSIKA_PT_scene)
 stop_handlers = (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre)
 # Older Blender versions call unregister() on quit without an exit_pre handler.
 if hasattr(bpy.app.handlers, "exit_pre"):
@@ -801,21 +915,45 @@ def _exit(*_):
 
 
 def register():
+    from . import particles
+    bpy.app.handlers.load_post.append(particles.load_playback)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.append(particles.sync_playback)
+    particles.sync_playback()
     for cls in classes:
         bpy.utils.register_class(cls)
     if hasattr(bpy.types, "PHYSICS_PT_fluid"):
         bpy.types.PHYSICS_PT_fluid.append(draw_gas_bake)
-    if hasattr(bpy.types, "PHYSICS_PT_cloth"):
-        bpy.types.PHYSICS_PT_cloth.append(draw_cloth_bake)
+    cloth_panel.register()
+    soft_panel.register()
+    strands_panel.register()
+    if hasattr(bpy.types, "PARTICLE_PT_physics"):
+        bpy.types.PARTICLE_PT_physics.append(draw_particles)
     for handlers in stop_handlers:
         handlers.append(stop_bake)
     bpy.app.handlers.depsgraph_update_post.append(scene_updated)
     if hasattr(bpy.app.handlers, "exit_pre"):
         bpy.app.handlers.exit_pre.append(_exit)
-    bpy.app.timers.register(_warm_idle, first_interval=3, persistent=True)
+    # Blender extracts the executable without its execute bit. On macOS
+    # the first launch of that new image incurs one-time OS validation.
+    # Start the isolated worker when enabling a new install, without
+    # requesting a device or compiling any pipelines.
+    if sys.platform == "darwin" and ENGINE.is_file() and not os.access(ENGINE, os.X_OK):
+        try:
+            worker.start(executable())
+        except (RuntimeError, OSError):
+            worker.stop()
+    if not bpy.app.background:
+        bpy.app.timers.register(_warm_idle, first_interval=3, persistent=True)
 
 
 def unregister():
+    from . import particles
+    bpy.app.handlers.load_post.remove(particles.load_playback)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.remove(particles.sync_playback)
+    if particles.playback in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(particles.playback)
     module = sys.modules.get("physika")
     if module and vars(module).get("__physika_api__"):
         del sys.modules["physika"]
@@ -830,7 +968,10 @@ def unregister():
         handlers.remove(stop_bake)
     if hasattr(bpy.types, "PHYSICS_PT_fluid"):
         bpy.types.PHYSICS_PT_fluid.remove(draw_gas_bake)
-    if hasattr(bpy.types, "PHYSICS_PT_cloth"):
-        bpy.types.PHYSICS_PT_cloth.remove(draw_cloth_bake)
+    strands_panel.unregister()
+    soft_panel.unregister()
+    cloth_panel.unregister()
+    if hasattr(bpy.types, "PARTICLE_PT_physics"):
+        bpy.types.PARTICLE_PT_physics.remove(draw_particles)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

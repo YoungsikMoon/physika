@@ -5,6 +5,7 @@
 #include "solvers/dust/solids.h"
 #include "solvers/dust/event.h"
 #include <memory>
+#include <map>
 #include <set>
 
 namespace physika::debris { class Population; }
@@ -55,7 +56,8 @@ class Solver {
   void pressure(size_t piece, std::array<float,3> impulse, std::array<float,3> moment, double closing, double magnitude,
                       dust::XYZ blast, dust::XYZ spin_load);
   void begin_frame(int sample);
-  void step(int sample, int substep, const HostSampler &, float start);
+  using Exchange = std::function<void(Solver &)>;
+  void step(int sample, int substep, const HostSampler &, float start, const Exchange &exchange = {});
   std::vector<dust::Event> take_dust();
   std::vector<Shard> births();
   Frame shards() const;
@@ -72,6 +74,38 @@ class Solver {
     bool asleep, kinematic, alive;
   };
   Motion motion(size_t i, int tick);
+
+  // In the substep exchange callback, in constraint order. Local offsets are
+  // metres from the object origin, after scale. Mobility columns map a
+  // world impulse at this anchor to the change of world point velocity.
+  struct Anchor {
+    dust::XYZ position, velocity;
+    std::array<dust::XYZ, 3> mobility;
+  };
+  // Predict joint-constrained velocity and impulse response in a trial
+  // world with permanent bilateral joints and no rigid contacts.
+  void project_joints(size_t row, dust::XYZ local, Anchor &response);
+  dust::XYZ surface(size_t row, dust::XYZ from, dust::XYZ to) const;
+  Anchor anchor(size_t row, dust::XYZ local, dust::XYZ origin = {}) const;
+  // J is the impulse on the deformable. Commit its opposite at the anchor.
+  void react(size_t row, dust::XYZ local, dust::XYZ J);
+
+  struct Feature {
+    uint32_t a, b, c;
+    float radius, friction;
+  };
+  struct Skin {
+    dust::XYZ origin;
+    const float *inverseMass;
+    const dust::XYZ *start;
+    dust::XYZ *position, *velocity;
+    std::vector<Feature> features;
+    const uint32_t *offsets, *incident, *triangles;
+    std::map<std::pair<size_t, uint32_t>, std::set<uint32_t>> attached;
+    std::vector<Pose> before;
+  };
+  void couple(Skin &skin);
+  bool separated(const Skin &skin) const;
 
   const Stats &stats() const;
 

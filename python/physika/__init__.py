@@ -13,6 +13,7 @@ def _standalone():
     sys.modules[__name__ + ".schema"] = schema
     sys.modules[__name__ + ".physika_vsim"] = physika_vsim
     from .scene import Material, Scene
+    from . import fabric # adds the cloth record of the stand-alone scene to the schema
     from .take import Take, resume
 
     return dict(

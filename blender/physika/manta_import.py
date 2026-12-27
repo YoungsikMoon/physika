@@ -7,6 +7,7 @@ import re
 
 import bpy
 from mathutils import Vector
+from .dynamics import frame_position
 
 
 # Empirical Blender units to the fire profile.
@@ -332,6 +333,8 @@ for _field in ("smoke_color", "flame_smoke_color"):
     _TARGETS[_field] = "linear RGB carried by smoke density"
 
 def write_report(report, path):
+    for blocker in report["blockers"]:
+        blocker.setdefault("fix", blocker["remedy"])
     blocked = {(b["object"], b["property"]) for b in report["blockers"]}
     for prop in report["properties"]:
         key = prop["property"]
@@ -368,27 +371,38 @@ def visibility_record(obj):
                          if key in obj and not obj[key] and getattr(source, attr))
 
 
+def restore_visibility(scene, obj, consumed):
+    original, changes = visibility_record(obj)
+    if original and scene in original.users_scene:
+        for attr in changes:
+            setattr(original, attr, False)
+    else:
+        original = None
+    if "physika_domain_hidden" not in obj:
+        return
+    saved = obj["physika_domain_hidden"]
+    if isinstance(saved, str):
+        key = _eye_key(saved)
+        for layer in scene.view_layers:
+            if key in layer:
+                if original and original.name in layer.objects:
+                    original.hide_set(layer[key], view_layer=layer)
+                consumed.add(key)
+    elif original:
+        # Early gas bakes stored just the active layer's eye state.
+        original.hide_set(saved)
+
+
 def restore(scene, links):
+    # Duplicated 0.3 collections share a layer token. Restore every
+    # matching source before consuming any of the saved eye states.
+    consumed = set()
     for obj, _ in links:
-        original, changes = visibility_record(obj)
-        if original and scene in original.users_scene:
-            for attr in changes:
-                setattr(original, attr, False)
-        else:
-            original = None
-        if "physika_domain_hidden" not in obj:
-            continue
-        saved = obj["physika_domain_hidden"]
-        if isinstance(saved, str):
-            key = _eye_key(saved)
-            for layer in scene.view_layers:
-                if key in layer:
-                    if original and original.name in layer.objects:
-                        original.hide_set(layer[key], view_layer=layer)
-                    del layer[key]
-        elif original:
-            # Early gas bakes stored just the active layer's eye state.
-            original.hide_set(saved)
+        restore_visibility(scene, obj, consumed)
+    for layer in scene.view_layers:
+        for key in consumed:
+            if key in layer:
+                del layer[key]
 
 
 def playback_collections(scene, domain):
@@ -463,7 +477,7 @@ def install_volume(scene, domain, first_file, first, last):
         raise
 
 
-def install_playback(scene, domain, obj, outputs, retire, frames=None):
+def install_playback(scene, domain, obj, outputs, retire, frames=None, *, visibility=None, register=None):
     """Swap playback and remember the source visibility on each view layer."""
     from . import dust
     previous = [o for o in outputs(scene) if o.get("physika_domain") == domain]
@@ -478,7 +492,11 @@ def install_playback(scene, domain, obj, outputs, retire, frames=None):
     for frame in objects:
         frame["physika_domain"] = domain
     links = dust.cached(scene, lambda _: previous)
-    previous = [o for o in previous if "physika_domain_hidden" in o]
+    # A Cloth output may have been deleted without Clear. Keep the
+    # visibility switches and the per-layer token recoverable on its source.
+    prior = next((o for o in previous if "physika_domain_hidden" in o), None)
+    if prior is None and visibility:
+        prior = visibility(scene, domain)
     viewport, render = domain.hide_viewport, domain.hide_render
     # Unlinking the old Volume can discard its per-layer eye settings.
     eyes = [(old, layer, old.hide_get(view_layer=layer))
@@ -500,13 +518,13 @@ def install_playback(scene, domain, obj, outputs, retire, frames=None):
         # user has since revealed becomes ours if this rebake hides it.
         for attr, current in (("hide_render", render), ("hide_viewport", viewport)):
             prop = "physika_domain_" + attr
-            obj[prop] = current and (not previous or previous[0].get(prop, True))
+            obj[prop] = current and (prior is None or prior.get(prop, True))
         if not frames and obj.type == 'MESH':
             # A rebake copies the source with both visibility switches off.
             obj.hide_render = obj["physika_domain_hide_render"]
             obj.hide_viewport = obj["physika_domain_hide_viewport"]
         # Layer eyes survive renames. The object switch also covers future layers.
-        saved = previous[0]["physika_domain_hidden"] if previous else None
+        saved = prior["physika_domain_hidden"] if prior is not None else None
         token = saved if isinstance(saved, str) else uuid4().hex
         key = _eye_key(token)
         obj["physika_domain_hidden"] = token
@@ -525,6 +543,9 @@ def install_playback(scene, domain, obj, outputs, retire, frames=None):
                     frame.hide_set(layer[key], view_layer=layer)
                 domain.hide_set(True, view_layer=layer)
             domain.hide_viewport = domain.hide_render = True
+            if register:
+                register(domain, obj, {key: obj[key] for key in (
+                    "physika_domain_hidden", "physika_domain_hide_render", "physika_domain_hide_viewport")})
         dust.cleanup(retire, links)
         return obj
     except BaseException:
@@ -627,6 +648,28 @@ def sample_fields(domain, graph, frame, writer, previous, origin):
     return [x*d.effector_weights.gravity for x in gravity]
 
 
+def _liquid_box(mesh):
+    """Recognize a centered cuboid without approximating arbitrary effectors."""
+    if len(mesh.vertices)!=8 or len(mesh.polygons)!=6:
+        return None
+    vertices = [tuple(v.co) for v in mesh.vertices]
+    half = tuple(map(abs,vertices[0]))
+    if not all(half) or len(set(vertices))!=8 or any(tuple(map(abs,v))!=half for v in vertices):
+        return None
+    planes = set()
+    for face in mesh.polygons:
+        ring = [vertices[i] for i in face.vertices]
+        if len(ring)!=4 or len(set(ring))!=4:
+            return None
+        # Reject crossed quads and faces on a diagonal plane.
+        if any(sum(x!=y for x,y in zip(a,b))!=1 for a,b in zip(ring,ring[1:]+ring[:1])):
+            return None
+        for axis,values in enumerate(zip(*ring)):
+            if len(set(values))==1:
+                planes.add((axis,values[0]))
+    return half if len(planes)==6 else None
+
+
 def export_colliders(context, objects, records, first, last, path, *, sample=None, time_scale=1., tank=None,
                      domain=None):
     """Write animated passive meshes through the existing piece and pose tables.
@@ -639,7 +682,7 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
     from .intent_v2 import Writer
 
     scene = context.scene
-    current = scene.frame_current, scene.frame_subframe
+    current = frame_position(scene)
     objects = sorted(set(objects), key=lambda ob: ob.name_full)
     # Tick zero contains only initial poses. Duplicate the starting pose
     # so cache frame one receives its own emission interval.
@@ -685,7 +728,10 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
                     raise ValueError(f"{obj.name}: apply shear before importing frame {frame}")
                 if item.type != "MESH":
                     raise ValueError(f"{obj.name}: convert the flow or obstacle to a mesh")
-                if liquid and not tank:
+                half = _liquid_box(item.data) if liquid and tank else None
+                if half is not None:
+                    shape,params = "BOX",dict(data=half)
+                elif liquid and not tank:
                     # Named box studies supply world-space box tracks.
                     # Keep the original analytic primitive and origin offset.
                     from .liquid import _box
@@ -698,12 +744,18 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
                     shape, params = mesh_geometry(item.data, "MESH", xf, obj.name, "PASSIVE")
                 if frame == start:
                     assets[obj] = xf[7:], params["data"]
+                    # Keep signed scale for animation checks. Only the body
+                    # dimensions of a centered box are reflection invariant.
+                    if shape=="BOX":
+                        xf[7:] = [abs(v) for v in xf[7:]]
                     writer.body(obj, order, passive, 1, False, xf, writer.shape(shape, params),
                                 0, 0, (1., 0., 0., 0., 0.), None)
                     writer.poses[writer.piece(obj)] = tracks[obj], None
                 else:
                     scale, vertices = assets[obj]
-                    if not np.allclose(scale, xf[7:]) or not np.array_equal(vertices, params["data"]):
+                    # Local units are arbitrary. An absolute tolerance can
+                    # hide a reflection of a large mesh with tiny scale.
+                    if not np.allclose(scale, xf[7:], atol=0) or not np.array_equal(vertices, params["data"]):
                         raise ValueError(f"{obj.name}: apply scale and bake deformation before importing frame {frame}")
                 tracks[obj].add(frame-start, matrix, 1)
         for record in records:
@@ -765,7 +817,7 @@ def bake_domain(context, domain, engine):
     _check_owner(scene, domain, "liquid domain" if liquid else "gas domain")
     folder = Path(tempfile.mkdtemp(prefix="physika_liquid_" if liquid else "physika_gas_", dir=Path(bpy.data.filepath).parent))
     report_path = folder / "translation.json"
-    original = scene.frame_current, scene.frame_subframe
+    original = frame_position(scene)
     visible = modifier.show_viewport
     try:
         # Evaluating the Replay modifier while sampling animated flows would
@@ -971,7 +1023,7 @@ def bake_domain(context, domain, engine):
                             write_report(report, report_path)
                             raise RuntimeError(f"{domain.name}.{key} — {detail['path']}. {remedy} See {report_path}")
                         write_report(report, report_path)
-                        raise RuntimeError(f"{detail['message']}. {detail['fix']} See {report_path}")
+                        raise schema.Error.from_engine(detail, f"{detail['message']}. {detail['fix']} See {report_path}")
                 raise RuntimeError(f"{messages[-1000:]} See {report_path}")
             summary = json.loads((dst/"report.json").read_text(encoding="utf8"))
             if summary.get("gas_skipped"):

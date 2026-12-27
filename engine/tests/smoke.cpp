@@ -47,7 +47,9 @@ struct RetrySmoke final : Module {
 static void dust_mass(gpu::Device& device) {
   using namespace gpu;
   smoke::warm_kernels(device,false);
-  auto deposit = [&](float h, float phase, float kg) {
+  // mask 0 is a corrupt slot count for one tile: both occlusion marches
+  // must stop and report their kernels instead of depositing.
+  auto deposit = [&](float h, float phase, float kg, uint32_t mask = 1, uint32_t* tripped = nullptr) {
     smoke::Params p{};
     p.h=h;
     p.dt=.01f;
@@ -59,7 +61,7 @@ static void dust_mass(gpu::Device& device) {
     std::fill_n(src.p,3,(3+phase)*h);
     src.incident[0]=1;
     src.area=dust::extinction*kg;
-    uint32_t keys[3]{},lookup[]={0,0,0,~0u},size[]={1,1},bins[]={1,0,0,0,6,8,0,1};
+    uint32_t keys[3]{},lookup[]={0,0,0,~0u},size[]={1,mask},bins[]={1,0,0,0,6,8,0,1};
     float aperture[1728],zero[2048]{};
     std::fill_n(aperture,1728,.4f);
     std::vector<std::unique_ptr<Buffer>> buffers;
@@ -77,14 +79,23 @@ static void dust_mass(gpu::Device& device) {
     auto args=upload(p),k=upload(keys),l=upload(lookup),s=upload(size);
     auto a=upload(aperture),supply=upload(src),z=upload(zero),b=upload(bins);
     auto q=upload(zero),v=upload(zero),expansion=upload(zero),mixed=upload(zero);
+    uint32_t clear[1]{};
+    auto faults=upload(clear);
     commands.push_back({"normalize",1,{Dispatch{"smoke_outlet_weights",{1,1,1},
-        {args,k,l,s,a,a,a,supply}},Barrier{}}});
+        {args,k,l,s,a,a,a,supply,faults}},Barrier{}}});
     commands.push_back({"emit",512,{Dispatch{"smoke_emit",{8,1,1},
-        {args,k,l,s,z,z,z,z,z,z,z,a,a,a,supply,q,q,q,q,v,v,v,v,expansion,b,mixed,z,z,z,z}},Barrier{}}});
-    auto read=buffer(q.bytes,Memory::readback);
-    commands.push_back({"read",512,{Copy{q,read->view()},Barrier{}}});
+        {args,k,l,s,z,z,z,z,z,z,z,a,a,a,supply,q,q,q,q,v,v,v,v,expansion,b,mixed,z,z,z,z,faults}},Barrier{}}});
+    auto read=buffer(q.bytes,Memory::readback), fault=buffer(4,Memory::readback);
+    commands.push_back({"read",512,{Copy{q,read->view()},Barrier{},Copy{faults,fault->view()},Barrier{}}});
     device.wait(device.executor().run(commands,device.completed(),0,{}).signal);
     device.executor().collect();
+    // A valid outlet never exhausts its bounded occlusion march.
+    auto word=*static_cast<uint32_t*>(fault->mapped());
+    if (tripped) {
+      *tripped=word;
+      return 0.;
+    }
+    if (word) throw std::runtime_error("Outlet ray fault");
     double mass=0;
     for (int i=0;i<512;++i) {
       auto d=static_cast<float*>(read->mapped())[4*i];
@@ -104,6 +115,18 @@ static void dust_mass(gpu::Device& device) {
     double mass=deposit(h,phase,dust::powder(0).mass(.01f*fresh,25));
     std::cout<<"dust_kg "<<h<<" "<<phase<<" "<<std::setprecision(10)<<mass<<std::setprecision(6)<<std::endl;
     if (!(std::abs(mass/.00035-1)<.02)) throw std::runtime_error("Dust mass drift");
+  }
+  uint32_t tripped=0;
+  deposit(.05f,.5f,dust::powder(0).mass(.01f,25),0,&tripped);
+  if (tripped!=(64|128)) throw std::runtime_error("Occlusion bound did not report");
+  try {
+    smoke::ray_faults(tripped,"dust");
+    throw std::runtime_error("Ray fault accepted");
+  } catch (const core::Error& e) {
+    std::string what=e.what();
+    if (e.code!="smoke.trace" || what.find("smoke_emit")==what.npos ||
+        what.find("smoke_outlet_weights")==what.npos || what.find("smoke_predict")!=what.npos)
+      throw std::runtime_error("Unnamed ray fault: "+what);
   }
 }
 

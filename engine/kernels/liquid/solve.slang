@@ -231,6 +231,13 @@ void liquid_step(uint3 tid:SV_DispatchThreadID) {
         }
         return;
     }
+    // Pass 13 has reduced the cell-volume defect. A rejected trial must
+    // leave the donors untouched for the next pressure iteration. Report
+    // rejection in the otherwise nonnegative peak speed slot.
+    if(c.op==6 && (!(asfloat(failed[1])*c.dt<=.001) || !isfinite(asfloat(failed[2])))) {
+        if(i==0) failed[3]=asuint(-1.f);
+        return;
+    }
     if(c.op==1 || c.op==6) {
         float3 p=particles[2*i].xyz, v=particles[2*i+1].xyz;
         float3 transport=0;

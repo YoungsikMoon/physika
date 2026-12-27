@@ -19,7 +19,7 @@ int main() {
   Vector<float,4> old[1024]{}, predicted[1024]{}, alternate[1024]{};
   float mac[3456]{}, faces[3456]{}, aperture[3456];
   std::fill_n(aperture,3456,1.f);
-  uint32_t status[6]{}, tick[3]{};
+  uint32_t status[7]{}, tick[3]{};
   Params_0 p{};
   p.lowX_0=-8;
   p.highX_0=p.highY_0=p.highZ_0=7;
@@ -28,7 +28,7 @@ int main() {
   p.items_0=1024;
   GlobalParams_0 globals{{&p,1},{keys,6},{lookup.data(),lookup.size()},{size,2},
                          {{old,1024}},{{mac,3456}},{{aperture,3456}},{{mac,3456}},{{predicted,1024}},
-                         {{faces,3456}},{status,6},{{alternate,1024}},{tick,3}};
+                         {{faces,3456}},{status,7},{{alternate,1024}},{tick,3}};
   ComputeVaryingInput range{};
   range.endGroupID={16,1,1};
   auto run=[&] {

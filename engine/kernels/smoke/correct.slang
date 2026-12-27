@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+#define SMOKE_STATUS_WRITABLE
+#define RAY_FAULT() RAY_FAULT_OR(size[6],rayFaultCorrect)
 #include "trace.slang"
 [[vk::binding(17,0)]] ScalarField qHat;
 [[vk::binding(21,0)]] FaceField uHat;

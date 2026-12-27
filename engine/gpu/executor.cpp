@@ -22,7 +22,7 @@ void Backend::warm_group(const std::vector<Kernel>& kernels) {
     if (k.entry.empty() || k.entry.find('\0') != std::string::npos || !k.code.data || !k.code.size ||
         k.bindings > caps.bindings || std::find(k.threads.begin(), k.threads.end(), 0) != k.threads.end())
       fail("Invalid kernel", k.entry);
-    Layout l{k.threads, k.bindings, core::hash(k.code)};
+    Layout l{k.threads, k.bindings, core::hash(k.code), k.group};
     auto it = layouts.find(k.entry);
     if (it == layouts.end()) {
       auto [pos, added] = pending.emplace(k.entry, l);
@@ -33,7 +33,7 @@ void Backend::warm_group(const std::vector<Kernel>& kernels) {
       it = pos;
     }
     auto& old = it->second;
-    if (old.threads != l.threads || old.count != l.count || old.hash != l.hash)
+    if (old.threads != l.threads || old.count != l.count || old.hash != l.hash || old.group != l.group)
       fail("Conflicting kernel", k.entry);
   }
   if (jobs.empty()) return;
@@ -91,6 +91,8 @@ void Backend::validate(const Chunk& chunk) const {
       if (transfers > UINT32_MAX || a.bytes != b.bytes || a.bytes % 4 ||
           (a.buffer == b.buffer && a.offset < b.offset + b.bytes && b.offset < a.offset + a.bytes))
         fail("Invalid transfer", chunk.kind);
+    } else if (auto page = std::get<Barrier>(c).external; page.buffer) {
+      check(page, false);
     }
   }
 }

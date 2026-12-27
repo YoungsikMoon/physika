@@ -2,6 +2,7 @@
 """Lower a Mantaflow liquid domain to a single interacting marker table."""
 from pathlib import Path
 from . import worker
+from .schema import Error
 import tempfile
 
 from .liquid_surface import source_union
@@ -356,5 +357,9 @@ def bake(context, domain, engine, report, path):
                     return frames[0],path
     except (OSError,RuntimeError,ValueError) as exc:
         report["blockers"].append(dict(object=domain.name,property="bake",remedy=str(exc)))
+        if isinstance(exc, Error):
+            report["engine_error"] = exc.report
         write_report(report,path)
+        if isinstance(exc, Error):
+            raise Error.from_engine(exc.report, f"{exc} See {path}") from exc
         raise ValueError(f"{exc} See {path}") from exc

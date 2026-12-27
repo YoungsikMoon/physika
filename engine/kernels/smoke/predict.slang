@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+#define RAY_FAULT() RAY_FAULT_OR(tick[0],rayFaultPredict)
 #include "trace.slang"
 [[vk::binding(17,0)]] WritableScalars result;
 [[vk::binding(21,0)]] WritableField<1728> faces;
@@ -11,6 +12,8 @@
 // One invocation advances the dyadic schedule after each candidate.
 void advance(bool last) {
     uint lo=status[2], hi=status[3];
+    // Carry correction ray faults into the status read back after the step.
+    tick[0]|=status[6];
     if((lo|hi)==0) return;
     float dt=asfloat(status[4]);
     if((status[0]&1)!=0) {
@@ -58,6 +61,7 @@ void smoke_predict(uint3 tid:SV_DispatchThreadID) {
         status[3]=0;
         status[4]=asuint(c.dt);
         status[5]=0;
+        status[6]=0;
         return;
     }
     if(c.sweep>=4) { advance(c.sweep==5); return; }

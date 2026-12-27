@@ -8,7 +8,12 @@ bool occluded(int3 x, float3 ray, bool surfaceContact) {
     float3 stride=1/max(abs(ray),float3(1e-8));
     float3 next=.5*stride;
     bool blocked=false;
-    for(;;) {
+    uint left=raySteps();
+    for(;;--left) {
+        if(left==0) {
+            OUTLET_FAULT();
+            return true;
+        }
         float t=min(next.x,min(next.y,next.z));
         if(t>=1) break;
         // Cross tied edges together so swapping Y and Z cannot change

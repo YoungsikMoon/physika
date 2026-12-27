@@ -2,6 +2,8 @@
 #include "common.slang"
 [[vk::binding(4,0)]] FaceField openFace;
 [[vk::binding(7,0)]] RWStructuredBuffer<float> source;
+[[vk::binding(8,0)]] RWStructuredBuffer<uint> faults;
+#define OUTLET_FAULT() RAY_FAULT_OR(faults[0],rayFaultOutlet)
 #include "outlet.slang"
 
 // The float immediately above 2147483520 is outside signed int range.

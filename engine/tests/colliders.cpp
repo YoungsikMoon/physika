@@ -290,7 +290,7 @@ void returning(Device &device, uint32_t capacity) {
   auto sweep = f.service->prepare(f.step, {start, end, 2, {}});
   CHECK(f.staged <= f.service->uploads(0).prepare);
   auto required = f.read<uint32_t>(sweep.required);
-  auto steps = f.read<uint32_t>(sweep.subdivisions);
+  auto steps = f.read<float>(sweep.travel);
   auto count = f.read<uint32_t>(sweep.tiles.count);
   auto keys = f.read<Key>(sweep.tiles.origins.pages[0]);
   f.run();
@@ -323,10 +323,14 @@ void returning(Device &device, uint32_t capacity) {
   CHECK(!std::memcmp(vel, replay.second, 2 * face_slots * 4));
   end = f.pose({id}, {{9.5f, 3, 3}}, 1);
   auto jump = f.service->prepare(f.step, {start, end, 2, {}});
-  steps = f.read<uint32_t>(jump.subdivisions);
+  steps = f.read<float>(jump.travel);
   auto landed = f.points(.25f, {{9.5f, 3, 3}, {0, 3, 3}});
   f.run();
-  CHECK(*steps == 1 && landed.d[0] < 0 && landed.d[1] > 8 && landed.v[0] == Vec3{});
+  CHECK(*steps == 0 && Sweep::subdivisions(*steps)==1 && landed.d[0] < 0 && landed.d[1] > 8 && landed.v[0] == Vec3{});
+  auto slow = f.service->prepare(f.step, {start, f.pose({id}, {{-10.25f,3,3}}), 2, {}});
+  auto travel = f.read<float>(slow.travel);
+  f.run();
+  CHECK(*travel == .25f && Sweep::subdivisions(*travel)==1);
   // Birth midway through an interval. Sampling the earlier, empty interval
   // must preserve the sweep for later poses.
   Poses empty{};
@@ -426,7 +430,7 @@ void deform(Device &device) {
   std::vector<Deformation> samples{{1, .25f, f.col<Vec3>({{2, 0, 0}, {2, 6, 0}, {2, 0, 6}})},
                                    {1, 1, f.col<Vec3>({{0, 0, 0}, {0, 6, 0}, {0, 0, 6}})}};
   auto sweep = f.service->prepare(f.step, {p, p, 1, samples});
-  auto steps = f.read<uint32_t>(sweep.subdivisions);
+  auto steps = f.read<float>(sweep.travel);
   auto required = f.read<uint32_t>(sweep.required);
   auto a = f.points(.125f, {{-.8f, 1, 1}});
   auto b = f.points(.625f, {{-1.2f, 1, 1}});
@@ -466,7 +470,7 @@ void hierarchy(Device &device) {
               {"frac", f.col<float>({.25f, .5f})},
               {"orient", f.col<Quat>({identity, identity})}}};
   auto sweep = f.service->prepare(f.step, {a, b, 1, {}});
-  auto steps = f.read<uint32_t>(sweep.subdivisions);
+  auto steps = f.read<float>(sweep.travel);
   auto h = f.points(.375f, {{23.5f, 0, 0}, {0, 0, -.5f}, {-18, 0, 0}, {-40, 0, 0}});
   f.run();
   CHECK(*steps == 36);

@@ -11,7 +11,7 @@ void warm_liquid(Device &device) {
   auto kernels=pressure::Solver::kernels();
   kernels.push_back(world::Colliders::kernel());
   kernels.push_back(world::Colliders::face_kernel());
-  kernels.push_back({"liquid_step",embedded::liquid_step,{128,1,1},30});
+  kernels.push_back({"liquid_step",embedded::liquid_step,{128,1,1},30,gpu::Group::independent});
   device.warm_group(kernels);
 }
 
@@ -234,7 +234,7 @@ struct Liquid final : Module {
       scratch=std::make_unique<gpu::FrameStorage>(*ctx.info.device);
       scratch->begin_frame();
       std::vector<Load> loads;
-      advance(*scratch,points,gpu.step,*gpu.colliders,gpu.flush,h,0,0,{},1,
+      advance(*scratch,points,gpu.step,*gpu.colliders,gpu.flush,h,0,0,{},0,
               source.profile.at("density"),loads,0,{}, {},{},nullptr,nullptr,initial,&balances[ctx.next.serial&1]);
     }
     publish(ctx,points);
@@ -287,7 +287,7 @@ struct Liquid final : Module {
     if (!points.empty() || !flows.seeds.empty()) {
       for(size_t i=0;i<ids.size();++i) loads[i].center=feedback->local_center(ids[i]);
       rows=advance(*scratch,points,gpu.step,*gpu.colliders,gpu.flush,h,
-              source.profile.at("viscosity"),dt,ctx.next.gravity,ctx.subdivisions,
+              source.profile.at("viscosity"),dt,ctx.next.gravity,gpu.wall_travel*(ctx.info.collider_h/h),
               source.profile.at("density"),loads,tick.k,{t.get<uint64_t>("liquid.id"),t.count()},source.whitewater,
               fluid_fields(ctx.inputs,ctx.intent.assets,tick.k),affine() ? &gradients : nullptr,&report,flows,&balance);
     }

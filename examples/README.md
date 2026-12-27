@@ -44,7 +44,7 @@ The film timings are historical single runs on a shared machine. Solver revision
 
 Use Blender 5.2.1 for the production camera scripts, Python 3.11+, FFmpeg with libx264, and
 Pillow 10.1+ for tower labels and supermarket packaging. The supermarket uses the DejaVu Sans
-and Serif bold fonts. Neither fonts nor Blender files are bundled. On systems without Avenir
+and Serif bold fonts. The fonts and baked gallery scenes are not bundled. On systems without Avenir
 Next the tower labels use Pillow’s default font. Set `BLENDER` to an absolute executable path
 if needed. After two **full** bakes in a fresh output root, run
 

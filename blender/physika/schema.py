@@ -108,31 +108,6 @@ MODULES["liquid"] = dict(
     presets={name: dict(vx=0,vy=0,vz=0,inflow=0,profile=dict(density=rho, viscosity=nu))
              for name, rho, nu in (("water", 1000, 1e-6), ("honey", 1420, .007), ("mud", 1650, .025))})
 
-FABRICS = dict(cotton=(.18, .00008, .08, .45, .006), silk=(.065, .00015, .3, .22, .004),
-               denim=(.42, .00003, .012, .55, .008), leather=(.8, .00006, .004, .62, .009),
-               rubber_sheet=(1.1, .003, .05, .85, .006), sail=(.25, .000012, .02, .3, .006))
-fabric_units = dict(density="kg/m²", stretch="m/N", bend="1/(N·m)", friction="ratio", shell="m")
-MODULES["cloth"] = dict(
-    output="Bake cloth records to native PC2 Mesh Caches beside the saved blend.",
-    material="cotton", default_source="Cotton unless specified.",
-    example='v.cloth(banner, material="cotton", pins="Hem", wind_x=5)',
-    targets="One triangle or polygon mesh. Pins follow a named vertex group.",
-    blender_pressure="Bake an existing Cloth modifier with bpy.ops.physika.bake_cloth(). Volume feedback uses "
-                     "one chamber per closed, consistently wound shell with nonzero initial volume. "
-                     "Pressure Scale (kPa) scales "
-                     "the uniform offset and volume feedback. Custom Volume (m³) replaces each rest "
-                     "volume. At or below 1 cm³, volume feedback stops. Fluid Density still applies, "
-                     "adding weight when positive and "
-                     "external buoyancy when negative. Open sheets accept constant pressure with zero "
-                     "Custom Volume and no fluid. Zero scale and no fluid give no load. "
-                     "Pressure vertex groups and internal springs "
-                     "are unsupported.",
-    units=fabric_units,
-    parameters=dict(pins=dict(unit="vertex group", type="string"),
-                    **{"wind_"+axis: dict(unit="m/s", min=-100, max=100) for axis in "xyz"}),
-    presets={key: dict(profile=dict(zip(fabric_units, values)), pins="", wind_x=0., wind_y=0., wind_z=0.)
-             for key, values in FABRICS.items()})
-
 
 def playback_material(material):
     return "concrete" if material in ("stone", "brick", "plaster") else material
@@ -164,6 +139,12 @@ def public(module, fix):
 
 
 class Error(RuntimeError):
+    @classmethod
+    def from_engine(cls, detail, display=None):
+        error = cls(detail["module"], "engine", display or detail["message"], detail["fix"])
+        error.report, error.code = detail, detail["code"]
+        return error
+
     def __init__(self, module, reason, message, fix, **details):
         self.report = dict(ok=False, code=f"{module}.{reason}", module=module,
                            message=message, fix=fix, **details)
@@ -175,7 +156,7 @@ class UnsupportedModule(Error, AttributeError):
     """Absent modules also behave correctly with hasattr and getattr."""
 
 
-HELP_TOPICS = (*MODULES, "fracture", "force", "rigid", "box", "float_box", "bake",
+HELP_TOPICS = (*MODULES, "cloth", "fracture", "force", "rigid", "box", "float_box", "bake",
                "mantaflow", "export", "export-vdb")
 
 
@@ -183,10 +164,20 @@ HELP_TOPICS = (*MODULES, "fracture", "force", "rigid", "box", "float_box", "bake
 def help(module):
     if module == "bake":
         return dict(ok=True, module=module, example="report = v.bake()",
-                    targets="Save first in Object Mode. Match scene and rigid cache ranges. Bake scripted cloth "
-                            "separately. For existing modifiers use bpy.ops.physika.bake_cloth() or "
-                            "bpy.ops.physika.bake_gas() for a Fluid domain.",
+                    targets="Save first in Object Mode. Match scene and rigid cache ranges. "
+                            "Cloth, Soft Body and Fluid modifiers bake by themselves: v.bake_cloth(obj), "
+                            "bpy.ops.physika.bake_soft() and bpy.ops.physika.bake_gas(). Bake what the cloth falls on first.",
                     output="Check warnings and gas_skipped, then save with external caches. Clear before rebaking.")
+    if module == "cloth" and module not in MODULES:
+        return dict(ok=True, module=module, example='v.cloth(banner, material="denim", pins="Hem"); v.bake_cloth(banner)',
+                    targets="One mesh. v.cloth gives it Blender's own Cloth modifier with the fabric's preset, or sets the "
+                            "one it has. Everything else is set on the modifier. v.bake_cloth takes any Cloth modifier.",
+                    materials=["cotton", "denim", "jersey", "silk", "leather", "rubber"],
+                    options=dict(distance="obj.physika_cloth.distance: Blender's Distances instead of the fabric's thickness",
+                                 finer="obj.physika_cloth.finer: cut every edge in half so many times, for finer folds",
+                                 tear="obj.physika_cloth.tear: N/m at which edges marked as sharp open"),
+                    output="The frames go into the modifier's own cache. Scrub, save and free it as usual. "
+                           "Check unsolved in the result: frames that ended above the tolerance.")
     if module == "rigid":
         return dict(ok=True, module=module, example="bpy.ops.rigidbody.object_add()",
                     targets="In Blender select a mesh and make it active. Use PASSIVE for a fixed collider "
@@ -205,8 +196,7 @@ def help(module):
         return dict(ok=True, module=module, example="bpy.ops.physika.bake_gas()",
                     targets="Make the gas or liquid domain active in a saved Blender file in Object Mode.",
                     output="Check FINISHED and blockers in the translation report, then save the project. "
-                           "Smoke and fire (Preview) need hardware Metal or Vulkan. Liquids need Metal or Vulkan. "
-                           "Software Vulkan can be very slow for liquids. Only combined bakes report gas_skipped. "
+                           "A missing GPU blocks import. Only combined bakes report gas_skipped. "
                            "The ordinary scene bake does not import Fluid domains.")
     if module == "export":
         return dict(ok=True, module=module, example='take.export("shot.abc")',
@@ -245,10 +235,6 @@ def help(module):
                     "Choose a topic from " + ", ".join(HELP_TOPICS) + ". "
                     "For bpy.ops.physika.bake_gas() use help('mantaflow').")
     spec = deepcopy(MODULES[module])
-    if module == "smoke":
-        spec.update(status="Preview", known_differences=[
-            "Smoke height, rise speed and density can differ from Mantaflow."],
-            review="Compare a short bake with Mantaflow before rendering a full sequence.")
     if module == "fire":
         spec.update(status="Preview", known_differences=[
             "Flame brightness, height and motion can differ from Mantaflow.",

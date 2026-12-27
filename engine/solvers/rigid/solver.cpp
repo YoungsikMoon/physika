@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "state.h"
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/StateRecorderImpl.h>
 #include "margin_shape.h"
+#include <Jolt/Math/DVec3.h>
+#include <Jolt/Physics/Collision/ManifoldBetweenTwoFaces.h>
 #include "solvers/dust/sweep.h"
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <limits>
@@ -28,6 +35,12 @@
 #include <Jolt/Physics/Constraints/SixDOFConstraint.h>
 
 JPH_NAMESPACE_BEGIN
+void physika_large_turn(ContactListener *listener, const Body &body) {
+  if (!listener) return;
+  auto &turns = static_cast<physika::fracture::Glue *>(listener)->largeTurns;
+  if (!turns.empty()) turns[body.GetUserData()] = 1;
+}
+
 // Called after constraint impulses, before Jolt clears the applied loads.
 // The velocity change measures the residual impulse per unit mass, including
 // every contact and joint. A row that carried no load cannot support a body.
@@ -193,6 +206,444 @@ Solver::Motion Solver::motion(size_t i, int tick) {
           {b.xf.s[0],b.xf.s[1],b.xf.s[2]}, b.mass,
           (body.IsDynamic() || (pinned && b.deact)) && !body.IsActive(),
           body.IsKinematic() && !pinned, state->roots.empty() || body.IsInBroadPhase()};
+}
+
+const Body &Solver::State::anchor_body(size_t row) const {
+  auto *body = sys.GetBodyLockInterfaceNoLock().TryGetBody(ids.at(row));
+  if (!body || !body->IsInBroadPhase() || body->GetUserData() != row ||
+      glue->grouped(unsigned(row)))
+    throw std::invalid_argument("Attach to a live independent rigid body outside a fracture cluster.");
+  return *body;
+}
+
+static Vec3 checked_vector(dust::XYZ a) {
+  Vec3 v(a[0], a[1], a[2]);
+  if (!std::isfinite(v.LengthSq())) throw std::invalid_argument("Invalid rigid attachment vector");
+  return v;
+}
+
+dust::XYZ Solver::surface(size_t row, dust::XYZ from, dust::XYZ to) const {
+  const auto *shape = state->anchor_body(row).GetShape();
+  Vec3 start = checked_vector(from), travel = checked_vector(to) - start;
+  RayCast ray{start - shape->GetCenterOfMass(), travel};
+  RayCastResult hit;
+  if (!(travel.LengthSq() > 0) || !shape->CastRay(ray, SubShapeIDCreator(), hit) ||
+      !(hit.mFraction > 0 && hit.mFraction <= 1))
+    throw std::invalid_argument("Cast the attachment segment from outside through the collision surface.");
+  Vec3 p = start + travel * hit.mFraction;
+  return {p.GetX(), p.GetY(), p.GetZ()};
+}
+
+static Vec3 anchor_arm(const Body &body, dust::XYZ local) {
+  // Keep the moment arm local even for a small body far from world zero.
+  return body.GetRotation() * (checked_vector(local) - body.GetShape()->GetCenterOfMass());
+}
+
+Solver::Anchor Solver::anchor(size_t row, dust::XYZ local, dust::XYZ origin) const {
+  auto &body = state->anchor_body(row);
+  Vec3 arm = anchor_arm(body, local);
+  auto xyz = [](Vec3 v) -> dust::XYZ {
+    if (!std::isfinite(v.GetX()) || !std::isfinite(v.GetY()) || !std::isfinite(v.GetZ()))
+      throw std::invalid_argument("Rigid attachment response exceeds numeric range");
+    return {v.GetX(), v.GetY(), v.GetZ()};
+  };
+  Anchor a{xyz((Vec3(body.GetCenterOfMassPosition()) - checked_vector(origin)) + arm), xyz(body.GetPointVelocityCOM(arm)), {}};
+  if (body.IsDynamic()) {
+    auto *mp = body.GetMotionProperties();
+    for (int k = 0; k < 3; ++k) {
+      Vec3 axis = Vec3::sZero();
+      axis.SetComponent(k, 1);
+      Vec3 spin = mp->MultiplyWorldSpaceInverseInertiaByVector(body.GetRotation(), arm.Cross(axis));
+      a.mobility[k] = xyz(mp->GetInverseMass() * axis + spin.Cross(arm));
+    }
+  }
+  return a;
+}
+
+void Solver::project_joints(size_t row, dust::XYZ local, Anchor &response) {
+  const auto &body = state->anchor_body(row);
+  const Vec3 arm = anchor_arm(body, local);
+  const float dt = settings().step_seconds();
+  // The unconstrained velocity and the three unit impulse columns all
+  // pass through the same bilateral Jolt rows. Probe velocity differences
+  // from zero to avoid subtracting two large co-moving velocities.
+  struct Saved { Body *body; Vec3 v, w; };
+  std::vector<Saved> saved;
+  for (auto id : state->ids) {
+    Body *b = state->sys.GetBodyLockInterfaceNoLock().TryGetBody(id);
+    if (b->IsDynamic()) saved.push_back({b, b->GetLinearVelocity(), b->GetAngularVelocity()});
+  }
+  StateRecorderImpl original;
+  for (auto &joint : state->cons) joint.c->SaveState(original);
+  auto project = [&] {
+    for (auto &joint : state->cons) {
+      joint.c->ResetWarmStart();
+      joint.c->SetupVelocityConstraint(dt);
+    }
+    for (int i = 0; i < settings().iterations; ++i)
+      for (auto &joint : state->cons) joint.c->SolveVelocityConstraint(dt);
+    Vec3 v = body.GetPointVelocityCOM(arm);
+    return dust::XYZ{v.GetX(), v.GetY(), v.GetZ()};
+  };
+  for (auto &item : saved)
+    item.body->GetMotionProperties()->ApplyForceTorqueAndDragInternal(
+        item.body->GetRotation(), state->sys.GetGravity(), dt);
+  response.velocity = project();
+  for (int k = 0; k < 3; ++k) {
+    Vec3 axis = Vec3::sZero();
+    axis.SetComponent(k, 1);
+    for (auto &item : saved) {
+      auto *mp = item.body->GetMotionProperties();
+      Vec3 impulse = item.body == &body ? axis : Vec3::sZero();
+      // Differentiate Jolt's drag before its speed clamp. Unit columns
+      // can be far larger than any actual impulse on a light body.
+      float linear = std::max(0.f, 1.f-dt*mp->GetLinearDamping());
+      float angular = std::max(0.f, 1.f-dt*mp->GetAngularDamping());
+      mp->ApplyLinearVelocityStep(linear*mp->GetInverseMass()*impulse);
+      mp->ApplyAngularVelocityStep(angular*mp->MultiplyWorldSpaceInverseInertiaByVector(
+          item.body->GetRotation(), arm.Cross(impulse)));
+    }
+    response.mobility[k] = project();
+  }
+  // Only react() commits an impulse. Preserve the actual solver's warm start.
+  for (auto &item : saved) {
+    auto *mp = item.body->GetMotionProperties();
+    mp->ApplyLinearVelocityStep(item.v);
+    mp->ApplyAngularVelocityStep(item.w);
+  }
+  original.Rewind();
+  for (auto &joint : state->cons) joint.c->RestoreState(original);
+}
+
+void Solver::react(size_t row, dust::XYZ local, dust::XYZ J) {
+  auto &body = state->anchor_body(row);
+  Vec3 arm = anchor_arm(body, local), impulse = -checked_vector(J);
+  if (!body.IsDynamic() || impulse == Vec3::sZero()) return;
+  Vec3 torque = arm.Cross(impulse);
+  auto *mp = body.GetMotionProperties();
+  Vec3 dv = mp->GetInverseMass() * impulse;
+  Vec3 dw = mp->MultiplyWorldSpaceInverseInertiaByVector(body.GetRotation(), torque);
+  if (!((body.GetLinearVelocity()+dv).LengthSq() <= Square(mp->GetMaxLinearVelocity())) ||
+      !((body.GetAngularVelocity()+dw).LengthSq() <= Square(mp->GetMaxAngularVelocity())))
+    throw std::invalid_argument("Rigid reaction exceeds velocity range");
+  auto &api = state->sys.GetBodyInterfaceNoLock();
+  api.AddImpulse(body.GetID(), impulse);
+  api.AddAngularImpulse(body.GetID(), torque);
+}
+
+namespace {
+dust::XYZ components(Vec3 v) { return {v.GetX(), v.GetY(), v.GetZ()}; }
+
+// Coordinates relative to the rigid COM, in world axes. Use the cooked
+// shape including its margins, compound transforms and active mesh leaves.
+bool closest_skin(const Shape *shape, Quat rotation, Vec3 a, Vec3 b, Vec3 c, float radius,
+                  float reach, CollideShapeResult &hit,
+                  const std::vector<SubShapeID> &bound = {}, const SubShapeID *only = nullptr) {
+  // Even a collapsed midpoint must bound the swept face. Retain the
+  // longest segment with the full interval inflation.
+  if (b != c && (b-a).Cross(c-a).LengthSq() == 0) {
+    float ab = (b-a).LengthSq(), ac = (c-a).LengthSq(), bc = (c-b).LengthSq();
+    if (ac >= ab && ac >= bc) b = c;
+    else if (bc >= ab) a = c;
+    c = b;
+  }
+  Vec3 edge = b-a;
+  float length = edge.Length();
+  struct Collector final : ClosestHitCollisionCollector<CollideShapeCollector> {
+    const std::vector<SubShapeID> &bound;
+    const SubShapeID *only;
+    Collector(const std::vector<SubShapeID> &ids, const SubShapeID *leaf) : bound(ids), only(leaf) {}
+    void AddHit(const CollideShapeResult &h) override {
+      if (only ? h.mSubShapeID2 != *only :
+          std::find(bound.begin(),bound.end(),h.mSubShapeID2) != bound.end()) return;
+      ClosestHitCollisionCollector<CollideShapeCollector>::AddHit(h);
+    }
+  } collector(bound,only);
+  CollideShapeSettings settings;
+  settings.mMaxSeparationDistance = reach;
+  if (reach > 0) settings.mCollectFacesMode = ECollectFacesMode::CollectFaces;
+  settings.mBackFaceMode = EBackFaceMode::CollideWithBackFaces;
+  settings.mCollisionTolerance = std::min(1e-5f, .01f*radius);
+  auto collide = [&](const Shape &probe, Quat orientation) {
+    CollisionDispatch::sCollideShapeVsShape(&probe, shape, Vec3::sOne(), Vec3::sOne(),
+        Mat44::sRotationTranslation(orientation, .5f*(a+b)), Mat44::sRotation(rotation),
+        {}, {}, settings, collector);
+  };
+  if (b != c) {
+    Vec3 mid = .5f*(a+b);
+    collide(MarginShape(a-mid,b-mid,c-mid,radius), Quat::sIdentity());
+  } else if (length > 1e-7f)
+    collide(CapsuleShape(.5f*length, radius), Quat::sFromTo(Vec3::sAxisY(), edge/length));
+  else
+    collide(SphereShape(radius), Quat::sIdentity());
+  if (!collector.HadHit()) return false;
+  hit = collector.mHit;
+  return true;
+}
+
+// The permitted solver residual is one tenth of the requested gap,
+// measured in metres. Only initial overlaps inside this same boundary
+// can be exempt. A certified exit therefore cannot become a new bind.
+float residual_gap(float radius) { return .1f*radius; }
+
+// An attachment may be authored inside the solid. Only exempt a bound
+// feature that already intersects the inner clearance at the start of
+// this step. Once clear, even a released link must pass every sweep.
+std::vector<SubShapeID> embedded(const Solver::Skin &skin, size_t i, const Solver::Feature &s,
+                                 const Shape *shape, Quat q, Vec3 center) {
+  std::vector<SubShapeID> ids;
+  auto left = skin.attached.find({i,s.a}), right = skin.attached.find({i,s.b});
+  auto third = skin.attached.find({i,s.c});
+  if (left == skin.attached.end() || right == skin.attached.end() || third == skin.attached.end()) return ids;
+  Vec3 a = checked_vector(skin.start[s.a])-center, b = checked_vector(skin.start[s.b])-center;
+  CollideShapeResult hit;
+  // The attachment may be at the opposite corner of an incident face.
+  // Check the actual overlapping leaves, including decorated compounds.
+  float inner = s.radius-residual_gap(s.radius);
+  while (closest_skin(shape,q,a,b,checked_vector(skin.start[s.c])-center,inner,0,hit,ids))
+    ids.push_back(hit.mSubShapeID2);
+  ids.erase(std::remove_if(ids.begin(),ids.end(),[&](const SubShapeID &leaf) {
+    for (uint32_t root : left->second) {
+      if (!right->second.count(root) || !third->second.count(root)) continue;
+      Vec3 p = checked_vector(skin.start[root])-center;
+      if (closest_skin(shape,q,p,p,p,inner,0,hit,{},&leaf)) return false;
+    }
+    return true;
+  }),ids.end());
+  return ids;
+}
+
+bool outside(const AABox &bounds, Vec3 a, Vec3 b, Vec3 c, float pad) {
+  Vec3 r = Vec3::sReplicate(pad);
+  return !bounds.Overlaps(AABox(Vec3::sMin(Vec3::sMin(a,b),c)-r, Vec3::sMax(Vec3::sMax(a,b),c)+r));
+}
+}
+
+void Solver::couple(Skin &skin) {
+  const float dt = settings().step_seconds();
+  const Vec3 origin = checked_vector(skin.origin);
+  const float *w = skin.inverseMass;
+  skin.before.resize(state->ids.size());
+  state->glue->largeTurns.assign(state->ids.size(),0);
+  struct Contact {
+    uint32_t a, b, c;
+    float u, v, t, bias, mu;
+    dust::XYZ local;
+    Vec3 normal;
+    float load = 0;
+    Vec3 drag = Vec3::sZero();
+  };
+  std::vector<Contact> contacts;
+  for (size_t i = 0; i < state->ids.size(); ++i) {
+    const auto &body = state->anchor_body(i);
+    if (!body.IsDynamic()) continue;
+    Vec3 center = Vec3(body.GetCenterOfMassPosition())-origin;
+    Quat q = body.GetRotation();
+    skin.before[i] = {components(center), {q.GetX(),q.GetY(),q.GetZ(),q.GetW()}};
+    const Shape *shape = body.GetShape();
+    AABox bounds = shape->GetWorldSpaceBounds(Mat44::sRotation(q), Vec3::sOne());
+    const auto *mp = body.GetMotionProperties();
+    float linear = std::max(0.f, 1-dt*mp->GetLinearDamping());
+    float angular = std::max(0.f, 1-dt*mp->GetAngularDamping());
+    Vec3 gravity = dt*state->sys.GetGravity()*mp->GetGravityFactor();
+    Vec3 delta = dt*linear*(body.GetLinearVelocity()+gravity);
+    auto predict = [&](uint32_t k) {
+      Vec3 p = checked_vector(skin.position[k])-center-delta;
+      return shape->GetSubType() == EShapeSubType::Sphere ? p : p-dt*angular*body.GetAngularVelocity().Cross(p);
+    };
+    contacts.clear();
+    for (auto &s : skin.features) {
+      // Use the endpoint in the moving body frame. A plane extrapolated
+      // from the start of a slide can snag a passing point on a rounded
+      // rim. The swept test below catches chords through a thin body.
+      Vec3 a = predict(s.a), b = predict(s.b), c = predict(s.c);
+      float reach = .1f*s.radius;
+      if (outside(bounds,a,b,c,s.radius+reach)) continue;
+      auto bound = embedded(skin,i,s,shape,q,center);
+      CollideShapeResult hit;
+      if (!closest_skin(shape,q,a,b,c,s.radius,reach,hit,bound)) continue;
+      Vec3 edge = b-a;
+      Vec3 n = -hit.mPenetrationAxis.NormalizedOr(Vec3::sAxisZ());
+      // A rounded vertex or edge owns a contact only in its normal
+      // cone. A direction into an incident face belongs to that face,
+      // even if the capsule would also intersect the rigid shape.
+      // Only a polygon on the rigid side can clip a manifold against
+      // an edge. Two segment supports still yield a single witness.
+      if (s.b == s.c && hit.mShape2Face.size() < 3) {
+        bool covered = false;
+        for (auto k = skin.offsets[s.a]; k < skin.offsets[s.a+1]; ++k) {
+          auto face = skin.triangles + 3*skin.incident[k];
+          if (std::find(face, face+3, s.b) == face+3) continue;
+          for (int j = 0; j < 3; ++j) {
+            if (face[j] == s.a || face[j] == s.b) continue;
+            Vec3 into = predict(face[j])-a;
+            if (edge.LengthSq() > 0) into -= edge*(into.Dot(edge)/edge.LengthSq());
+            if (n.Dot(into) < -1e-5f*into.Length()) covered = true;
+          }
+        }
+        if (covered) continue;
+      }
+      // A single witness on a flat patch can pivot the opposite end
+      // through the surface. Clip both supporting faces in the same frame.
+      ContactPoints onSkin, onBody;
+      ManifoldBetweenTwoFaces(hit.mContactPointOn1, hit.mContactPointOn2, -n, reach,
+                              hit.mShape1Face, hit.mShape2Face, onSkin, onBody
+#ifdef JPH_DEBUG_RENDERER
+                              , RVec3::sZero()
+#endif
+                              );
+      for (size_t j = 0; j < onSkin.size(); ++j) {
+        Vec3 point = onSkin[j];
+        float u = 1, v = 0, t = 0;
+        if (s.b != s.c) {
+          // Signed subareas avoid subtracting nearly equal squared
+          // lengths on thin faces. Only the boundary belongs to edges.
+          DVec3 x = DVec3(a)-DVec3(point), y = DVec3(b)-DVec3(point), z = DVec3(c)-DVec3(point);
+          DVec3 area = (y-x).Cross(z-x);
+          double square = area.LengthSq();
+          if (square == 0) continue;
+          u = float(y.Cross(z).Dot(area)/square);
+          v = float(z.Cross(x).Dot(area)/square);
+          t = float(x.Cross(y).Dot(area)/square);
+          if (std::min({u,v,t}) <= 0) continue;
+        } else if (s.a != s.b) {
+          if (edge.LengthSq() == 0) continue;
+          v = (point-a).Dot(edge)/edge.LengthSq();
+          u = 1-v;
+          if (std::min(u,v) <= 0) continue;
+        }
+        Vec3 local = q.Conjugated()*onBody[j] + shape->GetCenterOfMass();
+        Vec3 start = u*checked_vector(skin.start[s.a])+v*checked_vector(skin.start[s.b])
+                     + t*checked_vector(skin.start[s.c])-center;
+        float depth = n.Dot(onBody[j]-point) + n.Dot(u*a+v*b+t*c-start);
+        // A point arriving round a corner cannot be deeper at the
+        // start than its actual distance to the shape permits.
+        if (depth > 0) {
+          CollideShapeResult initial;
+          depth = closest_skin(shape,q,start,start,start,s.radius,0,initial,bound,&hit.mSubShapeID2)
+              ? .2f*std::min(depth,std::max(0.f,initial.mPenetrationDepth)) : 0;
+        }
+        contacts.push_back({s.a,s.b,s.c,u,v,t,depth/dt,float(std::sqrt(double(body.GetFriction())*s.friction)),components(local),n});
+      }
+    }
+    auto speed = [&](uint32_t k) {
+      return w[k] ? checked_vector(skin.velocity[k]) :
+          (checked_vector(skin.position[k])-checked_vector(skin.start[k]))/dt;
+    };
+    for (int iteration = 0; iteration < settings().iterations; ++iteration) {
+      bool changed = false;
+      for (auto &c : contacts) {
+        float weight = c.u*c.u*w[c.a]+c.v*c.v*w[c.b]+c.t*c.t*w[c.c];
+        Vec3 arm = anchor_arm(body,c.local);
+        Vec3 v = linear*(body.GetLinearVelocity()+gravity)+angular*body.GetAngularVelocity().Cross(arm);
+        Vec3 relative = c.u*speed(c.a)+c.v*speed(c.b)+c.t*speed(c.c)-v;
+        auto mobility = [&](Vec3 j) {
+          return (weight+linear*mp->GetInverseMass())*j +
+              angular*mp->MultiplyWorldSpaceInverseInertiaByVector(q,arm.Cross(j)).Cross(arm);
+        };
+        Vec3 n = c.normal;
+        float kn = n.Dot(mobility(n));
+        if (!(kn > 0)) continue;
+        float load = std::max(0.f,c.load+(c.bias-relative.Dot(n))/kn);
+        Vec3 impulse = (load-c.load)*n;
+        relative += mobility(impulse);
+        Vec3 slip = relative-relative.Dot(n)*n;
+        Vec3 drag = c.drag;
+        float work = slip.Dot(mobility(slip));
+        if (work > 1e-22f) drag -= slip*(slip.LengthSq()/work);
+        drag -= n*drag.Dot(n);
+        float limit = load*c.mu;
+        if (drag.LengthSq() > limit*limit) drag *= limit/drag.Length();
+        impulse += drag-c.drag;
+        if (impulse == Vec3::sZero()) continue;
+        changed = true;
+        c.load = load;
+        c.drag = drag;
+        react(i,c.local,components(impulse));
+        auto apply = [&](uint32_t k,float fraction) {
+          Vec3 dv = (w[k]*fraction)*impulse;
+          skin.velocity[k] = components(checked_vector(skin.velocity[k])+dv);
+          skin.position[k] = components(checked_vector(skin.position[k])+dt*dv);
+        };
+        apply(c.a,c.u);
+        if (c.v) apply(c.b,c.v);
+        if (c.t) apply(c.c,c.t);
+      }
+      if (!changed) break;
+    }
+  }
+}
+
+// Certify the accepted chord, including motion caused by rigid contacts
+// after the exchange. A midpoint feature inflated by the maximum travel
+// of every vertex and of any shape point encloses the whole interval.
+bool Solver::separated(const Skin &skin) const {
+  for (size_t i = 0; i < state->ids.size(); ++i) {
+    const auto &body = state->anchor_body(i);
+    if (!body.IsDynamic()) continue;
+    Vec3 end = Vec3(body.GetCenterOfMassPosition())-checked_vector(skin.origin);
+    Vec3 start = end;
+    Quat next = body.GetRotation(), q = next;
+    // Before the first integration only the deformable can move.
+    if (!skin.before.empty()) {
+      auto &pose = skin.before[i];
+      start = checked_vector(pose.center);
+      auto &r = pose.rotation;
+      q = Quat(r[0],r[1],r[2],r[3]);
+    }
+    auto shape = body.GetShape();
+    AABox bounds = shape->GetWorldSpaceBounds(Mat44::sRotation(q),Vec3::sOne());
+    // Open active meshes can rotate about an origin outside the AABB.
+    float radius = Vec3::sMax(bounds.mMin.Abs(),bounds.mMax.Abs()).Length();
+    bool spherical = shape->GetSubType() == EShapeSubType::Sphere;
+    bool aliased = !spherical && !skin.before.empty() && state->glue->largeTurns[i];
+    float turn = spherical ? 0 : (next*q.Conjugated()).GetAngularVelocity(1.f).Length()*1.001f*radius;
+    for (auto &s : skin.features) {
+      Vec3 a = checked_vector(skin.start[s.a])-start, b = checked_vector(skin.start[s.b])-start;
+      Vec3 da = checked_vector(skin.position[s.a])-end-a, db = checked_vector(skin.position[s.b])-end-b;
+      Vec3 c = checked_vector(skin.start[s.c])-start, dc = checked_vector(skin.position[s.c])-end-c;
+      float travel = std::max({da.Length(),db.Length(),dc.Length()});
+      if (aliased) {
+        // The shortest quaternion arc may omit whole turns. Only retry
+        // if the feature could enter the swept rotation sphere.
+        if (outside(AABox(Vec3::sZero(),Vec3::sZero()),a,b,c,radius+s.radius+travel)) continue;
+        return false;
+      }
+      travel += turn;
+      if (outside(bounds,a,b,c,travel+s.radius)) continue;
+      // An authored anchor can start inside. Walk forward in order
+      // until the feature exits, then certify the rest of the sweep.
+      auto bound = embedded(skin,i,s,shape,q,start);
+      const float residual = residual_gap(s.radius);
+      auto sweep = [&](const SubShapeID *leaf) {
+        bool leaving = leaf != nullptr;
+        auto clear = [&](auto &self, float t, float half, int depth) -> bool {
+          CollideShapeResult hit;
+          if (!closest_skin(shape,q.SLERP(next,t),a+t*da,b+t*db,c+t*dc,s.radius-residual+half*travel,0,hit,bound,leaf)) {
+            leaving = false;
+            return true;
+          }
+          // The query radius includes half the travel. Remove that
+          // inflation and allow the same distance again for motion.
+          // A deeper overlap cannot exit within this interval.
+          if (leaving && hit.mPenetrationDepth > 2*half*travel) return true;
+          if (half*travel < .125f*residual) return leaving;
+          // Integration can retry in up to 512 slices. Frame-zero
+          // repairs have no outer retry, so subdivide those here.
+          if (depth >= (skin.before.empty() ? 16 + 9 : 16)) return false;
+          half *= .5f;
+          return self(self,t-half,half,depth+1) && self(self,t+half,half,depth+1);
+        };
+        return clear(clear,.5f,.5f,0);
+      };
+      // A bound root in one child must never exempt a second child
+      // overlapping the middle of the same strand.
+      if (!sweep(nullptr)) return false;
+      for (auto &leaf : bound)
+        if (!sweep(&leaf)) return false;
+    }
+  }
+  return true;
 }
 
 const Stats &Solver::stats() const { return state->stats; }
@@ -541,7 +992,7 @@ void Solver::State::resize_step(float u) {
   }
 }
 
-void Solver::step(int sample, int k, const HostSampler &host, float start) {
+void Solver::step(int sample, int k, const HostSampler &host, float start, const Exchange &exchange) {
   check_interval(settings(), sample);
   if (k < 0 || k >= settings().substeps) throw std::out_of_range("invalid substep");
   auto &sys = state->sys;
@@ -660,6 +1111,8 @@ void Solver::step(int sample, int k, const HostSampler &host, float start) {
     if (delta.Length() > 2 * body.GetShape()->GetInnerRadius()) state->stats.fast_kinematic.add(i);
     bi.MoveKinematic(state->ids[i], p, q, dt);
   }
+  // Velocity now covers the current sweep, including an animated recapture.
+  if (exchange) exchange(*this);
   if (auto change = state->changes.find(tick); change != state->changes.end()) {
     const float mid = (k + 0.5f) / steps;
     auto interpolate = [mid](const auto &a, const auto &b) {

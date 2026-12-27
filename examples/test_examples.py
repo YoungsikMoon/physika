@@ -12,7 +12,12 @@ root = Path(__file__).resolve().parent
 for script in root.rglob("*.py"):
     compile(script.read_bytes(), str(script), "exec")
 with tempfile.TemporaryDirectory() as tmp:
-    for script in sorted(root.glob("*/scene.py")):
+    scripts = sorted(root.glob("*/scene.py"))
+    cases = [(script, "physika") for script in scripts]
+    # Native constrained worlds can crash at teardown after both files
+    # have been written. Check the process exit status as well.
+    cases.extend((root / name / "scene.py", "blender") for name in ("tower-split", "earthquake", "implosion"))
+    for script, engine in cases:
         subprocess.run(
             [
                 sys.argv[1],
@@ -24,14 +29,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 str(root / "run.py"),
                 "--",
                 script.parent.name,
-                "physika",
+                engine,
                 "--tiny",
                 "--output",
                 tmp,
             ],
             check=True,
         )
-        bake = Path(tmp) / script.parent.name / "physika"
+        bake = Path(tmp) / script.parent.name / engine
         result = json.loads((bake / "result.json").read_text())
         if (
             result["scene"] != script.parent.name

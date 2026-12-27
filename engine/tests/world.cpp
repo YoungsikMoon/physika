@@ -603,7 +603,72 @@ static void blast() {
   }
 }
 
+static void attachment(bool hinged, bool damped = false) {
+  using namespace physika;
+  RigidSetup setup{};
+  uint32_t rows[]{0};
+  float zero[3]{};
+  setup.rows=rows;
+  setup.v=setup.w=zero;
+  setup.settings.substeps=setup.settings.f1=1;
+  setup.settings.iterations=10;
+  setup.settings.dt=damped ? 1.f/420 : .01f;
+  setup.settings.time_scale=1;
+  PieceSetup b{};
+  if (damped) b.ang_damp=1;
+  b.id=42;
+  if (hinged) b.locks=7 | 8 | 16;
+  b.active=true;
+  b.mass=2;
+  b.mask=1;
+  b.xf={{hinged ? 1e8f : 3.f,0,0},{0,0,0,1},{1,1,1}};
+  b.shape=std::make_shared<CollisionShape>(CollisionShape{"BOX",{1,1,1}});
+  setup.bodies.push_back(std::move(b));
+  rigid::Solver solver(std::move(setup),1);
+  solver.begin_frame(0);
+  dust::XYZ edge{1,0,0};
+  solver.step(0,0,{},0,[&](rigid::Solver &live) {
+    try {
+      live.react(0,edge,{0,3e9f,0});
+      require(false);
+    } catch (const std::invalid_argument &) {}
+    require(live.anchor(0,edge).velocity == dust::XYZ{});
+    if (hinged) {
+      // An upright hinge constrains translation and leaves only yaw.
+      auto a=live.anchor(0,edge,{1e8f,0,0});
+      require(a.position[0]==1);
+      live.react(0,edge,{0,-2,0});
+      return;
+    }
+    // One kg of fabric moving at 3 m/s attaches to the centre of a 2 kg box.
+    auto a=live.anchor(0,{});
+    float j=(a.velocity[1]-3)/(1+a.mobility[1][1]);
+    live.react(0,{},{0,j,0});
+    require(std::abs(3+j-1)<1e-6f && std::abs(live.anchor(0,{}).velocity[1]-1)<1e-6f);
+    // A second link pulls at the edge. Izz = 4/3, r = 1.
+    a=live.anchor(0,edge);
+    require(a.position[0]==4 && std::abs(a.mobility[1][1]-1.25f)<1e-5f);
+    live.react(0,edge,{0,-2,0});
+    auto after=live.anchor(0,edge);
+    require(std::abs(after.velocity[1]-a.velocity[1]-2*a.mobility[1][1])<1e-5f);
+    auto m=live.motion(0,-1);
+    require(std::abs(m.v[1]-2)<1e-5f && std::abs(m.w[2]-1.5f)<1e-5f);
+  });
+  if (damped) {
+    require(solver.motion(0,-1).w == dust::XYZ{});
+  } else if (hinged) {
+    auto m=solver.motion(0,-1);
+    require(std::abs(m.v[1])<1e-5f && std::abs(m.w[2]-1.5f)<1e-5f);
+    require(solver.anchor(0,edge).position[1]>.014f);
+  } else {
+    require(solver.anchor(0,edge).position[1]>.03f);
+  }
+}
+
 int main() {
+  attachment(false);
+  attachment(true);
+  attachment(false,true);
   blast();
   using physika::dust::emission_step;
   require(emission_step(.95f,false,4)==3);

@@ -25,7 +25,14 @@ def chip_rotations(angles):
 
 
 def usd(take, path):
-    from pxr import Gf, Tf, Usd, UsdGeom, Vt
+    try:
+        from pxr import Gf, Tf, Usd, UsdGeom, Vt
+    except ModuleNotFoundError as exc:
+        if exc.name != "pxr":
+            raise
+        from .schema import Error
+        raise Error("export", "unsupported", "USD export requires the OpenUSD Python bindings.",
+                    'Run python -m pip install "physika[usd]" and export the existing take again.') from exc
 
     stage = Usd.Stage.CreateNew(str(path))
     stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/World").GetPrim())

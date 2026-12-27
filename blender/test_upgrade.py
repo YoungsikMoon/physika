@@ -82,7 +82,7 @@ def check_replaced(previous, version):
             assert key.startswith("__") or not stale(value), f"{name}.{key} still comes from the earlier version"
     # Exactly this version's classes and handlers are registered.
     registered = {name for name in dir(bpy.types) if name.startswith("PHYSIKA_")}
-    assert registered == {cls.__name__ for cls in addon.classes}, registered
+    assert registered == {cls.__name__ for cls in (*addon.classes, *addon.cloth_panel.classes, *addon.soft_panel.classes, *addon.strands_panel.classes) if cls.__name__.startswith("PHYSIKA_")}, registered
     for name in registered:
         assert not stale(getattr(bpy.types, name)), f"{name} is still registered from the earlier version"
     for kind in dir(bpy.app.handlers):

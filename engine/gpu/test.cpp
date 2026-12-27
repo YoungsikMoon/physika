@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "backend.h"
+#include "timing.h"
+#include <limits>
 #include "increment.h"
 #include <iostream>
 #include <future>
@@ -104,8 +106,60 @@ void test(Device& d, Value host) {
   check(static_cast<unsigned*>(out->mapped())[0] == before + 8 && e.collect().size() == 1);
   d.wait_host(host);
 }
+// Exercise the production decoders even on CPU-only test machines.
+void test_timing() {
+  using namespace timing;
+  constexpr uint64_t wall = 9000;
+  auto buffer = buffer_ns(1, 1.000004, wall);
+  check(buffer >= 3999 && buffer <= 4000);
+  check(buffer_ns(0, 1, wall) == wall && buffer_ns(2, 1, wall) == wall);
+  check(buffer_ns(1, std::numeric_limits<double>::quiet_NaN(), wall) == wall);
+  check(buffer_ns(1, std::numeric_limits<double>::infinity(), wall) == wall);
+  struct Sample { uint64_t timestamp; };
+  Sample pairs[] = {{10}, {20}, {30000}, {1458}, {0}, {8}, {8}, {8}, {9}, {UINT64_MAX},
+                    {2}, {UINT64_MAX - 1}, {15}, {20}};
+  uint64_t times[7]{};
+  auto decode = [&](size_t bytes, double period) {
+    metal_samples(pairs, bytes, period, buffer, times, 7);
+  };
+  decode(sizeof(pairs), calibration(1, 2, 21, 12));
+  check(times[0] == 20 && times[6] == 10);
+  for (size_t i = 1; i < 6; ++i) check(times[i] == buffer);
+  for (auto bytes : {size_t(0), sizeof(pairs) - 1, sizeof(pairs)}) {
+    decode(bytes, bytes == sizeof(pairs) ? calibration(1, 9, 2, 8) : 2);
+    for (auto ns : times) check(ns == buffer);
+  }
+  check(!calibration(0, 2, 3, 4) && !calibration(1, 2, 1, 3));
+  check(vulkan_ns(252, 4, 255, 2, buffer) == 16);
+  check(vulkan_ns(20, 10, UINT64_MAX, 2, buffer) == buffer);
+  check(vulkan_ns(10, 10, UINT64_MAX, 2, buffer) == buffer);
+  check(vulkan_ns(0, 10, UINT64_MAX, 2, buffer) == buffer);
+  uint64_t edge[] = {169, 160, 161, 170};
+  vulkan_samples(edge, 2, UINT64_MAX, 1, wall);
+  check(edge[0] == wall && edge[1] == 9);
+  uint64_t middle[] = {250, 252, 254, 253, 2, 5};
+  vulkan_samples(middle, 3, 255, 1, wall);
+  check(middle[0] == 2 && middle[1] == 11 && middle[2] == 3);
+}
 int main() {
+  test_timing();
   try {
+#ifdef __APPLE__
+    // Force regrouping even on a 1024-thread pipeline. A split must
+    // advance by the logical width and visit every word exactly once.
+    {
+      auto device = open();
+      device->warm({"increment", embedded::increment, {2048, 1, 1}, 1, Group::independent});
+      check(device->group_width("increment") < 2048);
+      auto words = device->allocate({4096 * 4, Memory::upload});
+      auto data = static_cast<uint32_t*>(words->mapped());
+      std::fill_n(data, 4096, 0);
+      Chunk work{"wide", 1, {Dispatch{"increment", {2, 1, 1}, {words->view()}}}};
+      static_cast<Backend&>(*device).budget_scale = .5;
+      device->wait(device->executor().run({work}, 0, 0, {}).signal);
+      check(std::all_of(data, data + 4096, [](auto x) { return x == 1; }));
+    }
+#endif
     auto owner = open();
     test(*owner, 0);
     auto h = static_cast<Backend&>(*owner).borrow();

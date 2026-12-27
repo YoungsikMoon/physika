@@ -49,9 +49,9 @@ shape. For a long shot use `take.export("flag.vat")` and keep all the
 files together. The GLB in that folder needs the VAT shader for motion.
 
 For a short clip you can put morph targets and their animation into one
-GLB with Blender's exporter. Start with a saved [scripted cloth bake](cloth.md#script-a-cloth-setup)
+GLB with Blender's exporter. Start with a saved [cloth bake](cloth.md#command-line-and-python)
 named Flag, with a stationary object transform, no shape keys and only
-the PC2 playback modifier. Keep the scene range aligned with the bake.
+the Cloth modifier. Keep the scene range aligned with the bake.
 Run in Object Mode on a disposable copy with a fresh output path. This
 samples up to twelve frames from the bake and starts the exported clip at frame 1.
 It removes the modifier in memory. Close without saving after export.
@@ -115,7 +115,13 @@ expand the mesh bounds to the animated bounds in engine coordinates.
 
 ## Smoke, fire and dust
 
-Use a standalone take with gas and its original `vdb/` directory. With Blender
+Use a standalone take with gas and its original `vdb/` directory.
+The first command needs 64 samples. The second needs at least 52 samples
+including the start offset and crossfade. For the eight-frame fire take
+in the [standalone guide](standalone.md), use
+`physika export fire.vsim --flipbook loop --frames 8 --grid 4x2 --size 256`.
+
+With Blender
 4.5 or later and a Cycles Metal or CUDA GPU, run
 
 ```sh

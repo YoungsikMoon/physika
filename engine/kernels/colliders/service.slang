@@ -105,9 +105,6 @@ float3 angleVector(float4 a, float4 b) {
     if(s==0) return 0;
     return (2*atan2(s,delta.w)/s)*delta.xyz;
 }
-uint saturated(float v) {
-    return v>=4294967296.0f ? none : uint(ceil(v));
-}
 uint product(uint a, uint b) {
     // Saturate without a variable unsigned division (NVVM 595 fails to
     // compile the nested quotient checks). Each partial product fits u32.
@@ -152,7 +149,7 @@ void pose(Params c, uint i) {
         // A point-in-time query must not erase another substep's sweep.
         if(c.op==1) {
             boxes[c.leaves+i]=box;
-            sums[i]=uint2(0,1);
+            sums[i]=uint2(0,0);
         }
         return;
     }
@@ -251,7 +248,9 @@ void pose(Params c, uint i) {
     // Full-tick paths may contain identical impact samples. A partial
     // path still invalidates coverage on birth or departure at zero speed.
     bool moving=partialPath || prev!=none || poseChanged || speed!=0 || scaleRate!=0;
-    uint steps=reset ? 1 : max(1u,saturated((speed+deformSpeed)/c.h));
+    // Nonnegative float bits sort in the same order as unsigned ints.
+    // Preserve fractional travel through the max scan for contact sampling.
+    uint travel=asuint(reset ? 0.f : (speed+deformSpeed)/c.h);
     float3 pad=radius;
     // A stationary or translating wall should cost its oriented extent,
     // even if it spans hundreds of tiles along just one axis.
@@ -278,7 +277,7 @@ void pose(Params c, uint i) {
         box.hi=int3(high);
         box.flags=moving ? 3u : 1u;
         uint3 span=tileSpan(box);
-        sums[i]=uint2(product(product(span.x,span.y),span.z),steps);
+        sums[i]=uint2(product(product(span.x,span.y),span.z),travel);
     }
     boxes[c.leaves+i]=box;
 }
@@ -308,7 +307,7 @@ void scan(Params c, uint i) {
     boxes[node]=b;
 }
 void emitTiles(Params c, uint i) {
-    uint2 total=uint2(0,1);
+    uint2 total=uint2(0,0);
     if(c.bodies>0) total=sums[c.scanIn+c.bodies-1];
     if(i==0) {
         resultID[0]=c.localCount;

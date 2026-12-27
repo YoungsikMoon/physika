@@ -28,8 +28,9 @@ Forces forces(const core::Table &fields, const core::Assets &, int32_t seed_fram
 void evaluate(const Forces &, const ForceInputs<const void *> &, uint32_t count,
               float *force_xyz);
 // Reserve forces/params as four u32 words. Each dispatch snapshots 16 bytes.
+enum class Receiver : uint32_t { point = 0, deformable = 4 };
 void warm_forces(gpu::Device &);
 void evaluate(gpu::Step &, const gpu::View &records, const gpu::View &payload,
               uint32_t fields, const ForceInputs<gpu::View> &, uint32_t count,
-              const gpu::View &force_xyz);
+              const gpu::View &force_xyz, Receiver = Receiver::point);
 } // namespace physika::world

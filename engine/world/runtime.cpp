@@ -1073,7 +1073,7 @@ struct World::Impl {
             auto a = status.pages[0], b = a;
             a.bytes = 12; b.offset += 12; b.bytes = 4;
             chunks.push_back({"world.status",1,{gpu::Barrier{},gpu::Copy{sweep->required,a},
-                              gpu::Copy{sweep->subdivisions,b}}});
+                              gpu::Copy{sweep->travel,b}}});
             auto validate = [&,mapped=status.mapped[0]] {
               device_ctx.flush();
               auto p = static_cast<uint32_t *>(mapped);
@@ -1081,8 +1081,9 @@ struct World::Impl {
                   (walls.pairs && p[2]>walls.pairs))
                 reject("capacity","Collider demand exceeds plan: "+std::to_string(p[0])+"/"+
                        std::to_string(p[1])+"/"+std::to_string(p[2]));
-              if (!p[3] || p[3]==UINT32_MAX) reject("refinement","Invalid wall motion");
-              ctx.subdivisions = p[3];
+              std::memcpy(&device_ctx.wall_travel,p+3,sizeof(float));
+              ctx.subdivisions = Sweep::subdivisions(device_ctx.wall_travel);
+              if (ctx.subdivisions==UINT32_MAX) reject("refinement","Invalid wall motion");
               device_ctx.swept_tiles = p[1];
             };
             if (auto guess = modules[i]->predict_subdivisions()) {

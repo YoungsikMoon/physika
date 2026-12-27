@@ -1,15 +1,31 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Adapt standalone meshes to the cloth engine's batched scene stream."""
+import json
 import subprocess
 
 import numpy as np
 
 from . import intent_v2
-from .publish import _export
-from .schema import Error
+from .publish import _export, _publish
+from .schema import Error, MODULES
 from .scene import Writer, executable, rotate, vector
 from .take import Take
 
+
+FABRICS = dict(cotton=(.18, .00008, .08, .45, .006), silk=(.065, .00015, .3, .22, .004),
+               denim=(.42, .00003, .012, .55, .008), leather=(.8, .00006, .004, .62, .009),
+               rubber_sheet=(1.1, .003, .05, .85, .006), sail=(.25, .000012, .02, .3, .006))
+fabric_units = dict(density="kg/m²", stretch="m/N", bend="1/(N·m)", friction="ratio", shell="m")
+MODULES["cloth"] = dict(
+    output="A cloth stream in the take.",
+    material="cotton", default_source="Cotton unless specified.",
+    example='scene.cloth(banner, material="cotton", pins=[0, 1], wind=(5, 0, 0))',
+    targets="One triangle or polygon mesh. Pins are vertex indices.",
+    units=fabric_units,
+    parameters=dict(pins=dict(unit="vertex group", type="string"),
+                    **{"wind_"+axis: dict(unit="m/s", min=-100, max=100) for axis in "xyz"}),
+    presets={key: dict(profile=dict(zip(fabric_units, values)), pins="", wind_x=0., wind_y=0., wind_z=0.)
+             for key, values in FABRICS.items()})
 
 # Values are in the units consumed by the mapped cloth batch. Per-vertex
 # multipliers affect the same edge constraints as imported vertex groups.
@@ -20,6 +36,8 @@ OPTIONS = dict(
     friction=dict(unit="ratio", min=0),
     pin_targets=dict(type="frames × pins × 3", unit="world m"),
     pin_springs=dict(type="scalar or per pin", unit="N/m", min=0, default=0),
+    crease_yield=dict(unit="rad"),
+    crease_hardening=dict(unit="H/E", min=0, default=0),
     seams=dict(type="vertex index pairs", unit="zero-based"),
     shrink=dict(type="scalar or per vertex", unit="fraction", default=0),
     stretch_scale=dict(type="scalar or per vertex", unit="ratio", default=1),
@@ -102,17 +120,19 @@ def controls(count, indices, overrides):
                 raise ValueError(f"Invalid dimensions for {key}")
             if (("min" in spec and (a < spec["min"]).any())
                     or (key == "shrink" and (a >= 1).any())
-                    or ((key.endswith("_scale") or key == "thickness") and (a <= 0).any())):
+                    or ((key.endswith("_scale") or key in ("thickness", "crease_yield")) and (a <= 0).any())):
                 raise ValueError(f"Invalid {key}")
-        if key == "pin_springs":
+        if key in ("pin_springs", "crease_yield", "crease_hardening"):
             # A nonzero spring consumes a target each frame. Keep that
             # decision identical to the engine's binary32 comparison.
             with np.errstate(over="ignore", under="ignore"):
                 springs = a.astype("<f4")
             if not np.isfinite(springs).all() or ((a > 0) & (springs == 0)).any():
-                raise ValueError("Use pin spring values representable as float32")
+                raise ValueError(f"Use {key} values representable as float32")
             a = springs
         result[key] = a.tolist()
+    if "crease_hardening" in result and "crease_yield" not in result:
+        raise ValueError("Specify crease_yield with crease_hardening")
     return result
 
 
@@ -124,6 +144,117 @@ def collider(o):
     return ("MESH" if closed else "SHELL") + " " + str(len(o.faces))
 
 
+def element_rest(stream, obj, row, frames, fps, directors, origin):
+    points = rotate(obj.orient, obj.vertices) + obj.position - origin
+    n = len(points)
+    if obj.velocity.any() or obj.angular_velocity.any():
+        raise ValueError("Start guides and solids at rest and drive them with sampled attachments")
+    if row["element"] == "hair":
+        offsets = row["offsets"]
+        count = len(offsets)-1
+        print("H4", count, n, frames, fps, row["steps"], 0, 0,
+              row["radius"], row["density"], row["young"], row["shear"], row["drag"],
+              *([0]*12), file=stream, flush=True)
+        roots = np.asarray(offsets[:-1])
+        tangent = points[roots+1] - points[roots]
+        normal = np.cross(tangent, np.eye(3)[np.argmin(np.abs(tangent), axis=1)])
+        normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+        directors.extend(normal)
+        # Only the H4 rest block uses packed columns. M1 motion samples
+        # retain scene-wide target order followed by all directors.
+        for column in (np.diff(offsets).astype("<u4"), np.full(count, row["root_pins"], "<u4"),
+                       normal.astype("<f4"), np.tile(np.array([1, 1, 0], "<f4"), (count, 1)),
+                       points.astype("<f4")):
+            stream.buffer.write(column.tobytes())
+    else:
+        print("B3", 1, n, len(obj.faces), len(row["cells"]), frames, fps, row["steps"], 512, 0, file=stream)
+        print(n, row["thickness"], 0, 0, 0, 0, 0, 0, file=stream)
+        hard = np.zeros(n, int)
+        hard[row["pins"]] = 1
+        np.savetxt(stream, np.column_stack((points, hard)), fmt="%.9g %.9g %.9g %d 0 0")
+        np.savetxt(stream, obj.faces, fmt="%d")
+        print(row["young"], row["poisson"], row["density"], file=stream)
+        np.savetxt(stream, row["cells"], fmt="%d")
+    row.update(vertices=n, triangles=len(obj.faces))
+    return points[sorted(row["pins"])][None]
+
+
+def cloth_rest(scene, sheets, records, frames, stream, network, fps, fields, bodies, fixed):
+    faces = []
+    count = sum(len(o.vertices) for o in sheets)
+    seams = []
+    cage = any("spring_cage" in row for row in records)
+    if cage:
+        from .tearing import write_cage
+        if len(records) != 1 or bodies:
+            raise ValueError("Bake a single tearable Soft Body cage per take")
+        write_cage(stream, sheets[0], records[0], frames, fps, network.origin)
+    else:
+        # Zero requests the scripted solver clock, sweeping every elastic step.
+        print(0, 0, len(sheets), count, sum(len(r.get("seams", [])) for r in records), fields,
+              sum(len(o.faces) for o in sheets), frames, bodies, fps, 0, file=stream)
+        if fields and np.any(network.origin):
+            print("O", *network.origin, file=stream)
+        for o, row in zip(sheets, records):
+            profile = row["profile"]
+            profile["shell"] = row.get("thickness", profile["shell"])
+            profile["friction"] = row.get("friction", profile["friction"])
+            # Material pressure is in Pa. The feedback law multiplies the
+            # dimensionless offset by chamber scale along with the volume error.
+            pressure = row.get("pressure", 0) / network.volumes.get(o, 1)
+            if (o in network.volumes and pressure and
+                    not float(np.finfo("f4").tiny) <= abs(pressure) <= float(np.finfo("f4").max)):
+                raise Error("constraint", "pressure_range", f"Pressure offset out of range on {o.name}.",
+                            "Use a pressure to scale ratio representable as a normal float32 value.")
+            print(len(o.vertices), *(profile[k] for k in ("density", "stretch", "bend", "friction", "shell")),
+                  row.get("self_distance", 2*profile["shell"]), row.get("self_friction", 0),
+                  row.get("entrainment", 1), pressure, *scene.gravity,
+                  row.get("damping", 150), int(row.get("backface_cull", False)), row.get("air_drag", 0),
+                  file=stream)
+            if "crease_yield" in row:
+                print("Y", row["crease_yield"], row.get("crease_hardening", 0), file=stream)
+            if o in network.volumes:
+                print("P", -1, network.volumes[o], 0, file=stream)
+    offset = 0
+    for o, row in zip(sheets, records):
+        local = rotate(o.orient, o.vertices)
+        points = local + o.position - network.origin
+        velocity = o.velocity + np.cross(o.angular_velocity, local)
+        pins = row["pins"]
+        spring = np.zeros(len(points), dtype="<f4")
+        spring[pins] = row.get("pin_springs", 0)
+        hard = np.zeros(len(points), bool)
+        hard[pins] = spring[pins] == 0
+        velocity[hard] = 0
+        targets = points[sorted(pins)][None].astype("<f4")
+        if "pin_targets" in row:
+            animated = np.asarray(row.pop("pin_targets")) - network.origin
+            if animated.shape != (frames, len(pins), 3) or not np.allclose(
+                    animated[0].astype(points.dtype), points[pins], rtol=0, atol=1e-6):
+                raise ValueError("Match the frame count and start pin targets at the mesh positions")
+            # The solver consumes goals in ascending vertex order.
+            # Round once before decimal formatting. Nine significant
+            # digits preserve a binary32 value, but formatting a double
+            # first can push a near-midpoint sample to the other side.
+            targets = animated[:, np.argsort(pins)].astype("<f4")
+        fixed.append(targets)
+        scales = np.broadcast_arrays(np.ones(len(points)), 1. - np.asarray(row.get("shrink", 0)),
+                                     row.get("stretch_scale", 1), row.get("bend_scale", 1))
+        if not cage:
+            np.savetxt(stream, np.column_stack((points.astype("<f4"), velocity, hard, spring, *scales[1:])),
+                   fmt="%.9g " * 6 + "%d" + " %.9g" * 4)
+        seams.extend((a+offset, b+offset) for a, b in row.get("seams", []))
+        faces.append(o.faces + offset)
+        offset += len(points)
+        row.update(vertices=len(points), triangles=len(o.faces))
+    triangles = np.vstack(faces).astype("<u4")
+    if not cage:
+        np.savetxt(stream, triangles, fmt="%d")
+    for seam in seams:
+        print(*seam, file=stream)
+    return triangles
+
+
 def prepare(scene, path, frames, stream):
     records = scene.intent()
     objects = {o.key: o for o in scene.bodies}
@@ -133,89 +264,125 @@ def prepare(scene, path, frames, stream):
         if obj is None:
             raise ValueError("Use a distinct unfractured mesh for each cloth record")
         sheets.append(obj)
-    if any(not o.static for o in objects.values()):
-        raise ValueError("Use static cloth colliders")
     writer = Writer(scene._registry, sheets, [], [], [], 1, frames)
     writer.world(1, scene.gravity, 1, scene.stepping)
+    from .constraints import Network
+    network = Network(scene, sheets, records, float(writer.render.fps), writer)
+    # Localize before the worker sees binary32 bind positions or targets.
+    # A single translation keeps links and rigid contacts in the same frame.
+    if any("element" not in row for row in records):
+        from .tearing import _crack_origin
+        rest = np.vstack([rotate(o.orient, o.vertices)+o.position for o in sheets+list(objects.values())])
+        grips = [np.asarray(r["pin_targets"]).reshape(-1,3) for r in records if "pin_targets" in r]
+        origin = _crack_origin(rest, np.vstack(grips) if grips else None)
+        # Leave already well-resolved takes in world coordinates.
+        if np.any(np.abs(origin) > np.ptp(rest, axis=0).max()):
+            network.origin = origin
+            writer.manifest["cloth_origin"] = origin.tolist()
+    for obj in network.bodies:
+        if not obj.static:
+            objects.pop(obj.key)
     faces, fixed = [], []
-    count = sum(len(o.vertices) for o in sheets)
     fields = [f for row in records for f in row.get("fields", [])]
-    seams = []
-    # Zero requests the scripted solver clock, sweeping every elastic step.
-    print(0, 0, len(sheets), count, sum(len(r.get("seams", [])) for r in records), len(fields),
-          sum(len(o.faces) for o in sheets), frames, len(objects), float(writer.render.fps), 0, file=stream)
-    for o, row in zip(sheets, records):
-        profile = row["profile"]
-        profile["shell"] = row.get("thickness", profile["shell"])
-        profile["friction"] = row.get("friction", profile["friction"])
-        print(len(o.vertices), *(profile[k] for k in ("density", "stretch", "bend", "friction", "shell")),
-              row.get("self_distance", 2*profile["shell"]), row.get("self_friction", 0),
-              row.get("entrainment", 1), row.get("pressure", 0), *scene.gravity,
-              row.get("damping", 150), int(row.get("backface_cull", False)), row.get("air_drag", 0),
-              file=stream)
-    offset = 0
-    for o, row in zip(sheets, records):
-        local = rotate(o.orient, o.vertices)
-        points = local + o.position
-        velocity = o.velocity + np.cross(o.angular_velocity, local)
-        pins = row["pins"]
-        spring = np.zeros(len(points), dtype="<f4")
-        spring[pins] = row.get("pin_springs", 0)
-        hard = np.zeros(len(points), bool)
-        hard[pins] = spring[pins] == 0
-        velocity[hard] = 0
-        targets = points[sorted(pins)][None]
-        if "pin_targets" in row:
-            animated = np.asarray(row.pop("pin_targets"))
-            if animated.shape != (frames, len(pins), 3) or not np.allclose(animated[0], points[pins], rtol=0, atol=1e-6):
-                raise ValueError("Match the frame count and start pin targets at the mesh positions")
-            # The solver consumes goals in ascending vertex order.
-            targets = animated[:, np.argsort(pins)]
-        fixed.append(targets)
-        scales = np.broadcast_arrays(np.ones(len(points)), 1. - np.asarray(row.get("shrink", 0)),
-                                     row.get("stretch_scale", 1), row.get("bend_scale", 1))
-        np.savetxt(stream, np.column_stack((points, velocity, hard, spring, *scales[1:])),
-                   fmt="%.9g " * 6 + "%d" + " %.9g" * 4)
-        seams.extend((a+offset, b+offset) for a, b in row.get("seams", []))
-        faces.append(o.faces + offset)
-        offset += len(points)
-        row.update(vertices=len(points), triangles=len(o.faces))
-    triangles = np.vstack(faces).astype("<u4")
-    np.savetxt(stream, triangles, fmt="%d")
-    for seam in seams:
-        print(*seam, file=stream)
+    fps = float(writer.render.fps)
+    directors = []
+    if any("element" in row for row in records):
+        print("M1", len(records), len(objects), len(fields), file=stream)
+        offset = 0
+        for obj, row in zip(sheets, records):
+            if "element" in row:
+                if obj in scene._volumes or obj in scene._shapes:
+                    raise ValueError("Animated rest shapes and pressure chambers require a cloth surface")
+                print("F", row["friction"], file=stream)
+                fixed.append(element_rest(stream, obj, row, frames, fps, directors, network.origin))
+            else:
+                cloth_rest(scene, [obj], [row], frames, stream, network, fps, 0, 0, fixed)
+            faces.append(obj.faces + offset)
+            offset += len(obj.vertices)
+        triangles = np.vstack(faces).astype("<u4")
+    else:
+        triangles = cloth_rest(scene, sheets, records, frames, stream, network, fps, len(fields), len(objects), fixed)
+    network.write(stream, 1)
     for frame in range(frames):
         if frame:
             for row in records:
-                print(*(row["wind_" + axis] for axis in "xyz"), *scene.gravity, file=stream)
+                wind = (scene._winds[row["name"]](frame + 1, fps) if row["name"] in scene._winds
+                        else [row["wind_" + axis] for axis in "xyz"])
+                if np.max(np.abs(wind)) > 100:
+                    raise ValueError("Keep wind components within ±100 m/s")
+                print(*wind, *scene.gravity, file=stream)
             for f in fields:
                 write_field(stream, f, float(writer.render.fps), frame + 1)
             for points in fixed:
                 if points.shape[1]:
                     np.savetxt(stream, points[frame if len(points) > 1 else 0], fmt="%.9g")
+            for director in directors:
+                print(*director, file=stream)
         for o in objects.values():
             if not frame:
                 print(collider(o), file=stream)
                 if o.kind not in ("BOX", "SPHERE"):
                     np.savetxt(stream, o.vertices[o.faces].reshape(-1, 3), fmt="%.9g")
-            print(*o.position, *o.orient, file=stream)
+            print(*(o.position-network.origin), *o.orient, file=stream)
+        if frame:
+            network.write(stream, frame + 1)
     schemas = {"cloth": intent_v2.columns(3, "P:f32x3:m v:f32x3:m/s"),
                "cloth.faces": intent_v2.columns(0, "vertices:u32x3")}
+    if network.bodies:
+        schemas["anchors"] = intent_v2.columns(3, f"{intent_v2.POSE} {intent_v2.VELOCITY}")
+        writer.manifest["anchors"] = [dict(name=o.name, kind=o.kind, mass=o.mass, margin=o.margin,
+                                           vertices=o.vertices.tolist(), faces=o.faces.tolist())
+                                      for o in network.bodies]
+        writer.manifest["rigid_links"] = {str(i): list(a) for i, a in network.anchors.items() if i not in network.rays}
+        writer.manifest["rigid_surfaces"] = {
+            str(i): [*network.anchors[i], *end.tolist()] for i, end in network.rays.items()
+        }
+    if network.rows:
+        schemas["constraints"] = intent_v2.columns(1, "cause:u32 tick:i64:tick fraction:f32 load:f32:N strain:f32 substep:u32 steps:u32")
+        writer.manifest["constraints"] = [list(header) for header, _ in network.rows]
     writer.manifest.update(schemas=schemas, cloth=records,
                            clock=intent_v2.clock(writer.render, writer.scales, frames-1))
     writer.codec.write(path, writer.manifest, {"cloth.faces": {"vertices": triangles}}, {}, [])
+
+
+def failure(status, stderr):
+    message = stderr.decode(errors="replace").strip()
+    terminal = message.splitlines()[-1] if message else ""
+    if terminal.startswith("ERROR {"):
+        detail = json.loads(terminal[6:])
+        if status == 77:
+            # Preserve the public absence code while retaining the device remedy.
+            detail.update(module="cloth", code="cloth.gpu")
+        return Error.from_engine(detail, f'{detail["message"]} {detail["fix"]}')
+    return Error("cloth", "gpu" if status == 77 else "solve",
+                 message or f"Cloth worker exited with status {status}",
+                 "Check mesh topology and Metal or Vulkan availability.")
 
 
 def bake(scene, path, frames):
     def run(scene, dest):
         with executable("physika_cloth") as engine:
             source = engine.parent / "scene"
-            with source.open("w") as stream:
+            with source.open("w", newline="\n") as stream:
                 prepare(scene, dest, frames, stream)
             result = subprocess.run([engine, source, dest], capture_output=True)
             if result.returncode:
-                raise Error("cloth", "gpu" if result.returncode == 77 else "solve",
-                            result.stderr.decode(errors="replace").strip(),
-                            "Check mesh topology and Metal or Vulkan availability.")
+                error = failure(result.returncode, result.stderr)
+                if (dest/"ticks"/"000000.json").exists():
+                    # Preserve the verified prefix without occupying the requested
+                    # final path or replacing an earlier failed attempt.
+                    from uuid import uuid4
+                    from pathlib import Path
+                    target = Path(path).absolute()
+                    partial = target.with_name(f"partial-{uuid4().hex}.vsim")
+                    try:
+                        frames_kept = sum(1 for _ in Take(dest).ticks())
+                        _publish(dest, partial)
+                    except (OSError, ValueError) as exc:
+                        error.args = (f"{error} Could not retain the partial bake. {exc}",)
+                        raise error from exc
+                    error.report.update(partial=str(partial), frames=frames_kept)
+                    error.args = (f"{error} Good frames kept in {partial}.",)
+                raise error
             Take(dest)
     return Take(_export(scene, path, run))

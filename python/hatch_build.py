@@ -16,14 +16,14 @@ PLATFORMS = {
 }
 
 
-def linux_tag(binary):
-    # The executable lives inside a ZIP, invisible to normal wheel repair tools.
+def linux_tag(binary, beside=()):
+    # The files live inside a ZIP, invisible to normal wheel repair tools. `beside`: what is shipped in the same folder.
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "engine"
         path.write_bytes(binary)
         info = subprocess.check_output(["readelf", "-dV", path], text=True)
     libraries = set(re.findall(r"NEEDED.*?\[(.*?)\]", info))
-    unexpected = libraries - {"libc.so.6", "libm.so.6", "ld-linux-x86-64.so.2", "libpthread.so.0", "libdl.so.2"}
+    unexpected = libraries - {"libc.so.6", "libm.so.6", "ld-linux-x86-64.so.2", "libpthread.so.0", "libdl.so.2", *beside}
     if unexpected:
         raise ValueError(f"Non-portable Linux executable dependencies: {unexpected}")
     minor = max(map(int, re.findall(r"GLIBC_2\.(\d+)", info)))
@@ -63,8 +63,11 @@ class CustomBuildHook(BuildHookInterface):
             engine = engines.pop()
             tag = PLATFORMS[engine]
             if tag == "linux":
-                tag = max(linux_tag(extension.read(engine)), linux_tag(helper.read_bytes()),
-                          key=lambda t: int(t.split("_")[2]))
+                folder = engine.rpartition("/")[0] + "/"
+                shipped = {n: extension.read(n) for n in extension.namelist() if n.startswith(folder)}
+                beside = {n[len(folder):] for n in shipped if ".so" in n}
+                tags = [linux_tag(b, beside) for b in shipped.values() if b[:4] == b"\x7fELF"]
+                tag = max(*tags, linux_tag(helper.read_bytes()), key=lambda t: int(t.split("_")[2]))
         schema = root / "blender/physika/schema.py"
         build_data["force_include"][str(schema.with_name("physika_vsim.py"))] = "physika_vsim.py"
         native = root / "engine/build/physika_vsim_native.bin"

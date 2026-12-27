@@ -119,9 +119,18 @@ def animation_owners():
                 yield owner.collection
 
 
+def strangers(handlers):
+    """Handlers that can change the scene. Our own that watch the timeline for cloth do nothing without a live one."""
+    from . import cloth_panel, scene_updated
+    ours = {scene_updated, cloth_panel._edited, cloth_panel._comes}
+    if not any(o.physika_cloth.live for o in bpy.data.objects):
+        ours.add(cloth_panel._moved)
+    return [fn for fn in handlers if fn not in ours]
+
+
 def transform_animation():
     """Return local transform targets, or None if we need the full graph."""
-    if bpy.app.handlers.frame_change_pre or bpy.app.handlers.frame_change_post:
+    if strangers(bpy.app.handlers.frame_change_pre) or strangers(bpy.app.handlers.frame_change_post):
         return None
     targets = {}
     for block in animation_owners():
@@ -279,11 +288,25 @@ def deform_source(o, sample, graph, copies, *, update=False):
     return o
 
 
+def own_cache(cache):
+    """Take a copy's cache off the files of the original, which Blender would delete with those frames of the copy that are outdated."""
+    if cache.use_external or cache.use_disk_cache:
+        cache.use_external = True # where nothing is, nothing is read, renamed or deleted
+        cache.filepath = os.path.join(bpy.app.tempdir, 'physika-none', '')
+        cache.name = ''
+        cache.use_disk_cache = cache.use_external = False
+
+
 def before_modifier(o, index, sample, copies):
     duplicate = o.copy()
     copies.append(duplicate)
     for tail in list(duplicate.modifiers)[index:]:
         duplicate.modifiers.remove(tail)
+    for m in duplicate.modifiers:
+        if m.type in ('CLOTH', 'SOFT_BODY'):
+            own_cache(m.point_cache)
+        elif m.type == 'PARTICLE_SYSTEM':
+            own_cache(m.particle_system.point_cache)
     sample.collection.objects.link(duplicate)
     return duplicate
 
@@ -496,6 +519,13 @@ def action_curves(action, slot):
                 yield from bag.fcurves
 
 
+def animated(owner, it):
+    """Whether keyframes or a driver change a property of it whose path `it` says yes to."""
+    ad = owner.animation_data
+    return bool(ad) and (any(it(d.data_path) for d in ad.drivers) or any(
+        it(k.data_path) for a in action_bindings(ad) if a.action and a.action_slot for k in action_curves(a.action, a.action_slot)))
+
+
 def redirect_animation(ad, destination, remember):
     if not ad:
         return
@@ -635,10 +665,9 @@ def at_rest(scene, first, targets, members, constraints):
     if scene != bpy.context.scene or scene.frame_current_final != first or targets != {}:
         return False
     # Flushing pending edits can run callbacks that change the authored
-    # pose. Only our own read-only edit observer is safe to run here.
-    from . import scene_updated
+    # pose. Only our own read-only edit observers are safe to run here.
     handlers = bpy.app.handlers
-    if handlers.depsgraph_update_pre or any(fn is not scene_updated for fn in handlers.depsgraph_update_post):
+    if handlers.depsgraph_update_pre or strangers(handlers.depsgraph_update_post):
         return False
     for o in constraints:
         if (o.parent or o.constraints or any(m.show_viewport for m in o.modifiers) or
@@ -779,7 +808,7 @@ def export(sc, path, warn, rows=()):
             graph.update()
 
         from .fields import EMPTY_FIELD, effectors, field_sample, particles
-        field_sources = list(effectors(sc, sample, copies, full)) if sample else []
+        field_sources = list(effectors(sc.objects, sample, copies, full)) if sample else []
         if copies:
             sample.frame_set(f0)
             if mirrors:
@@ -943,7 +972,8 @@ def export(sc, path, warn, rows=()):
                 raise ValueError(f"{o.name}: active body shared with another scene")
         active = set(dynamic)
         if rows and full:
-            validate_targets(sc, ids, rows, emitters(ids, active, bonds))
+            # Who can emit is known better now. A liquid's source was asked about before our own copy of the scene held it, too.
+            validate_targets(sc, ids, [r for r in rows if r["kind"] != "liquid"], emitters(ids, active, bonds))
         nearest = nearest_ancestors(children_by_parent, active)
         parents = {parent: (group, parent_samples[parent], nearest[parent], parent_samples.get(nearest[parent]))
                    for parent, group in children_by_parent.items()}

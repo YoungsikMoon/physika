@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Sample evaluated Blender effectors for destination frames."""
+import itertools
+
 import bpy
 from .export import before_modifier, fmt, remove_sample, sampling_scene
 from mathutils import Vector
@@ -10,8 +12,8 @@ import numpy as np
 from .field_data import PERMUTATION
 
 
-def effectors(scene, sample, copies, full):
-    for o in scene.objects:
+def effectors(objs, sample, copies, full):
+    for o in objs:
         if o.field and (o.field.type != 'NONE' or full):
             surface = o
             for i, mod in enumerate(o.modifiers):
@@ -52,31 +54,51 @@ def field_weight(weights, kind):
     return weights.all * getattr(weights, name.get(kind, kind.lower()))
 
 
+def active_weight(graph, obj, field, weights, system=None):
+    kind = field.type
+    collection = weights.collection
+    if (obj.name not in graph.view_layer_eval.objects or kind in {'NONE', 'BOID'} or not field.apply_to_location
+            or system and not any(m.type == 'PARTICLE_SYSTEM' and m.show_viewport and
+                                   m.particle_system and m.particle_system.name == system for m in obj.modifiers)
+            or collection and obj.original not in set(collection.original.all_objects)
+            or kind == 'TEXTURE' and not field.texture
+            or kind == 'FLUID_FLOW' and not field.source_object):
+        return 0
+    return field_weight(weights, kind)
+
+
+def field_parameters(graph, obj, field, weight):
+    kind = field.type
+    matrix = obj.matrix_world
+    side = {'BOTH': 0, 'POSITIVE': 1, 'NEGATIVE': -1}[field.z_direction]
+    global_coords = field.use_2d_force if kind == 'TEXTURE' else field.use_global_coords
+    values = (graph.scene_eval.render.fps, weight, field.strength,
+              field.harmonic_damping, field.flow, field.size,
+              *matrix.translation, *matrix.col[2].xyz.normalized(),
+              field.distance_min if field.use_min_distance else 0,
+              field.distance_max if field.use_max_distance else -1, field.falloff_power,
+              field.radial_min if field.use_radial_min else 0,
+              field.radial_max if field.use_radial_max else -1, field.radial_falloff)
+    payload = bytes(PERMUTATION) if kind == 'TURBULENCE' else b""
+    return side, global_coords, values, payload
+
+
 def field_sample(graph, descriptor, writer, weights, host_fields, key, states):
     source, surface, system, slot = descriptor
     obj = source.evaluated_get(graph)
     field = settings_for(obj, system, slot)
     kind = field.type
     owner = writer.piece(source) if not system and kind != 'NONE' and source in writer.entries else 0
-    collection = weights.collection
-    if (obj.name not in graph.view_layer_eval.objects or kind in {'NONE', 'BOID'} or not field.apply_to_location
-            or system and not any(m.type == 'PARTICLE_SYSTEM' and m.show_viewport and
-                                   m.particle_system and m.particle_system.name == system for m in obj.modifiers)
-            or collection and obj.name not in collection.all_objects
-            or kind == 'TEXTURE' and not field.texture
-            or kind == 'FLUID_FLOW' and not field.source_object):
+    weight = active_weight(graph, obj, field, weights, system)
+    if weight <= 0:
         return (owner, *EMPTY_FIELD[1:])
-    weight = field_weight(weights, kind)
     matrix = obj.matrix_world
-    side = {'BOTH': 0, 'POSITIVE': 1, 'NEGATIVE': -1}[field.z_direction]
     shape = 'PARTICLE_' + field.shape if system else field.shape
     if shape == 'SURFACE':
         if kind == 'GUIDE' or not any(m.type == 'SURFACE' and m.show_viewport for m in obj.modifiers):
             shape = 'POINT'
         elif obj.type == 'CURVE':
             shape = 'CURVE'
-    if weight <= 0:
-        return (owner, *EMPTY_FIELD[1:])
     if kind == 'TEXTURE':
         host_fields[key[0]][key[1]] = (source, system, slot, None)
     elif kind == 'FLUID_FLOW':
@@ -104,15 +126,7 @@ def field_sample(graph, descriptor, writer, weights, host_fields, key, states):
             geometry.to_mesh_clear()
     if not vectors and (system or shape in {'POINTS', 'EDGES', 'CURVE_EDGES'}):
         return (owner, *EMPTY_FIELD[1:])
-    global_coords = field.use_2d_force if kind == 'TEXTURE' else field.use_global_coords
-    values = (graph.scene_eval.render.fps, weight, field.strength,
-              field.harmonic_damping, field.flow, field.size,
-              *matrix.translation, *matrix.col[2].xyz.normalized(),
-              field.distance_min if field.use_min_distance else 0,
-              field.distance_max if field.use_max_distance else -1, field.falloff_power,
-              field.radial_min if field.use_radial_min else 0,
-              field.radial_max if field.use_radial_max else -1, field.radial_falloff)
-    payload = bytes(PERMUTATION) if kind == 'TURBULENCE' else b""
+    side, global_coords, values, payload = field_parameters(graph, obj, field, weight)
     if vectors:
         payload += np.asarray(vectors, dtype="<f4").tobytes()
     key_bytes = bytes.fromhex(writer.asset(payload)) if payload else bytes(16)
@@ -128,9 +142,10 @@ def field_sample(graph, descriptor, writer, weights, host_fields, key, states):
             tuple(np.frombuffer(key_bytes, "<u4")), *values[:6], noise)
 
 
-def texture_sampler(obj, field):
+def texture_sampler(obj, field, tex=None):
+    """Texture values at points, four a row. `tex` stands in for the field's own texture."""
     local, flat, mode = field.use_object_coords, field.use_2d_force, field.texture_mode
-    tex = field.texture
+    tex = tex or field.texture
     inverse = obj.matrix_world.inverted_safe()
     color = (tex.use_color_ramp or tex.type in {'IMAGE', 'MAGIC'} or
              tex.type == 'VORONOI' and tex.color_mode != 'INTENSITY' or
@@ -160,14 +175,14 @@ def texture_sampler(obj, field):
         gradient = [(intensity(base) - intensity(v)) / step for v in nearby]
         return (*gradient, 1)
 
-    return sample
+    return lambda points: np.array([sample(p) for p in points.tolist()]).reshape(-1, 4)
 
 
 def fluid_sampler(domain, frame, use_density, base_mesh):
     settings = next((m.domain_settings for m in domain.modifiers
                      if m.type == 'FLUID' and m.domain_settings), None)
     if not settings or not len(settings.velocity_grid):
-        return lambda p, weighted: (0, 0, 0, 0)
+        return lambda points, weighted: np.zeros((len(points), 4))
     resolution = np.array(settings.domain_resolution)
     velocity = np.asarray(settings.velocity_grid[:], dtype=np.float32).reshape(*resolution[::-1], 3)
     grids = []
@@ -196,27 +211,32 @@ def fluid_sampler(domain, frame, use_density, base_mesh):
     base = np.ptp([v.co[:] for v in base_mesh.vertices], axis=0) * np.abs(domain.scale)
     scale = 2.5 * max(base) / settings.resolution_max
 
-    def sample(point, weighted):
-        uvw = (np.array(inverse @ Vector(point)) - lower) / size
-        if (uvw < 0).any() or (uvw > 1).any():
-            return (0, 0, 0, 0)
+    turn = np.array(matrix.to_3x3())
+    inverse = np.array(inverse)
+
+    def sample(points, weighted):
+        """Its flow at points, and there how dense the smoke is."""
+        uvw = (points @ inverse[:3, :3].T + inverse[:3, 3] - lower) / size
+        inside = ((uvw >= 0) & (uvw <= 1)).all(1)
 
         def interpolate(grid):
             dims = np.array(grid.shape[:3][::-1])
-            cell = np.clip(uvw * dims - .5, 0, dims - 1)
-            x, y, z = lo = cell.astype(int)
-            i, j, k = np.minimum(lo + 1, dims - 1)
-            a, b, c = cell - lo
-
-            def plane(r):
-                return ((grid[r,y,x]*(1-a) + grid[r,y,i]*a)*(1-b) +
-                        (grid[r,j,x]*(1-a) + grid[r,j,i]*a)*b)
-
-            return plane(z)*(1-c) + plane(k)*c
+            cell = np.clip(np.where(inside[:, None], uvw, 0) * dims - .5, 0, dims - 1)
+            low = cell.astype(int)
+            total = 0
+            for corner in itertools.product((0, 1), repeat=3):
+                at = np.minimum(low + corner, dims - 1)
+                share = np.where(corner, cell - low, 1 - (cell - low)).prod(1)
+                value = grid[at[:, 2], at[:, 1], at[:, 0]]
+                total = total + value * share.reshape(-1, *[1] * (value.ndim - 1))
+            return total
 
         speed = interpolate(velocity)
-        direction = (matrix.to_3x3() @ Vector(speed)).normalized()
-        return (*direction * (scale * np.linalg.norm(speed)), max(map(interpolate, grids), default=1) if weighted else 1)
+        way = speed @ turn.T
+        long = np.linalg.norm(way, axis=1)[:, None]
+        way = np.divide(way, long, out=np.zeros_like(way), where=long > 0) * np.linalg.norm(speed, axis=1)[:, None] * scale
+        dense = np.max([interpolate(g) for g in grids], axis=0) if weighted and grids else np.ones(len(points))
+        return np.column_stack([way, dense]) * inside[:, None]
 
     return sample
 
@@ -268,9 +288,8 @@ class HostSampler:
         frame = self.first + int(tick)
         if self.frame != int(frame):
             self.prepare(int(frame))
-        values = iter(map(float, coords.split()))
-        sample = self.samplers[int(index)]
-        return (fmt(x for p in zip(values, values, values) for x in sample(p)) + '\n').encode()
+        points = np.array(coords.split(), float).reshape(-1, 3)
+        return (fmt(self.samplers[int(index)](points).ravel()) + '\n').encode()
 
     def close(self):
         for duplicate in self.copies:

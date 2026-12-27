@@ -94,7 +94,11 @@ bool crossesBarrier(int3 x,float3 delta,uint a,out int3 endCell) {
     float3 stride=1/max(abs(delta),float3(1e-20));
     float3 next=.5*stride;
     next[a]=stride[a];
-    for(;;) {
+    for(uint left=raySteps();;--left) {
+        if(left==0) {
+            RAY_FAULT();
+            return true;
+        }
         int3 cellPos=int3(cellKey^0x80000000u);
         if(traceCell(cellPos)==none) return true;
         float t=min(next.x,min(next.y,next.z));

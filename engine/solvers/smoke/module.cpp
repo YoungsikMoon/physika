@@ -12,6 +12,7 @@
 #include "smoke_voxelize.h"
 #include "smoke_samples.h"
 #include "emitter.h"
+#include "passes.h"
 #include "smoke_correct.h"
 #include "smoke_color.h"
 #include "smoke_curl.h"
@@ -45,8 +46,8 @@ void warm_kernels(Device& d, bool surfaces) {
   kernels.push_back({"smoke_front", embedded::smoke_front, {64, 1, 1}, 12});
   kernels.push_back({"smoke_shape", embedded::smoke_shape, {64, 1, 1}, 26});
   kernels.push_back({"smoke_curl", embedded::smoke_curl, {64, 1, 1}, 19});
-  kernels.push_back({"smoke_outlet_weights", embedded::smoke_outlet_weights, {64,1,1}, 8});
-  kernels.push_back({"smoke_emit", embedded::smoke_emit, {64, 1, 1}, 30});
+  kernels.push_back({"smoke_outlet_weights", embedded::smoke_outlet_weights, {64,1,1}, 9});
+  kernels.push_back({"smoke_emit", embedded::smoke_emit, {64, 1, 1}, 31});
   kernels.push_back({"smoke_forces", embedded::smoke_forces, {64, 1, 1}, 24});
   kernels.push_back({"smoke_predict", embedded::smoke_predict, {64, 1, 1}, 31});
   kernels.push_back({"smoke_publish", embedded::smoke_publish, {64, 1, 1}, 26});
@@ -106,6 +107,17 @@ void extend_plume(std::vector<Key>& seeds, const int32_t low[3], const int32_t h
   }
 }
 
+// Ray fault bits of kernels/smoke/common.slang. A bounded march that ran
+// out of steps means an inconsistent tile directory, never valid physics.
+void ray_faults(uint32_t flags, const std::string& path) {
+  static const char* const kernels[] = {"smoke_predict", "smoke_correct", "smoke_emit", "smoke_outlet_weights"};
+  std::string failed;
+  for (unsigned bit = 0; bit < 4; ++bit)
+    if (flags >> (4 + bit) & 1) failed += (failed.empty() ? "" : ", ") + std::string(kernels[bit]);
+  if (!failed.empty())
+    throw Error("smoke.trace", "Smoke ray march exceeded its tile bound in " + failed,
+                "Report this bake: the smoke tile directory is inconsistent", path);
+}
 namespace {
 // One logical field expands to consecutive shader slots. Unused slots alias
 // page zero, which is never indexed via those slots below the page boundary.
@@ -638,9 +650,9 @@ struct Smoke final : Module {
     auto alignment = info.limits->alignment;
     auto stride = (sizeof(Params) + alignment - 1) / alignment * alignment;
     array("args", 256, uint32_t(stride), Memory::upload);
-    array("candidates", candidates, 12);
+    array("candidates", candidates + (tiles + 2) / 3, 12);  // then the rows of later emission passes
     array("count", tiles+1, 4);
-    array("sweep", 1, 24);
+    array("sweep", 1, 28);
     array("required", 1, 4);
     array("active", 1, 4, Memory::readback);
     array("occupied", tiles, 4, Memory::readback);
@@ -671,7 +683,7 @@ struct Smoke final : Module {
         check(l.pages <= 1 || l.per_page == page_bytes / a.stride, a.name);
       } else check(layout(a, *info.limits, info.held).pages <= 1, a.name);
     }
-    request.uploads = (4ull << 20) + 12ull * candidates + 68ull * tiles + 8 + sizeof(Source) * uint64_t(events);
+    request.uploads = (4ull << 20) + 12ull * candidates + 72ull * tiles + 8 + sizeof(Source) * uint64_t(events);
     std::map<uint32_t,uint64_t> particleBytes;
     for (auto &f:record.flows) if (f.tick && !f.particles.empty())
       particleBytes[f.tick]+=64ull*f.particles.size()+4ull*(tiles+1);
@@ -784,7 +796,12 @@ struct Smoke final : Module {
   }
 
   static void directory(Step& s, const Directory& dir, const Grid& grid) {
-    uint32_t dims[] = {grid.keys.count(),grid.lookup.count()-1};
+    auto slots = grid.lookup.count();
+    auto rows = grid.keys.count();
+    check(rows <= max_tiles && rows <= dir.keys.capacity &&
+          slots && !(slots & (slots - 1)) && slots >= 2 * rows &&
+          slots <= dir.lookup.capacity, grid.schema.name);
+    uint32_t dims[] = {rows, slots - 1};
     s.upload(View{{dir.size},1,8,1},{dims,8});
     s.upload(dir.lookup,{grid.lookup.data(0),8ull*grid.lookup.count()});
     if (!dims[0]) return;
@@ -1610,6 +1627,7 @@ struct Smoke final : Module {
     auto& priorGrid = ctx.previous->grids.at(name);
     auto& oldLive = occupied[ctx.previous->serial&1];
     auto prior = priorGrid.keys.count();
+    check(prior <= tiles && oldLive.size() == prior, name);
     auto previousKeys = priorGrid.keys.get<int32_t>("keys",3);
     auto less = [](Key a, Key b) {
       return std::tie(a[2],a[1],a[0]) < std::tie(b[2],b[1],b[0]);
@@ -1901,9 +1919,43 @@ struct Smoke final : Module {
         if (p.sources && (!fire() || p.obstacles))
           launch(s, parameters, p, "outlet_weights", p.sources*64,
                  bind_fields({page("args"), first(dir.keys), first(dir.lookup), dir.size,
-                              view("aperture"), first(sourceBuffer)}));
-        dispatch("emit", {*current, view("mac"), view("aperture"), first(sourceBuffer),
-                          *scratch, view("qHat"), page("expansion"), page("candidates"), mixed, page("pressure"), color, tint, sink});
+                              view("aperture"), first(sourceBuffer), page("count")}));
+        std::vector<Walk> walks;
+        for (const auto& [key, bin] : support) {
+          uint32_t count = 0;
+          for (auto run : bin.runs) {
+            auto lo = std::max(p.first_source, run.begin), hi = std::min(p.first_source + p.sources, run.end);
+            if (lo < hi) count += hi - lo;
+          }
+          if (!count) continue;
+          auto it = std::lower_bound(keys.begin(), keys.end(), key, less);
+          if (it != keys.end() && *it == key) walks.push_back({uint32_t(it - keys.begin()), count});
+        }
+        // Combustion sources are few and stay whole.
+        auto passes = emission(walks, active, p.burn > 0);
+        if (!walks.empty()) {
+          std::vector<uint32_t> rows;
+          for (auto w : walks) rows.push_back(w.row);
+          p.emitRows = 3 * candidates;
+          auto dst = page("candidates");
+          dst.offset += 4ull * p.emitRows;
+          dst.bytes = 4ull * rows.size();
+          s.upload(View{{dst}, uint32_t(rows.size()), 4, uint32_t(rows.size())}, {rows.data(), dst.bytes});
+        }
+        auto emit = bind_fields({*current, view("mac"), view("aperture"), first(sourceBuffer),
+                                 *scratch, view("qHat"), page("expansion"), page("candidates"), mixed,
+                                 page("pressure"), color, tint, sink, page("count")});
+        emit.insert(emit.begin(), {page("args"), first(dir.keys), first(dir.lookup), dir.size});
+        for (auto& e : passes) {
+          auto q = p;
+          q.emitPass = e.pass;
+          q.base = e.row * 512;
+          q.items = e.rows * 512;
+          emit[0] = parameters.bind(q);
+          s.chunks.push_back({"smoke.emit", e.units,
+                              {Dispatch{"smoke_emit", {(q.items + 63) / 64, 1, 1}, emit}, Barrier{}}});
+        }
+        p.emitRows = 0;
         // Heating is consumed. Reuse pressure for enthalpy until projection.
         dispatch("shape", {*scratch, view("qHat"), *current, view("aperture"), view("mac"),
                            p.fieldCount ? page("fields") : dir.size, p.fieldCount ? page("payload") : dir.size,
@@ -1986,6 +2038,7 @@ struct Smoke final : Module {
       if (device.sample) download_fields(device,ctx.next);
       else device.flush();
       auto flags=*static_cast<uint32_t*>(view("active").mapped[0]);
+      ray_faults(flags, name);
       // A shorter command list is speculative. If the target was not
       // met, replay the tentative tick with the full cycle budget.
       if (flags & 8) { changed=true; continue; }

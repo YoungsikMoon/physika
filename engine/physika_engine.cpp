@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "capi/cli.h"
 #include "solvers/cloth/solve.h"
+#include "solvers/deformable/prepare.h"
 #include "solvers/liquid/module.h"
 #ifdef __APPLE__
 #include <IOKit/ps/IOPowerSources.h>
@@ -24,6 +25,7 @@
 #include <future>
 #include <mutex>
 #include <fstream>
+#include <sstream>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -49,6 +51,7 @@
 namespace physika::fracture { int cut(); int surface(); }
 namespace fs = std::filesystem;
 using Path = fs::path;
+namespace physika::particles { int solve(const Path &, const Path &, int, bool); }
 using namespace physika;
 using namespace physika::core;
 using namespace physika::cli;
@@ -591,6 +594,23 @@ static bool can_warm() {
   return true;
 }
 
+using deformable::Preparation;
+static std::unique_ptr<gpu::Device> prepare_device(const std::atomic<bool> &requested, Preparation plan) {
+  if (requested) return {};
+  auto device = gpu::open();
+  auto &caps = device->limits();
+  if (!requested && !caps.software) {
+    if (plan != Preparation::idle) {
+      deformable::warm(*device, plan);
+      return device;
+    }
+    if (gpu::supports_smoke(caps.bindings, caps.binding_bytes)) smoke::warm_kernels(*device, true);
+    if (!requested && can_warm()) liquid::warm_liquid(*device);
+    if (!requested && can_warm()) deformable::warm(*device, plan);
+  }
+  return device;
+}
+
 static std::unique_ptr<gpu::Device> warm(const std::atomic<bool> &requested) {
 #ifdef _WIN32
   if (!SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)) return {};
@@ -617,29 +637,21 @@ static std::unique_ptr<gpu::Device> warm(const std::atomic<bool> &requested) {
     }
   }
 #endif
-  if (requested) return {};
-  auto device = gpu::open();
-  auto &caps = device->limits();
-  if (!requested && !caps.software) {
-    if (gpu::supports_smoke(caps.bindings, caps.binding_bytes)) smoke::warm_kernels(*device, true);
-    if (!requested && can_warm()) liquid::warm_liquid(*device);
-    if (!requested && can_warm()) cloth::warm(*device);
-  }
-  return device;
+  return prepare_device(requested, Preparation::idle);
 }
 
 // The writer owns the restart lock even if Blender dies mid-solve. Keep
 // it through playback installation and retirement by the parent.
-struct ClothLock {
+struct RestartLock {
   Path path;
 #ifdef _WIN32
   HANDLE handle;
-  ~ClothLock() { CloseHandle(handle); }
+  ~RestartLock() { CloseHandle(handle); }
 #else
   int fd;
-  ~ClothLock() { ::close(fd); }
+  ~RestartLock() { ::close(fd); }
 #endif
-  explicit ClothLock(Path folder) : path(folder.concat(".lock")) {
+  explicit RestartLock(Path folder, std::string module="cloth") : path(folder.concat(".lock")) {
 #ifdef _WIN32
     handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr,
                          OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
@@ -653,7 +665,7 @@ struct ClothLock {
       ::close(fd);
     }
 #endif
-    throw Error("cloth.lock", "Cannot lock cloth restart", "Check for another writer");
+    throw Error(module+".lock", "Cannot lock "+module+" restart", "Check for another writer");
   }
 };
 
@@ -675,15 +687,14 @@ static int worker(std::istream &host) {
   // buffer. Only command names skip whitespace. Paths are opaque bytes.
   while (host >> std::ws && !host.eof()) {
     auto command = argument();
-    if (command == "warm") {
-      if (!session.native && !session.preparing.valid()) {
-        session.requested = false;
-        try {
-          session.preparing = std::async(std::launch::async, [&] { return warm(session.requested); });
-        } catch (const std::exception &) {
-          // No thread or memory for speculative work. Stay available for a bake.
-        }
-      }
+    if (command == "warm" || command == "prepare-contact" || command == "prepare-sheet") {
+      session.prepare([&, command] {
+        // Capture and device preparation can overlap. An arriving bake
+        // still needs these pipelines even if opening outlasts capture.
+        if (command == "prepare-contact") return prepare_device(false, Preparation::contact);
+        if (command == "prepare-sheet") return prepare_device(false, Preparation::sheet);
+        return warm(session.requested);
+      });
       continue;
     }
     if (command == "build") {
@@ -700,14 +711,39 @@ static int worker(std::istream &host) {
     auto target = fs::u8path(argument());
     if (command == "study") {
       liquid::study(source, target, &session);
-    } else if (command == "cloth") {
+    } else if (command == "cloth-v2") {
       auto folder = fs::u8path(argument());
       auto tick = std::stoul(argument());
       auto threads = std::stoul(argument());
-      ClothLock lock(folder);
+      // Keep a single hash block in memory. Longer captures stay on
+      // disk so retries and checkpoint seeks have bounded memory cost.
+      auto bytes = std::stoul(argument());
+      if (bytes > (1u << 20)) return 1;
+      std::unique_ptr<std::istream> input;
+      if (bytes) {
+        std::string block(bytes, 0);
+        if (!host.read(block.data(), bytes)) return 1;
+        input = std::make_unique<std::istringstream>(block);
+      } else {
+        input = std::make_unique<std::ifstream>(source, std::ios::binary);
+      }
+      RestartLock lock(folder);
       if (fs::is_symlink(folder)) throw Error("cloth.link", "Linked restart folder", "Remove the link");
       fs::create_directory(folder);
-      cloth::solve(source, target, folder, tick, threads, &session);
+      auto device = cloth::solve(*input, target, folder, tick,
+                                 std::min<unsigned long>(threads, available_cpus()), &session,
+                                 [](uint32_t tick) {
+                                   static thread_local Timer::time_point last;
+                                   auto now = Timer::now();
+                                   if (tick != UINT32_MAX)
+                                     std::cout << "FRAME " << tick << std::endl;
+                                   else if (now - last >= std::chrono::seconds(1))
+                                     std::cout << "WORK" << std::endl;
+                                   else
+                                     return;
+                                   last = now;
+                                 });
+      std::cout << "DEVICE " << device.substr(0, device.find_first_of("\r\n")) << "\n";
       std::cout << "CLOTH" << std::endl;
       if (argument() != "release") return 1;
 #ifndef _WIN32
@@ -748,6 +784,11 @@ static int run(int argc, Path::value_type **argv) {
     return 0;
   }
 #endif
+  if ((argc == 4 || argc == 5) && Path(argv[1]) == "--particles") {
+    if (argc == 5 && Path(argv[4]) != "gpu") throw std::runtime_error("Expected gpu device");
+    RestartLock lock(fs::weakly_canonical(argv[3]), "particles");
+    return particles::solve(argv[2], argv[3], available_cpus(), argc == 5);
+  }
   if (argc == 2 && Path(argv[1]) == "--fracture") return fracture::cut();
   if (argc == 2 && Path(argv[1]) == "--surface") return fracture::surface();
   if (argc == 4 && Path(argv[1]) == "inspect" && Path(argv[3]) == "--json") {

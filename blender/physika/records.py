@@ -79,11 +79,23 @@ class Sources:
         return key
 
 
+def old_cloth():
+    """Records of cloth, from 0.3. Cloth is Blender's modifier now, and nothing reads these."""
+    try:
+        return [r for r in json.loads(bpy.context.scene.get(STORE, "[]")) if r["kind"] == "cloth"]
+    except (TypeError, KeyError, ValueError):
+        return []
+
+
+def old_notes():
+    return [f"{r['name']}: this cloth was made with Physika 0.3. Set it up again with v.cloth()." for r in old_cloth()]
+
+
 @public("intent", "Read records from the active scene.")
 def intent():
     try:
         rows = json.loads(bpy.context.scene.get(STORE, "[]"))
-        return validate_rows(rows)
+        return validate_rows([r for r in rows if r["kind"] != "cloth"])
     except schema.UnsupportedModule:
         raise
     except (TypeError, KeyError, ValueError, Error) as exc:
@@ -91,7 +103,7 @@ def intent():
 
 
 def save(rows, default=None):
-    scene = editable()
+    scene, old = editable(), old_cloth()
     # Default name bindings are scene metadata, never part of a manifest.
     names = json.loads(scene.get(NAMES, "{}"))
     live = {}
@@ -99,7 +111,7 @@ def save(rows, default=None):
         key = row["kind"] + ":" + row["targets"][0]
         if row is default or names.get(key) == row["name"]:
             live[key] = row["name"]
-    scene[STORE] = json.dumps(rows, allow_nan=False)
+    scene[STORE] = json.dumps([*rows, *old], allow_nan=False)
     scene[NAMES] = json.dumps(live)
 
 
@@ -111,6 +123,9 @@ def remove(kind, name):
     help(kind)
     rows = intent()
     kept = [r for r in rows if (r["kind"], r["name"]) != (kind, name)]
+    if kind == "cloth" and (old := old_cloth()) and (left := [r for r in old if r["name"] != name]) != old:
+        bpy.context.scene[STORE] = json.dumps([*rows, *left], allow_nan=False)
+        return True
     if len(kept) == len(rows):
         return False
     save(kept)
@@ -204,17 +219,3 @@ def validate_targets(scene, ids, rows, emitters):
             if not (indices if kind == "fire" else indices.intersection(emitters)):
                 raise Error(kind, "bad_target", f"{obj.name} cannot emit {kind}.", help(kind)["targets"],
                             path="targets", target=obj.name, record=row["name"])
-
-
-def mesh_declaration(kind):
-    spec = help(kind)
-
-    def record(obj, name=None, material=spec["material"], **overrides):
-        return declare(kind, obj, name, material, overrides)
-
-    record.__name__ = kind
-    record.__doc__ = spec["targets"] + " Example: " + spec["example"]
-    return public(kind, f"Check help('{kind}') and the target mesh.")(record)
-
-
-cloth = mesh_declaration("cloth")

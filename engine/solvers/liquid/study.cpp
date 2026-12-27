@@ -67,7 +67,9 @@ static void advance(Device &device, FrameStorage &scratch, std::vector<Marker> &
   device.executor().collect();
   chunks.clear();
   auto needs=static_cast<uint32_t*>(status.mapped());
-  if (needs[0] || needs[1]>65536 || needs[2]>65536 || needs[3]>128)
+  float travel;
+  std::memcpy(&travel,needs+3,4);
+  if (needs[0] || needs[1]>65536 || needs[2]>65536 || world::Sweep::subdivisions(travel)>128)
     throw Error("liquid.capacity","Liquid study exceeds collider capacity",
                 "Use fewer colliders or reduce collider travel per frame.");
   auto flush=[&] {
@@ -79,7 +81,7 @@ static void advance(Device &device, FrameStorage &scratch, std::vector<Marker> &
   std::vector<liquid::Load> loads(service.receivers().size());
   liquid::ParticleIds previous{ids.data(),ids.size()};
   liquid::Projection report{};
-  auto rows=liquid::advance(scratch,points,step,service,flush,h,viscosity,duration,{0,0,-9.81f},needs[3],density,loads,tick,previous,{},{},nullptr,&report,flow);
+  auto rows=liquid::advance(scratch,points,step,service,flush,h,viscosity,duration,{0,0,-9.81f},travel,density,loads,tick,previous,{},{},nullptr,&report,flow);
   for (auto &load:loads) {
     std::cout<<"TRACTION "<<tick;
     for (auto v:load.linear) std::cout<<" "<<v*0x1p-32;

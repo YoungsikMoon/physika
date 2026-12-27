@@ -88,6 +88,7 @@ class FrameStorage final : public gpu::Device {
   gpu::Cost overhead() const override { return device.overhead(); }
   gpu::Cost cost(gpu::Allocation a) const override { return device.cost(a); }
   void warm_group(const std::vector<gpu::Kernel> &k) override { device.warm_group(k); }
+  uint32_t group_width(const std::string &entry) const override { return device.group_width(entry); }
   void *timeline() const override { return device.timeline(); }
   gpu::Value completed() const override { return device.completed(); }
   void wait(gpu::Value v) override { device.wait(v); }

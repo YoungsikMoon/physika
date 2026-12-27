@@ -95,7 +95,7 @@ class Engine:
             shutil.rmtree(self.source)
         self.recorded = write(self.source, *rows)
 
-    def __call__(self, *rows, extra=(), out=None, stdin=None):
+    def __call__(self, *rows, extra=(), out=None, stdin=None, timeout=60):
         self.prepare(*rows)
         if out is None and self.output.exists():
             shutil.rmtree(self.output)
@@ -103,7 +103,7 @@ class Engine:
         if middle:
             extra = (*extra, "--checkpoint-every", str(middle))
         result = subprocess.run([addon.ENGINE, self.source, out or self.output, *extra], input=stdin,
-                                capture_output=True, encoding="utf-8", timeout=60)
+                                capture_output=True, encoding="utf-8", timeout=timeout)
         if middle and result.returncode == 0:
             compare_resume(out or self.output, middle, stdin)
         return result
@@ -537,7 +537,7 @@ def sidecars(run):
     assert not len(chips(other))
     if gas:
         assert [bool(len(t)) for t in tile_frames(other, 6)] == [False, False, False, True, False, True]
-        dust_collisions(run, pair)
+        dust_collisions(run)
     else:
         assert not any(map(len, tile_frames(other, 6)))
     # Releasing a sampled support opens an earlier failure, even if no
@@ -697,40 +697,54 @@ def dust_output(run, pair, motion):
     return True
 
 
-def dust_collisions(run, pair):
-    root = run.root
-    # Put the rupture in free air, away from the two falling boxes.
-    # An open plume crosses both planes. A thin wall, floor and animated
-    # piston should redirect the plume. Measure the visible core and
-    # core position separately from low density tails.
-    def plume(name, *colliders, frames=24):
-        target = root / name
-        run.success(World((0, 0, -10), 24, 4, 10, 1, 1, frames),
-                    replace(body, pose="6" + transform[1:]),
-                    replace(pair[2], pose="7" + transform[1:]),
-                    *colliders, replace(joint, pose="0 0 .2 0 0 0 1 1 1 1"),
-                    smoke(.05, 1, 0), out=target)
-        for frame, tiles in enumerate(tile_frames(target, frames)):
-            if frame:
-                values = tiles["values"]
-                assert np.isfinite(values).all() and values.min() >= 0 and values.max() > 0
-                rows, *local = np.nonzero(values > .01 * values.max())
-                xyz = tiles["origin"][rows] + np.array(local).T
-                assert len(xyz)
-                yield xyz * .05
+dust_wall = Piece("W", False, 0, "BOX", body_fields, ".12 0 0 0 0 0 1 1 1 1", ".02 5 5")
 
+
+# Put the rupture in free air, away from the two falling boxes.
+# An open plume crosses both planes. A thin wall, floor and animated
+# piston should redirect the plume. Measure the visible core and
+# core position separately from low density tails.
+def dust_plume(run, name, *colliders, frames=24):
+    target = run.root / name
+    # The lift plume took 94 s on 0.3.0, 84 s on 5d298256 and 81 s on ec150ff5 on an idle M2.
+    options = {"timeout": 180} if sys.platform == "darwin" and name == "lift" else {}
+    run.success(World((0, 0, -10), 24, 4, 10, 1, 1, frames),
+                replace(body, pose="6" + transform[1:]),
+                replace(body, name="B", pose="7" + transform[1:]),
+                *colliders, replace(joint, pose="0 0 .2 0 0 0 1 1 1 1"),
+                smoke(.05, 1, 0), out=target, **options)
+    for frame, tiles in enumerate(tile_frames(target, frames)):
+        if frame:
+            values = tiles["values"]
+            assert np.isfinite(values).all() and values.min() >= 0 and values.max() > 0
+            rows, *local = np.nonzero(values > .01 * values.max())
+            xyz = tiles["origin"][rows] + np.array(local).T
+            assert len(xyz)
+            yield xyz * .05
+
+def dust_corner_resume(run):
+    # Engine.success compares a full take to fresh processes starting at
+    # tick 11 (one thread first). Require a live plume through tick 23.
+    floor = Piece("F", False, 0, "BOX", body_fields, "0 0 -.02 0 0 0 1 1 1 1", "5 5 .02")
+    frames = list(dust_plume(run, "corner", dust_wall, floor, frames=24))
+    assert len(frames) == 23
+    for xyz in frames:
+        assert xyz[:, 0].max() <= .2 and xyz[:, 2].min() >= 0
+
+
+def dust_collisions(run):
+    from functools import partial
+    plume = partial(dust_plume, run)
+    wall = dust_wall
     clear = list(plume("open"))
     free = clear[-1]
     assert free[:, 0].max() > .2 and free[:, 2].min() < 0
-    wall = Piece("W", False, 0, "BOX", body_fields, ".12 0 0 0 0 0 1 1 1 1", ".02 5 5")
-    floor = Piece("F", False, 0, "BOX", body_fields, "0 0 -.02 0 0 0 1 1 1 1", "5 5 .02")
     # A sheet halfway between the rupture and the next voxel must
     # block even the adjacent sample of the Gaussian footprint.
     sheet = replace(wall, pose=".025 0 0 0 0 0 1 1 1 1", geometry=".005 5 5")
     for xyz in plume("adjacent", sheet, frames=3):
         assert xyz[:, 0].max() <= 0
-    for xyz in plume("corner", wall, floor):
-        assert xyz[:, 0].max() <= .2 and xyz[:, 2].min() >= 0
+    dust_corner_resume(run)
     mesh = (Piece("M", False, 0, "MESH", body_fields, "0 0 0 0 0 0 1 1 1 1", "-4 -4 0 4 -4 0 4 4 0 -4 -4 0 4 4 0 -4 4 0"))
     for xyz in plume("sheet", mesh):
         assert xyz[:, 2].min() >= 0

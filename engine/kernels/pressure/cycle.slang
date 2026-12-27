@@ -2,6 +2,13 @@
 #include "storage.slang"
 
 [[vk::binding(23,0)]] StructuredBuffer<uint> children1;
+void fault(uint bit) { ATOMIC_OR(order[faultWord],bit); }
+// Room lists hold distinct fine rows: fewer than the fine level size n.
+bool roomOverrun(uint j,uint left,uint n) {
+    if(left!=0 && j<n) return false;
+    fault(faultRoomSum);
+    return true;
+}
 
 #ifdef PHYSIKA_CPP
 uint load_children(uint index) {
@@ -75,7 +82,12 @@ void levelPass(uint op,uint l,uint color,uint lane,uint count) {
         } else if(op==2) {
             Row row=load_rows(i);
             float sum=0;
-            for(uint j=row.first;j!=none;j=children[j]) {
+            uint left=row.count;
+            for(uint j=row.first;j!=none;j=children[j],--left) {
+                if(left==0 || j>=base) {
+                    fault(faultRestrict);
+                    break;
+                }
                 Row child=load_rows(j);
                 sum+=b[j]-(child.diagonal*z[j]-neighbours(child,z));
             }
@@ -107,9 +119,9 @@ float stencilSum(Edge stencil[6],Row row,uint base) {
 uint sweepColor(uint pass,uint passes,bool reverse) {
     return (pass&1)^uint(reverse || (passes>6 && pass>=passes/2));
 }
-void smoothLevel(uint l,uint lane,uint passes,bool reverse) {
+void smoothLevel(uint l,uint lane,uint lanes,uint passes,bool reverse) {
     uint base=order[levelBase(l)], size=order[levelSize(l)];
-    if(size<=coarseLanes) {
+    if(size<=lanes) {
         // One row per lane. Keep the stencil in registers through every
         // colour sweep. Cut cells can have more than six neighbours.
         uint i=base+lane, color=2;
@@ -146,11 +158,11 @@ void smoothLevel(uint l,uint lane,uint passes,bool reverse) {
         return;
     }
     if(size<=1024) {
-        for(uint k=lane;k<size;k+=coarseLanes) iterate[k]=z[base+k];
+        for(uint k=lane;k<size;k+=lanes) iterate[k]=z[base+k];
         GroupMemoryBarrierWithGroupSync();
         for(uint pass=0;pass<passes;++pass) {
             uint color=sweepColor(pass,passes,reverse);
-            for(uint k=lane;k<size;k+=coarseLanes) {
+            for(uint k=lane;k<size;k+=lanes) {
                 uint i=base+k;
                 if((order[meta+i]>>31)!=color) continue;
                 Row row=load_rows(i);
@@ -163,13 +175,13 @@ void smoothLevel(uint l,uint lane,uint passes,bool reverse) {
             }
             GroupMemoryBarrierWithGroupSync();
         }
-        for(uint k=lane;k<size;k+=coarseLanes) z[base+k]=iterate[k];
+        for(uint k=lane;k<size;k+=lanes) z[base+k]=iterate[k];
         AllMemoryBarrierWithGroupSync();
         return;
     }
     for(uint pass=0;pass<passes;++pass) {
         uint color=sweepColor(pass,passes,reverse);
-        levelPass(1,l,color,lane,coarseLanes);
+        levelPass(1,l,color,lane,lanes);
         DeviceMemoryBarrierWithGroupSync();
     }
 }
@@ -179,32 +191,40 @@ void smoothLevel(uint l,uint lane,uint passes,bool reverse) {
 void pressure_coarse(uint3 tid:SV_DispatchThreadID) {
     if(scalars[2]!=0) return;
     Params p=args[0];
-    uint lane=tid.x;
+    uint lane=tid.x, lanes=p.base;
     uint first=p.mode, levels=order[4];
     for(uint l=first;l<levels;++l) {
         if(l!=first) {
-            if(order[levelSize(l-1)]<=coarseLanes) {
+            if(order[levelSize(l-1)]<=lanes) {
                 uint start=order[levelBase(l-1)];
-                for(uint k=lane;k<order[levelSize(l)];k+=coarseLanes) {
+                for(uint k=lane;k<order[levelSize(l)];k+=lanes) {
                     uint i=order[levelBase(l)]+k;
                     float sum=0;
-                    for(uint j=load_rows(i).first;j!=none;j=children[j]) sum+=defect[j-start];
+                    Row row=load_rows(i);
+                    uint left=row.count;
+                    for(uint j=row.first;j!=none;j=children[j],--left) {
+                        if(left==0 || j-start>=order[levelSize(l-1)]) {
+                            fault(faultCoarse);
+                            break;
+                        }
+                        sum+=defect[j-start];
+                    }
                     b[i]=sum; z[i]=0;
                 }
-            } else levelPass(2,l,0,lane,coarseLanes);
+            } else levelPass(2,l,0,lane,lanes);
             DeviceMemoryBarrierWithGroupSync();
         }
         // The bottom has no intervening correction. Keep its stencil
         // live for all 6 + 20 + 6 passes, reversing halfway through.
-        smoothLevel(l,lane,l+1==levels?32:6,false);
+        smoothLevel(l,lane,lanes,l+1==levels?32:6,false);
     }
 
     // The distributed sweeps may already cover the last level.
-    if(first>=levels && levels>1) smoothLevel(levels-1,lane,20,false);
+    if(first>=levels && levels>1) smoothLevel(levels-1,lane,lanes,20,false);
     for(uint l=levels;l>first+1;--l) {
-        levelPass(3,l-2,0,lane,coarseLanes);
+        levelPass(3,l-2,0,lane,lanes);
         DeviceMemoryBarrierWithGroupSync();
-        smoothLevel(l-2,lane,6,true);
+        smoothLevel(l-2,lane,lanes,6,true);
     }
 }
 #endif
@@ -229,8 +249,16 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
         uint seed=p.base+lane;
         if((order[meta+seed]&0x40000000u)==0) return;
         float low=x[seed];
-        for(uint j=children1[seed];j!=none;j=children1[j]) low=min(low,x[j]);
-        for(uint j=seed;j!=none;j=children1[j]) x[j]-=low;
+        uint left=p.mode;
+        for(uint j=children1[seed];j!=none;j=children1[j],--left) {
+            if(roomOverrun(j,left,p.mode)) return;
+            low=min(low,x[j]);
+        }
+        left=p.mode;
+        for(uint j=seed;j!=none;j=children1[j],--left) {
+            if(roomOverrun(j,left,p.mode)) return;
+            x[j]-=low;
+        }
         return;
     }
     if(p.op==9 || p.op==14) {
@@ -239,7 +267,9 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
         if((order[meta+seed]&0x40000000u)==0) return;
         float2 sum=0,error=0;
         uint volume=0;
-        for(uint j=seed;j!=none;j=children1[j]) {
+        uint left=p.mode;
+        for(uint j=seed;j!=none;j=children1[j],--left) {
+            if(roomOverrun(j,left,p.mode)) return;
             float2 term=(p.op==14?float2(rhs[j],0):float2(r[j],x[j]))-error;
             float2 next=sum+term;
             error=(next-sum)-term;
@@ -248,7 +278,9 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
         }
         sum/=float(volume);
         if(p.op==14) InterlockedMax(stats[0],asuint(abs(sum.x)));
-        for(uint j=seed;j!=none;j=children1[j]) {
+        left=p.mode;
+        for(uint j=seed;j!=none;j=children1[j],--left) {
+            if(roomOverrun(j,left,p.mode)) return;
             if(p.op==14) rhs[j]-=sum.x*(j<stats[1]?1:8);
             else { r[j]-=sum.x; x[j]-=sum.y; }
         }
@@ -264,7 +296,12 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
             float value=0;
             if(stage==0) {
                 float sum=0;
-                for(uint j=row.first;j!=none;j=children[j]) {
+                uint left=row.count;
+                for(uint j=row.first;j!=none;j=children[j],--left) {
+                    if(left==0 || j>=base) {
+                        fault(faultRestrict);
+                        break;
+                    }
                     Row child=load_rows(j);
                     sum+=b[j]-(child.diagonal*z[j]-neighbours(child,z));
                 }

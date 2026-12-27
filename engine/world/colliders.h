@@ -2,6 +2,7 @@
 #pragma once
 #include "poses.h"
 #include <limits>
+#include <cmath>
 #include <cstddef>
 #include "core/sparse.h"
 
@@ -69,7 +70,11 @@ struct SweptBounds {
 static_assert(sizeof(SweptBounds)==32 && offsetof(SweptBounds,hi)==16);
 struct Sweep {
   core::Candidates tiles;
-  gpu::Page subdivisions; // u32 minimum uniform steps for this tick
+  gpu::Page travel; // f32 maximum wall speed in cells per tick
+  static uint32_t subdivisions(float cells) {
+    if (!(cells>=0 && cells<0x1p32f)) return UINT32_MAX;
+    return cells>1 ? uint32_t(std::ceil(cells)) : 1;
+  }
   gpu::Page required;     // uint3 local tiles, swept candidates, pairs
   std::vector<std::pair<core::Id, const SweptBounds*>> emitters;
   bool obstacles = false;

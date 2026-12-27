@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MIT
+"""Install with python -m pip install "physika[usd]" before running in a fresh directory."""
 import physika as pk
 
 

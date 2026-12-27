@@ -1,12 +1,14 @@
 # Bake with Physika
 
+For cloth, soft bodies, hair and particles, see [supported Blender setups](drop-in.md).
+
 Select a saved **Fluid → Domain** and click **Bake with Physika** in
 Physics Properties. Gas produces a VDB sequence. Liquid produces animated
 meshes. Both use the domain's active material.
 
-**Smoke and fire (Preview).** Check brightness, flame height, flicker and smoke rise on
+**Fire (Preview).** Check brightness, flame height, flicker and smoke rise on
 a short range. Fireballs may separate or fade early. You can still bake the
-original domain with Mantaflow. See [known differences](smoke-fire.md#smoke-and-fire-preview).
+original domain with Mantaflow. See [known differences](smoke-fire.md#fire-preview).
 
 ## Mantaflow support table
 
@@ -148,8 +150,8 @@ motion and density. Keep a copy of the original project for comparison.
    sequence at the destination.
 
 **Clear** in Scene Properties restores the hidden domain and also clears
-rigid and debris playback. If the scene has cloth playback, the first Clear
-removes only cloth. Use Clear again for the gas domain.
+rigid and debris playback. It deletes the scene's cloth bakes, too. To
+keep those, use **Delete Bake** where you want it.
 
 ## What transfers
 

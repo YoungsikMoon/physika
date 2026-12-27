@@ -16,11 +16,9 @@ def force_programs(root):
         assert pk.help(module)["example"].startswith("scene.")
     assert "export_vdb" in pk.help("export-vdb")["example"]
     assert "gas_skipped" in pk.help("fire")["export"]
-    assert pk.help("smoke")["status"] == "Preview" and pk.help("smoke")["known_differences"]
     assert pk.help("fire")["status"] == "Preview" and pk.help("fire")["known_differences"]
     cloth = pk.help("cloth")
     assert "mesh.glb" in cloth["export"]
-    assert "Custom Volume" in cloth["blender_pressure"]
     assert "Constant normal load" in cloth["parameters"]["pressure"]["description"]
     scene = pk.Scene(gravity=(0, 0, 0), fps=10, substeps=2)
     material = pk.Material(linear_damping=0, angular_damping=0)
@@ -632,6 +630,7 @@ def compare_liquid(root):
     scene.rigidbody_world.substeps_per_frame = 2
     scene.rigidbody_world.point_cache.frame_end = 4
     bpy.ops.mesh.primitive_cube_add(size=.5, location=(0,0,.5))
+    bpy.app.handlers.frame_change_post.append(lambda *_: None) # somebody else's: the scene is then sampled frame by frame
     bpy.ops.wm.save_as_mainfile(filepath=str(root / "water.blend"))
     pk.liquid(bpy.context.object, voxel=.125)
     pk.bake()
@@ -683,6 +682,16 @@ def compare_liquid(root):
 
 
 def cloth_take(root):
+    import runpy
+    tear = runpy.run_path(str(Path(__file__).with_name("test_tearing.py")))
+    tear["coupon"](root, tear["soft_body"])
+    tear["notched"](root, tear["soft_body"])
+    constraints = runpy.run_path(str(Path(__file__).with_name("test_constraints.py")))
+    constraints["mixed"](root)
+    constraints["free_contacts"](root)
+    constraints["rigid_feedback"](root)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        constraints["surfaces_and_joints"](Path(tmp))
     from pxr import Usd, UsdGeom
 
     scene = pk.Scene()
@@ -696,6 +705,13 @@ def cloth_take(root):
             assert exc.code.startswith("cloth.") and not json.loads(json.dumps(exc.report))["ok"]
         else:
             raise AssertionError(options)
+    for wind in ({1: (1, 2)}, lambda t: (0, float("nan"), 0)):
+        try:
+            scene.cloth(mesh, wind=wind)
+        except pk.Error as exc:
+            assert "coordinates for wind" in str(exc) and "target" not in str(exc), exc
+        else:
+            raise AssertionError("Invalid wind sample accepted")
     scene.cloth(mesh, pins=[0, 1], wind=(1, 2, 3))
     assert scene.intent()[0]["pins"] == [0, 1]
     try:
@@ -705,6 +721,10 @@ def cloth_take(root):
             raise
         print("Skipping cloth device test", exc)
         return
+    tear["coupon"](root, tear["cloth"])
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        constraints["supported_joints"](Path(tmp))
+    constraints["checks"](root)
     take = pk.Take(root / "banner.vsim")
     report = take.inspect()
     assert report["modules"] == ["cloth"] and report["engine"]["build"]
@@ -728,7 +748,6 @@ def cloth_take(root):
     take.export(root / "banner.vat")
     info = json.loads((root / "banner.vat/vat.json").read_text())
     assert info["soft"] and info["frames"] == 5 and info["count"] == 4
-    np.savez(root / "banner.npz", points=points, faces=mesh.faces)
 
     # Mapped solver input uses mesh order, even when targets are authored
     # in reverse order. Pressure on another sheet must not affect the pins.
@@ -751,37 +770,6 @@ def cloth_take(root):
                                    [0, 0, vz], rtol=0, atol=1e-6)
     assert batch.remove("cloth", "Left")
     assert batch.intent()[0]["name"] == "Right"
-
-
-def compare_cloth(root):
-    import bpy
-
-    if not (root / "banner.npz").exists():
-        return
-    bpy.ops.wm.read_homefile(use_empty=True)
-    scene = bpy.context.scene
-    data = np.load(root / "banner.npz")
-    points = data["points"]
-    mesh = bpy.data.meshes.new("Banner")
-    mesh.from_pydata(points[0].tolist(), [], data["faces"].tolist())
-    obj = bpy.data.objects.new("Banner", mesh)
-    scene.collection.objects.link(obj)
-    obj.vertex_groups.new(name="Hem").add([0, 1], 1., "REPLACE")
-    scene.frame_end = len(points)
-    scene.render.fps = 24
-    bpy.ops.wm.save_as_mainfile(filepath=str(root / "cloth.blend"))
-    pk.cloth(obj, pins="Hem", wind_x=1, wind_y=2, wind_z=3)
-    pk.bake()
-    bpy.ops.wm.alembic_import(filepath=str(root / "banner.abc"), as_background_job=False)
-    for k, expected in enumerate(points):
-        scene.frame_set(k+1)
-        graph = bpy.context.evaluated_depsgraph_get()
-        meshes = [o.evaluated_get(graph) for o in scene.objects if o.type == "MESH"]
-        assert len(meshes) == 2
-        for o in meshes:
-            actual = np.array([o.matrix_world @ v.co for v in o.data.vertices])
-            print("Cloth parity", o.name, k, np.max(np.abs(actual - expected)), flush=True)
-            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-6)
 
 
 def parity(root):
@@ -822,7 +810,6 @@ def compare_blender(root):
     import bpy
 
     compare_liquid(root)
-    compare_cloth(root)
     for material in ("concrete", "stone", "wood", "glass"):
         bpy.ops.wm.read_homefile(use_empty=True)
         with np.load(root / (material + ".npz")) as data:

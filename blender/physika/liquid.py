@@ -5,6 +5,9 @@ import json
 import bpy
 import numpy as np
 
+from .dynamics import frame_position
+from .schema import Error
+
 
 def liquid_progress(request):
     """Drain the worker, preserving the solver's diagnosis through playback."""
@@ -16,11 +19,13 @@ def liquid_progress(request):
             yield int(line.split()[1])-1
         elif line.startswith("ERROR {"):
             detail = json.loads(line[6:])
-            failure = f'{detail["code"]} — {detail["message"]}. {detail["fix"]}'
+            failure = Error.from_engine(detail, f'{detail["code"]} — {detail["message"]}. {detail["fix"]}')
         else:
             tail = (tail+line)[-1200:]
     if request.returncode:
-        raise ValueError(failure or tail.strip() or "Liquid worker stopped")
+        if failure:
+            raise failure
+        raise ValueError(tail.strip() or "Liquid worker stopped")
 
 
 def _coverage(foam, coords, h):
@@ -147,12 +152,30 @@ def _whitewater(obj):
 
 
 def surface(points, voxel, ids=None, *, smoothing=4, samples=3, bounds=None, solids=()):
+    return _mesh(*_reconstruct(points,voxel,smoothing,samples,bounds,solids),voxel,ids)
+
+
+def _reconstruct(points, voxel, smoothing, samples, bounds, solids):
+    """Prepare arrays only. All Blender data access stays on the main thread."""
+    from .liquid_surface import surface as reconstruct
     points = np.asarray(points)
-    if points.shape[1]<8:
-        return _bulk(points,voxel,smoothing,samples,bounds=bounds,solids=solids)
-    air = points[:,3]<0
-    secondary = air | (points[:,7]>0)
-    mesh = _bulk(points[~secondary],voxel,smoothing,samples,points[air & (points[:,7]>0)],bounds,solids) if (~secondary).any() else bpy.data.meshes.new("Liquid spray")
+    secondary = np.zeros(len(points),dtype=bool)
+    bulk,foam = points,()
+    if points.shape[1]>=8:
+        air = points[:,3]<0
+        secondary = air | (points[:,7]>0)
+        if secondary.any():
+            bulk = points[~secondary]
+            foam = points[air & (points[:,7]>0)]
+    arrays = None
+    if len(bulk):
+        coords,faces,*_ = reconstruct(bulk,voxel,smoothing,samples,bounds,solids)
+        arrays = coords,faces,_coverage(foam,coords,voxel) if points.shape[1]>=7 else None
+    return arrays,points,secondary
+
+
+def _mesh(arrays,points,secondary,voxel,ids):
+    mesh = _bulk(*arrays) if arrays is not None else bpy.data.meshes.new("Liquid spray")
     if secondary.any():
         particles = points[secondary]
         w = particles[:,3]
@@ -168,9 +191,7 @@ def surface(points, voxel, ids=None, *, smoothing=4, samples=3, bounds=None, sol
     return mesh
 
 
-def _bulk(points, voxel, smoothing, samples, foam=(), bounds=None, solids=()):
-    from .liquid_surface import surface as reconstruct
-    coords, faces, *_ = reconstruct(points, voxel, smoothing, samples, bounds, solids)
+def _bulk(coords,faces,foam):
     mesh = bpy.data.meshes.new("Liquid surface")
     indices = faces.ravel()
     starts = 3*np.arange(len(faces),dtype="i")
@@ -181,9 +202,8 @@ def _bulk(points, voxel, smoothing, samples, foam=(), bounds=None, solids=()):
     mesh.polygons.add(len(starts))
     mesh.polygons.foreach_set("loop_start",starts)
     mesh.update(calc_edges=True)
-    mesh.polygons.foreach_set("use_smooth",np.ones(len(starts),dtype=bool))
-    if points.shape[1]>=7:
-        foam = _coverage(foam,coords,voxel)
+    mesh.shade_smooth()
+    if foam is not None:
         mesh.attributes.new("liquid.foam","FLOAT","POINT").data.foreach_set("value",foam)
     return mesh
 
@@ -231,7 +251,6 @@ def bake_liquid(name, *, colliders, executable=None, velocity=(0,0,0), inflow=Fa
     from .manta_import import export_colliders
     from .physika_vsim import PublishedColumns
     from .records import intent, validate_targets
-    from .schema import Error
 
     scene = bpy.context.scene
     rows = [r for r in intent() if r["kind"]=="liquid" and r["name"]==name]
@@ -245,7 +264,7 @@ def bake_liquid(name, *, colliders, executable=None, velocity=(0,0,0), inflow=Fa
         binary = binary.with_name("physika_engine"+binary.suffix)
     engine = installed_binary(binary)
     collection = bpy.data.collections.new(name+" liquid")
-    previous = scene.frame_current,scene.frame_subframe
+    previous = frame_position(scene)
     try:
         scene.frame_set(first)
         vx,vy,vz = map(float,velocity)
@@ -267,6 +286,8 @@ def bake_liquid(name, *, colliders, executable=None, velocity=(0,0,0), inflow=Fa
         return dict(ok=True,collection=collection.name,frames=last-first+1)
     except Exception as exc:
         bpy.data.collections.remove(collection)
+        if isinstance(exc, Error):
+            raise
         raise Error("liquid","study",str(exc),"Check geometry, marker budget and engine path.") from exc
     finally:
         scene.frame_set(previous[0],subframe=previous[1])
@@ -274,7 +295,6 @@ def bake_liquid(name, *, colliders, executable=None, velocity=(0,0,0), inflow=Fa
 
 def float_box(obj, *, density):
     """Set the mass of an active rigid box from its density in kg/m³."""
-    from .schema import Error
     rb = obj.rigid_body
     if (not rb or rb.type != "ACTIVE" or rb.kinematic or rb.collision_shape != "BOX"
             or not np.isfinite(density) or density <= 0):
@@ -302,11 +322,41 @@ def retire(links):
             _remove_frame(obj)
 
 
+def _frames(pool,row,reader,i,count,workers):
+    from collections import deque
+    from .liquid_surface import box_colliders
+    # Bound both the work queue and completed surfaces waiting for Blender.
+    # Publication and installation remain in tick order.
+    pending = deque()
+    def take():
+        k,ids,future = pending.popleft()
+        return k,_mesh(*future.result(),row["voxel"],ids)
+    for k in range(count):
+        table = f"liquid.{i}"
+        xyz = np.frombuffer(reader.column(k,table,"P"),"<f4").reshape(-1,3)
+        if not len(xyz):
+            continue
+        w = np.frombuffer(reader.column(k,table,"liquid.weight"),"<f4")
+        velocity = np.frombuffer(reader.column(k,table,"v"),"<f4").reshape(-1,3)
+        area,age,phase = (np.frombuffer(reader.column(k,table,"liquid."+key),"<u4" if key=="phase" else "<f4")
+                          for key in ("area","age","phase"))
+        ids = np.frombuffer(reader.column(k,table,"liquid.id"),"<u8")
+        markers = np.column_stack((xyz,w-area,velocity,np.where(phase==3,-age,age)))
+        solids = row["solids"][k] if "solids" in row else box_colliders(reader,k)
+        future = pool.submit(_reconstruct,markers,row["voxel"],row.get("smoothing",4),
+                             row.get("samples",3),row.get("bounds"),solids)
+        pending.append((k,ids,future))
+        if len(pending)==workers:
+            yield take()
+    while pending:
+        yield take()
+
+
 @contextmanager
 def install(rows,reader,scene,first,last,existing=None,*,collection=None):
     from . import dust
     from .records import OWNERS
-    from .liquid_surface import box_colliders
+    from concurrent.futures import ThreadPoolExecutor
     imported = rows[0]["targets"][0] if rows and "bounds" in rows[0] else None
     if existing is None:
         existing = generated(scene)
@@ -326,38 +376,27 @@ def install(rows,reader,scene,first,last,existing=None,*,collection=None):
                 hidden.setdefault(obj,(obj.hide_render,obj.hide_viewport))
                 original = obj.hide_render,obj.hide_viewport
                 first_mesh = True
-                for k in range(last-first+1):
-                    table = f"liquid.{i}"
-                    xyz = np.frombuffer(reader.column(k,table,"P"),"<f4").reshape(-1,3)
-                    if not len(xyz):
-                        continue
-                    w = np.frombuffer(reader.column(k,table,"liquid.weight"),"<f4")
-                    velocity = np.frombuffer(reader.column(k,table,"v"),"<f4").reshape(-1,3)
-                    area,age,phase = (np.frombuffer(reader.column(k,table,"liquid."+key),"<u4" if key=="phase" else "<f4")
-                                      for key in ("area","age","phase"))
-                    ids = np.frombuffer(reader.column(k,table,"liquid.id"),"<u8")
-                    markers = np.column_stack((xyz,w-area,velocity,np.where(phase==3,-age,age)))
-                    mesh = surface(markers,row["voxel"],ids,bounds=row.get("bounds"),
-                                   solids=row["solids"][k] if "solids" in row else box_colliders(reader,k),
-                                   smoothing=row.get("smoothing",4),samples=row.get("samples",3))
-                    mesh.materials.append(obj.active_material or _water_material())
-                    frame = install_frame(collection if collection is not None else scene.collection,mesh,k+first)
-                    created.append(frame)
-                    if imported:
-                        # Object transforms are binary32. Keep the sub-ULP
-                        # part of a distant lattice origin in mesh space.
-                        from mathutils import Matrix
-                        frame.location = row["origin"]
-                        offset = [o-x for o,x in zip(row["origin"],frame.location)]
-                        if any(offset):
-                            mesh.transform(Matrix.Translation(offset))
-                    frame["physika_liquid"] = row["name"]
-                    frame["physika_first"] = first_mesh
-                    if not imported and first_mesh and not any(f.get("physika_water_source")==obj for f in created):
-                        obj.hide_render = obj.hide_viewport = True
-                        frame["physika_water_source"] = obj
-                        frame["physika_hidden"],frame["physika_view_hidden"] = original
-                    first_mesh = False
+                workers = min(4,last-first+1)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for k,mesh in _frames(pool,row,reader,i,last-first+1,workers):
+                        mesh.materials.append(obj.active_material or _water_material())
+                        frame = install_frame(collection if collection is not None else scene.collection,mesh,k+first)
+                        created.append(frame)
+                        if imported:
+                            # Object transforms are binary32. Keep the sub-ULP
+                            # part of a distant lattice origin in mesh space.
+                            from mathutils import Matrix
+                            frame.location = row["origin"]
+                            offset = [o-x for o,x in zip(row["origin"],frame.location)]
+                            if any(offset):
+                                mesh.transform(Matrix.Translation(offset))
+                        frame["physika_liquid"] = row["name"]
+                        frame["physika_first"] = first_mesh
+                        if not imported and first_mesh and not any(f.get("physika_water_source")==obj for f in created):
+                            obj.hide_render = obj.hide_viewport = True
+                            frame["physika_water_source"] = obj
+                            frame["physika_hidden"],frame["physika_view_hidden"] = original
+                        first_mesh = False
             if imported and not created:
                 raise ValueError("No liquid remained in the domain on any frame.")
             yield created

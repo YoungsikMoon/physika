@@ -132,9 +132,6 @@ class Glue final : public JPH::ContactListener {
   std::mutex guard;
   std::exception_ptr callback_error;
   void capture_error();
-  bool grouped(Index root) const {
-    return root < pieces.size() && (pieces[root].pinned || pieces[root].merged);
-  }
   void collect(Structure&);
   void collect_hits();
   void release();
@@ -161,6 +158,9 @@ class Glue final : public JPH::ContactListener {
   void build(const Set&, const JPH::Body* parent);
 
  public:
+  bool grouped(Index root) const {
+    return root < pieces.size() && (pieces[root].pinned || pieces[root].merged);
+  }
   Glue(JPH::PhysicsSystem&, std::vector<JPH::BodyID>&, const std::vector<PieceSetup>&, const Settings&, bool has_impact);
   using MassFor = std::function<JPH::MassProperties(const JPH::Shape*, float)>;
   size_t assemble(std::vector<LinkSetup>&, const MassFor&);
@@ -229,6 +229,8 @@ class Glue final : public JPH::ContactListener {
     Vec at(Vec arm) const { return v + w.Cross(arm); }
   };
   std::vector<Before> before;
+  // Only allocated by mixed worlds. Each integration job writes its own row.
+  std::vector<uint8_t> largeTurns;
   struct Strike { Index body, other; Vec point, normal; float impulse, energy, width; };
   std::vector<Strike> strikes;
   void track_impacts() {

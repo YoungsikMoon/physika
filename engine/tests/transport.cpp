@@ -27,10 +27,14 @@ int main() {
   std::fill_n(keys,6,0);
   keys[0] = -8;
   grid.rebuild();
-  uint32_t size[] = {0,grid.lookup.count()-1,1,0,0x3f000000,0};
+  uint32_t size[] = {0,grid.lookup.count()-1,1,0,0x3f000000,0,0};
   auto raw = grid.lookup.get<uint32_t>("lookup",2);
   std::vector<Vector<uint32_t,2>> lookup(size[1]+1);
   for (unsigned i=0;i<lookup.size();++i) lookup[i]={raw[2*i],raw[2*i+1]};
+  // A zero slot count becomes an all-ones mask on subtraction. Reject
+  // it before even the first hash access, including a would-be hit.
+  if (tile_row_0({0,0,0}, {keys,6}, {lookup.data(),lookup.size()}, UINT32_MAX) != UINT32_MAX)
+    return 33;
   using Q = Vector<float,4>;
   Q old[1024]{}, predicted[1024]{}, result[1024]{};
   float mac[3456]{}, faces[3456]{}, aperture[3456];
@@ -49,7 +53,7 @@ int main() {
   p.h_0=1;
   p.dt_0=.5f;
   p.items_0=1024;
-  GlobalParams_0 globals{{&p,1},{keys,6},{lookup.data(),lookup.size()},{size,6},
+  GlobalParams_0 globals{{&p,1},{keys,6},{lookup.data(),lookup.size()},{size,7},
                          {{old,1024}},{{mac,3456}},{{aperture,3456}},{{mac,3456}},{{predicted,1024}},
                          {{mac,3456}},{{result,1024}},{{faces,3456}}};
   ComputeVaryingInput range{};
@@ -192,7 +196,7 @@ int main() {
   auto& status=size[0];
   predict::GlobalParams_0 advect{{&t,1},{keys,6},{lookup.data(),lookup.size()},{size,2},
                                  {{old,1024}},{{mac,3456}},{{aperture,3456}},{{mac,3456}},{{predicted,1024}},
-                                 {{faces,3456}},{size,6},{{result,1024}},{tick,3}};
+                                 {{faces,3456}},{size,7},{{result,1024}},{tick,3}};
   for (float dt : {.5f,.125f,1.f}) {
     t.dt_0=dt; std::memcpy(size+4,&dt,4);
     predict::smoke_predict(&range,nullptr,&advect);
@@ -312,4 +316,42 @@ int main() {
     predict::smoke_predict(&range,nullptr,&advect);
     if (std::abs(old[j].z-175.8f)>1e-4f) return 32;
   }
+
+  // A long open diagonal characteristic visits 29 cells across both tiles.
+  // A consistent directory admits 1 + 22 * 2 steps. A corrupt slot count
+  // of two (mask 1) for two rows admits only 23. The march must stop and
+  // report its kernel's fault bit instead of looping or changing physics.
+  std::fill_n(aperture,3456,1.f);
+  using I3 = Vector<int32_t,3>;
+  using F3 = Vector<float,3>;
+  I3 from{-8,0,0}, end{};
+  F3 diagonal{15.5f,7.3f,6.7f};
+  Vector<uint32_t,2> slots[2]={{0,~0u},{0,~0u}};
+  for (uint32_t row=0;row<2;++row) {
+    I3 origin{row ? 0 : -8,0,0};
+    uint32_t h=predict::fingerprint_0(origin), k=h&1;
+    if (slots[k].y!=~0u) k^=1;
+    slots[k]={h,row};
+  }
+  uint32_t corrupt[7]={2,1,1,0,0x3f000000,0,0};
+  tick[0]=0;
+  predict::KernelContext_0 clean{&advect};
+  if (predict::crossesBarrier_0(from,diagonal,0,&end,&clean) || tick[0]) return 40;
+  auto bounded=advect;
+  bounded.lookup_0={slots,2};
+  bounded.size_0={corrupt,7};
+  bounded.status_0={corrupt,7};
+  predict::KernelContext_0 tracePredict{&bounded};
+  if (!predict::crossesBarrier_0(from,diagonal,0,&end,&tracePredict) || tick[0]!=16) return 41;
+  auto checked=globals;
+  checked.lookup_0={slots,2};
+  checked.size_0={corrupt,7};
+  correct::KernelContext_0 traceCorrect{&checked};
+  if (!correct::crossesBarrier_0(from,diagonal,0,&end,&traceCorrect) || corrupt[6]!=32) return 42;
+  // The next schedule step carries the correction's fault into the tick status.
+  t.sweep_0=4;
+  t.items_0=1;
+  tick[0]=0;
+  predict::smoke_predict(&range,nullptr,&bounded);
+  if (tick[0]!=32) return 43;
 }

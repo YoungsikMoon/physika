@@ -34,6 +34,7 @@ struct TestDevice : Device, Executor {
     allocated.device += cost(a).device;
     return std::make_unique<BlockBuffer>(a.bytes);
   }
+  uint32_t group_width(const std::string &) const override { return 1; }
   void warm_group(const std::vector<Kernel> &) override {}
   void *timeline() const override { return nullptr; }
   Value completed() const override { return done; }

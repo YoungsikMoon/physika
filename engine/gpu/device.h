@@ -29,24 +29,33 @@ struct Limits {
   std::string device, driver;
   std::string identity; // backend and adapter identifiers for local checkpoints
   bool software = false;
+  uint32_t vendor = 0; // PCI vendor ID when reported by the backend
 };
 struct Allocation {
   uint64_t bytes;
   Memory memory = Memory::device;
   uint32_t usage = VS_STORAGE;
+  bool export_fd = false;
 };
 struct Cost { uint64_t host = 0, device = 0; };
 class Buffer {
  public:
   virtual ~Buffer() = default;
+  // A successful caller owns the opaque file descriptor.
+  virtual int export_fd(uint64_t&) { return -1; }
   virtual Page view() const = 0;
   virtual void *mapped() = 0; // upload/readback only, coherent at submission/completion
 };
+// Fixed groups cooperate at a prescribed width. Independent lanes can
+// be regrouped, while strided groups keep their group count and iterate
+// using the width selected for the compiled pipeline.
+enum class Group { fixed, independent, strided };
 struct Kernel {
   std::string entry;
   core::ByteView code; // SPIR-V or metallib, borrowed until warm returns
   Extent threads;
   uint32_t bindings;
+  Group group = Group::fixed;
 };
 struct Dispatch {
   std::string entry;
@@ -54,7 +63,10 @@ struct Dispatch {
   Pages bindings; // set 0 in binding order, including any parameter buffer
 };
 struct Copy { Page src, dst; }; // equal-sized disjoint ranges
-struct Barrier {}; // all earlier compute/transfer writes visible to subsequent commands
+struct Barrier {
+  Page external{};
+  bool acquire = false;
+}; // all earlier compute/transfer writes visible to subsequent commands
 using Command = std::variant<Dispatch, Copy, Barrier>;
 struct Chunk {
   std::string kind;
@@ -82,6 +94,7 @@ class Device {
   virtual std::unique_ptr<Buffer> allocate(Allocation) = 0;
   void warm(const Kernel &kernel) { warm_group({kernel}); }
   virtual void warm_group(const std::vector<Kernel> &) = 0;
+  virtual uint32_t group_width(const std::string &entry) const = 0;
   virtual void *timeline() const = 0;
   virtual Value completed() const = 0;
   virtual void wait(Value) = 0;
@@ -98,6 +111,17 @@ struct BusyRetry {
 };
 struct Session {
   ~Session() { requested = true; }
+  // Only the serial worker starts preparation. If a thread cannot be
+  // launched, leave the request free to acquire its device synchronously.
+  template <class F> void prepare(F task) {
+    if (native || preparing.valid()) return;
+    requested = false;
+    try {
+      preparing = std::async(std::launch::async, std::move(task));
+    } catch (const std::exception &) {
+      // Resource exhaustion in speculative work must not fail a bake.
+    }
+  }
   void join();
   void finish();
   // A killed first use has no timing sample. Reduce its initial grid on

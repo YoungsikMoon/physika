@@ -1,7 +1,5 @@
 # Physika for Python and Blender
 
-Bake cloth, liquids and rigid bodies. Smoke and fire are in Preview.
-
 Use `import physika as pk` and `scene = pk.Scene()` to simulate without Blender.
 The base wheel includes Alembic export with `take.export("shot.abc")`.
 Install the USD extra with `pip install "physika[usd]"` for stage export.

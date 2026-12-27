@@ -24,7 +24,12 @@ void force_eval(uint3 tid : SV_DispatchThreadID) {
     // emits a projected point per contributing source in receiver order.
     uint mode=params[3];
     float3 total=0;
-    if (mode>=2) total=float3(result[off],result[off+1],result[off+2]);
+    if (mode==4) {
+        float scale=positions[4*count+i];
+        if (scale>0) v*=scale;
+        else mode=0; // Point receiver in a mixed batch.
+    }
+    if (mode==2 || mode==3) total=float3(result[off],result[off+1],result[off+2]);
     total=evaluateFields(params[1],p,v,total,mode,i,count,0);
     if (mode==1) return;
     result[off]=total.x; result[off+1]=total.y; result[off+2]=total.z;

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+// Colour transfer reuses the correction's traces and never marches a ray.
+#define RAY_FAULT()
 #include "trace.slang"
 // Mesh sources already require single-page scalar buffers.
 [[vk::binding(17,0)]] StructuredBuffer<float4> alternate;

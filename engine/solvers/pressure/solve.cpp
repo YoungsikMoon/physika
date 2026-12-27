@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace physika::pressure {
 namespace {
@@ -124,17 +125,28 @@ std::vector<gpu::Kernel> Solver::kernels() {
       {"pressure_coarse",
        embedded::pressure_coarse,
        {PRESSURE_LANES, 1, 1},
-       bindings_count},
+       bindings_count, gpu::Group::strided},
       {"pressure_cycle", embedded::pressure_cycle, {64, 1, 1}, bindings_count}};
 }
 void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
                    float rho) {
-  Index tiles = Index(grid.directory.keys.capacity);
+  // Validate before narrowing or computing row, edge and dispatch counts.
+  const auto &keys = grid.directory.keys;
+  if (keys.capacity > tile_limit(device.limits().binding_bytes) ||
+      (keys.capacity && (keys.stride != 12 || keys.pages.empty() ||
+                         keys.pages.front().bytes < keys.capacity * 12)) ||
+      !budget || budget > maximum)
+    throw core::Error("pressure.capacity", "Invalid pressure grid or cycle count",
+                      "Check tile storage and solve budget");
+  Index tiles = Index(keys.capacity);
   if (!tiles)
     return;
   Index fine = tiles * 512, n = fine + 96 * tiles, blocks = (n + 63) / 64;
   auto shift = page_shift(device.limits().binding_bytes);
   bool reuse = bool(cache);
+  if (reuse && cache->fine != fine)
+    throw core::Error("pressure.capacity", "Grid changed during pressure solve",
+                      "Start a new solve for a different grid");
   if (!reuse) {
     cache = std::make_shared<Cache>(Cache{
         {device, step, host_bytes, device_bytes, {}}, grid, ambient, fine});
@@ -310,7 +322,7 @@ void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
   launch({13, 0, n, 0});
   bool rooms = !unchanged || c.data->sealed;
   if (rooms)
-    launch({14, 0, n, 0});
+    launch({14, 0, n, n});
   if (reuse) {
     launch({15, 0, n, 0});
     launch({17, 0, 1, blocks});
@@ -346,7 +358,8 @@ void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
   // widest gather over the device before switching to one workgroup.
   if (tail < 12)
     launch({2, 0, width(tail), 2 * tail});
-  launch({18, 0, 64, tail});
+  // One cooperative group. Pass its physical stride in the unused base.
+  launch({18, device.group_width("pressure_coarse"), 64, tail});
   for (Index l = tail; l-- > 0;) {
     if (l >= 2 && l < 11)
       launch({3, 0, width(l), 2 * l});
@@ -359,7 +372,7 @@ void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
     launch({j ? 8u : 6u, 0, n, 0});
   }
   if (rooms)
-    launch({9, 0, n, 0});
+    launch({9, 0, n, n});
   launch({16, 0, n, 1});
   launch({17, 2, 1, blocks});
   auto end = step.chunks.size();
@@ -369,12 +382,13 @@ void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
       step.chunks.push_back(step.chunks[i]);
 
   if (rooms && grid.fields.count("incident_source"))
-    launch({19, 0, n, 0});
+    launch({19, 0, n, n});
   c.faces(1, fine, bindings, scale);
   if (reuse)
     c.repeated.assign(step.chunks.begin() + start, step.chunks.end());
 }
 gpu::Page Solver::compatible_rhs() const { return cache->bindings[24]; }
+const gpu::Pages &Solver::pages() const { return cache->bindings; }
 void Solver::measure(gpu::Page prior_status) {
   if (!cache)
     return;
@@ -405,8 +419,30 @@ Report Solver::report() const {
   return {v[4] ? std::sqrt(double(v[3]) / v[4]) : 0, v[0] / cache->grid.h,
           info[6] != 0};
 }
+void Solver::check() const {
+  if (!cache) return;
+  // Fault bits of kernels/pressure/storage.slang, in bit order.
+  static const char *const walks[] = {
+      "pressure_graph union-find label", "pressure_graph parent slot",
+      "pressure_graph child sort",       "pressure_graph aggregate child list",
+      "pressure_graph room flood",       "pressure_cycle restriction child list",
+      "pressure_coarse restriction child list", "pressure_cycle room sum"};
+  for (auto sample : cache->measurements) {
+    auto info = static_cast<const Index *>(sample.buffer->mapped()) + 5;
+    std::string failed;
+    for (unsigned bit = 0; bit < 8; ++bit)
+      if (info[10] >> bit & 1) failed += (failed.empty() ? "" : ", ") + std::string(walks[bit]);
+    if (info[10] >> 8) failed += failed.empty() ? "unknown walk" : ", unknown walk";
+    if (failed.empty() && (!info[4] || info[4] > 12 || info[0] != cache->fine))
+      failed = "pressure_graph directory";
+    if (!failed.empty())
+      throw core::Error("pressure.graph", "Pressure hierarchy walk exceeded its bound in " + failed,
+                        "Report this bake: the pressure graph is inconsistent");
+  }
+}
 bool Solver::complete() const {
   if (!cache || !cache->result) return false;
+  check();
   for (auto sample : cache->measurements) {
     auto data=sample.buffer->mapped();
     // A preceding transport rejection invalidates every later solve.

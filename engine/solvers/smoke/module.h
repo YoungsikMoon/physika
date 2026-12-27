@@ -10,6 +10,9 @@ float mixing_rate(float speed, float length, float burn, float heat);
 inline constexpr float premix = 1.2f / 15.f;
 void extend_plume(std::vector<core::Key>& seeds, const int32_t low[3], const int32_t high[3]);
 void warm_kernels(gpu::Device&, bool surfaces);
+// Throws smoke.trace naming each kernel whose bounded ray march set a
+// fault bit (16, 32, 64, 128) in the step status word.
+void ray_faults(uint32_t flags, const std::string& path);
 // Three complete MAC pages in the correction kernel.
 // Smaller bindings fit a single page because pressure limits those
 // devices to 16,384 tiles (128 MiB for the widest scalar pack).

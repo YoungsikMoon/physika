@@ -1,7 +1,9 @@
 # Simulate in Python without Blender
 
-Install with `python -m pip install physika` in a Python 3.10+ environment.
-For a local build pass the wheel path in place of `physika`. Keep its dependencies installed.
+Install with `python -m pip install "physika[usd]"` in a Python 3.10+ environment.
+The first example and all three scripts below export USD. For simulation and
+Alembic alone, install `physika` and skip the USD exports.
+For a local wheel use `python -m pip install "./path/to/wheel.whl[usd]"`. Keep its dependencies installed.
 Use `pk.help("rigid")`, `pk.help("bake")` and `pk.help("export")` in that
 interpreter. The CLI's cloth and liquid help describes Blender inputs. The base install brings NumPy and
 the engine. The USD extra adds OpenUSD's Python bindings. From this checkout,
@@ -27,7 +29,10 @@ take.export("wall.usdc")
 The [dominoes](../examples/standalone/dominoes.py), [breaking wall](../examples/standalone/wall.py)
 and [avalanche](../examples/standalone/avalanche.py) scripts each write a take
 and a stage in the current directory. Run each script in a directory with fresh
-output names. Open a stage with `usdview wall.usdc` or Blender's USD importer.
+output names. If you already baked the wall without the USD extra, install it
+and run `import physika as pk` followed by
+`pk.Take("wall.vsim").export("wall.usdc")` to reuse the take.
+Open a stage with `usdview wall.usdc` or Blender's USD importer.
 
 ## Build the scene
 
@@ -72,8 +77,6 @@ Blender hides joined glass faces at render time until the shards separate.
 For impact fracture use
 `scene.fracture(wall, mode="impact", min_size=.15)` and omit count. The wall must
 start at rest and have no joints. Give the striker velocity instead.
-
-**Smoke and fire (Preview).** Check the plume and flame motion over a short range. Fireballs can split or fade early.
 
 `scene.debris(wall)` and `scene.smoke(wall, voxel=.1)` target a fractured source or
 bodies with breakable fixed joints. A list targets several bodies. Repeating the
@@ -168,6 +171,8 @@ absolute tolerance per coordinate. When matching imported inflows, use
 the effective velocity from the importer’s translation report.
 
 ```python
+import physika as pk
+
 scene = pk.Scene(substeps=2)
 domain = scene.box("Tank", (2, 2, 2), position=(0, 0, 1))
 water = scene.box("Water", (.5, .5, .5), position=(0, 0, .5))
@@ -189,10 +194,12 @@ to the surface. Takes without phase data yield no particle layers.
 
 ## Bake cloth
 
+For existing Blender setups, see [supported modifiers and fixes](drop-in.md).
+
 Use a Metal or Vulkan GPU. Give each sheet its own triangle mesh. Pin vertices by
-zero-based index and specify world wind in metres per second. The six material
-profiles and component options (`wind_x`, `wind_y`, `wind_z`) come from the
-[Blender cloth API](cloth.md). Use either components or a three-vector.
+zero-based index and specify world wind in metres per second, as a three-vector
+or as `wind_x`, `wind_y` and `wind_z`. `pk.help("cloth")` lists the six materials.
+This is an older solver than that of the [Cloth modifier in Blender](cloth.md), and its cloth moves differently.
 
 ```python
 import physika as pk
@@ -210,8 +217,12 @@ take.export("banner.usdc")
 take.export("banner.vat")
 ```
 
-Bake sheets together in a separate scene from rigid dynamics, joints and other
-effects. Add static boxes, spheres or triangle meshes as colliders. Cloth uses
+Bake sheets together. Include dynamic rigid bodies and permanent joints
+through [attachments](constraints.md#pulling-a-rigid-body). Bake other
+effects separately. Wind also accepts frame keys or a function of seconds.
+Each interval uses the wind at its ending frame. Frame 1 is the initial
+pose, so use frame 2 for a one-step gust. Add static boxes, spheres or
+triangle meshes as colliders. Cloth uses
 scene gravity. Pins stay at their initial world coordinates by default. Checkpoint resume
 is for rigid takes. The `cloth` table stores world `P` and `v` in declaration
 order. `take.cloth_faces()` indexes that combined array. Alembic and USD keep
@@ -237,10 +248,13 @@ vertex of a separate sheet and prescribe its motion the same way.
   to the whole batch. Declare each field once. Other kinds are VORTEX, MAGNET,
   HARMONIC, DRAG and TURBULENCE. Use POINT, LINE or PLANE for `shape`, a
   nonzero direction for `axis` and SPHERE, TUBE or CONE for `falloff`.
+  On cloth, field values act per square metre of current surface. A
+  uniform Force with weight 1, zero noise and zero falloff applies `strength / fps`
+  N/m². Each triangle shares this load equally among its three vertices.
+  To keep the same Force load when changing `fps`, multiply `strength`
+  by the new frame rate divided by the old one (triple it for 240 to 720 fps).
 
-The installed-wheel test compares the example above with Blender's evaluated
-cloth and re-imported Alembic on the same device, allowing 1e-6 m per coordinate
-for float32 rounding. Use identical triangle order, frame rate and world positions
+Use identical triangle order, frame rate and world positions
 when comparing hosts.
 
 ## Apply forces
@@ -343,3 +357,5 @@ unwritable caches allow the bake to continue. Metal manages its own device
 cache. The wheel includes compiled Metal libraries. Repeat the warm-up after
 driver or engine upgrades. The bake warms the shared gas kernels. For imported
 flows or cloth, use a small representative bake of that module instead.
+
+Try [five runnable examples](constraints-in-five-examples.md). See [authored constraints](constraints.md) for animated attachments, breakable links and rest geometry.

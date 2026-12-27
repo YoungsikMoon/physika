@@ -29,6 +29,7 @@ struct Backend : Device, Executor {
   virtual void drain() noexcept = 0;
   void wait(Value) override;
   std::mutex pipeline_mutex;
+  uint32_t group_width(const std::string& entry) const override { return layouts.at(entry).threads[0]; }
   void warm_group(const std::vector<Kernel>&) override;
   Receipt run(const Chunks&, Value, Value, const std::function<bool(Progress)>&) override;
   std::vector<Timing> collect() override;
@@ -40,6 +41,7 @@ struct Backend : Device, Executor {
     Extent threads;
     uint32_t count;
     core::Hash hash;
+    Group group;
   };
   std::map<std::string, Layout> layouts;
   std::map<std::string, double> estimates;

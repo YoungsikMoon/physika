@@ -133,5 +133,7 @@ print(json.dumps(result), flush=True)
 (out / "result.json").write_text(json.dumps(result, indent=2))
 scene.frame_set(1)
 bpy.ops.wm.save_as_mainfile(filepath=path)
-# Release Bullet constraints before Blender frees the objects they reference.
-bpy.ops.rigidbody.world_remove()
+# Native bakes retain a live Bullet world. Let Blender dispose of it
+# together with its constraints when this background process exits.
+if args.engine == "physika":
+    bpy.ops.rigidbody.world_remove()

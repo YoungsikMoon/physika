@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "backend.h"
+#include "timing.h"
 #import <Metal/Metal.h>
 #include <gethostuuid.h>
 #include <sys/sysctl.h>
@@ -27,13 +28,15 @@ struct Metal : Backend {
     id<MTLCommandBuffer> active;
     MTLTimestamp cpu, gpu;
     size_t count;
-    double prefix_seconds;
+    uint64_t prefix_ns;
+    timing::Clock::time_point submitted;
   };
   std::array<Batch, in_flight> batches{};
   std::array<Value, in_flight> finished{};
   struct Pipeline {
     id<MTLComputePipelineState> state;
     MTLSize threads;
+    uint32_t groups_per_x;
   };
   std::map<std::string, Pipeline> pipelines;
   std::array<uint64_t, batch_limit> times{};
@@ -92,6 +95,30 @@ struct Metal : Backend {
     return {2, nullptr, nullptr, (__bridge void*)dev, nullptr, nullptr, 0, timeline()};
   }
   void* timeline() const override { return (__bridge void*)event; }
+  // Every command buffer reports per-encoder execution status, and every
+  // encoder is labelled with its chunk and kernel. A failed buffer names the
+  // work that faulted or never finished, so a GPU hang identifies its kernel.
+  id<MTLCommandBuffer> command_buffer() {
+    auto desc = [MTLCommandBufferDescriptor new];
+    desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    auto cb = [queue commandBufferWithDescriptor:desc];
+    if (!cb) fail("Metal command allocation failed");
+    return cb;
+  }
+  static std::string unfinished(NSError* error) {
+    NSArray* infos = error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+    std::string faulted, pending;
+    for (id<MTLCommandBufferEncoderInfo> info in infos) {
+      auto state = info.errorState;
+      if (state != MTLCommandEncoderErrorStateFaulted && state != MTLCommandEncoderErrorStatePending) continue;
+      auto& list = state == MTLCommandEncoderErrorStateFaulted ? faulted : pending;
+      list += (list.empty() ? "" : ", ") + std::string(info.label.UTF8String ?: "unlabelled");
+    }
+    std::string text;
+    if (!faulted.empty()) text += "; faulted: " + faulted;
+    if (!pending.empty()) text += "; not run: " + pending;
+    return text;
+  }
   static void check(id<MTLCommandBuffer> cb) {
     if (cb.status != MTLCommandBufferStatusError) return;
     NSError* error = cb.error;
@@ -102,7 +129,7 @@ struct Metal : Backend {
         [message containsString:@"Impacting Interactivity"])
       throw core::Error("gpu.busy", "The GPU is busy with other work.",
                         "Close other GPU apps or pause rendering, then retry the bake.", "gpu.submit");
-    fail(message.UTF8String ?: "Metal command failed", "gpu.submit", "gpu.driver");
+    fail((message.UTF8String ?: "Metal command failed") + unfinished(error), "gpu.submit", "gpu.driver");
   }
   Value completed() const override {
     for (auto& batch : batches) check(batch.active);
@@ -114,32 +141,22 @@ struct Metal : Backend {
     }
   }
   void sync(Value v) override {
-    auto& [counters, active, cpu, gpu, count, prefix_seconds] = batches[v % in_flight];
+    auto& [counters, active, cpu, gpu, count, prefix_ns, submitted] = batches[v % in_flight];
     if (active) {
       [active waitUntilCompleted];
       if (completed() < v) fail("Missing Metal signal");
-      // A split chunk owns the whole submission. Its first and last
-      // counters span CPU waits and other queues, so sum GPU intervals.
-      if (prefix_seconds > 0) {
-        times[0] = uint64_t((prefix_seconds + (active.GPUEndTime - active.GPUStartTime)) * 1e9);
-        active = nil;
-        return;
-      }
-      MTLTimestamp c, g;
-      [dev sampleTimestamps:&c gpuTimestamp:&g];
-      // Metal returns the CPU sample in nanoseconds on Apple silicon.
-      // Applying the mach_absolute_time scale again inflates all estimates.
-      if (g <= gpu || c <= cpu) fail("Invalid timestamp calibration");
-      double ns = double(c - cpu) / (g - gpu);
-      @autoreleasepool {
+      auto buffer = timing::buffer_ns(active.GPUStartTime, active.GPUEndTime, timing::wall_ns(submitted));
+      if (count == 1) {
+        // Sum split buffers without charging the waits between them.
+        times[0] = prefix_ns + buffer;
+      } else @autoreleasepool {
+        MTLTimestamp c = 0, g = 0;
+        [dev sampleTimestamps:&c gpuTimestamp:&g];
+        // The CPU sample is already in nanoseconds on Apple silicon.
+        double ns = timing::calibration(cpu, gpu, c, g);
         NSData* data = [counters resolveCounterRange:NSMakeRange(0, count * 2)];
-        if (data.length != count * 2 * sizeof(MTLCounterResultTimestamp)) fail("Missing Metal counters");
         auto t = (const MTLCounterResultTimestamp*)data.bytes;
-        for (size_t i = 0; i < count; i++) {
-          auto a = t[2 * i].timestamp, b = t[2 * i + 1].timestamp;
-          if (b < a || b == MTLCounterErrorValue) fail("Invalid Metal timestamp");
-          times[i] = uint64_t((b - a) * ns);
-        }
+        timing::metal_samples(t, data.length, ns, buffer, times.data(), count);
       }
       active = nil;
     }
@@ -157,7 +174,10 @@ struct Metal : Backend {
                                                             : MTLResourceStorageModeShared],
         a.bytes);
   }
-  void compile(const Kernel& k, core::Hash) override {
+  uint32_t group_width(const std::string& entry) const override {
+    return uint32_t(pipelines.at(entry).threads.width);
+  }
+  void compile(const Kernel& k, core::Hash hash) override {
     @autoreleasepool {
       auto data = dispatch_data_create(k.code.data, k.code.size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
       NSError* err = nil;
@@ -165,27 +185,85 @@ struct Metal : Backend {
       if (!lib) fail(err.localizedDescription.UTF8String, k.entry);
       auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:k.entry.c_str()]];
       if (!fn) fail("Missing Metal entry", k.entry);
-      auto p = [dev newComputePipelineStateWithFunction:fn error:&err];
+      // A single immutable file per pipeline allows concurrent Blender
+      // processes to publish independently. Metal ships with the OS driver.
+      auto fm = NSFileManager.defaultManager;
+      NSURL* root = [fm URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+      auto adapter = caps.identity + "/" + caps.device;
+      auto key = core::hex(core::hash({adapter.data(), adapter.size()}));
+      NSString* folder = [NSString stringWithFormat:@"physika/metal/%s-%s",
+                          key.c_str(), caps.driver.c_str()];
+      NSURL* dir = [root URLByAppendingPathComponent:folder isDirectory:YES];
+      NSString* name = [NSString stringWithFormat:@"%s-%s.bin", k.entry.c_str(), core::hex(hash).c_str()];
+      NSURL* path = [dir URLByAppendingPathComponent:name];
+      auto desc = [MTLComputePipelineDescriptor new];
+      desc.computeFunction = fn;
+      auto source = [MTLBinaryArchiveDescriptor new];
+      id<MTLBinaryArchive> archive = nil;
+      if (path && [fm fileExistsAtPath:path.path]) {
+        source.url = path;
+        archive = [dev newBinaryArchiveWithDescriptor:source error:nil];
+        if (archive) desc.binaryArchives = @[archive];
+      }
+      auto p = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
+                                               reflection:nil error:&err];
+      if (p && !archive && dir &&
+          [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        source.url = nil;
+        archive = [dev newBinaryArchiveWithDescriptor:source error:nil];
+        NSURL* temp = [dir URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        if ([archive addComputePipelineFunctionsWithDescriptor:desc error:nil] &&
+            [archive serializeToURL:temp error:nil]) {
+          rename(temp.fileSystemRepresentation, path.fileSystemRepresentation);
+        }
+        [fm removeItemAtURL:temp error:nil];
+      }
       if (!p) fail(err.localizedDescription.UTF8String, k.entry);
       auto t = size(k.threads), m = dev.maxThreadsPerThreadgroup;
-      if (t.width > m.width || t.height > m.height || t.depth > m.depth ||
-          t.width * t.height * t.depth > p.maxTotalThreadsPerThreadgroup)
+      // Validation and register pressure can lower the limit per pipeline.
+      // Halve independent groups exactly so no invocation is added or lost.
+      auto limit = p.maxTotalThreadsPerThreadgroup;
+      if (t.height > m.height || t.depth > m.depth || !limit)
         fail("Invalid threadgroup", k.entry);
+      auto width = std::min(m.width, limit / t.height / t.depth);
+      while (t.width > width) {
+        if (k.group == Group::fixed || t.width % 2) fail("Invalid threadgroup", k.entry);
+        t.width /= 2;
+      }
+      auto scale = k.group == Group::independent ? k.threads[0] / uint32_t(t.width) : 1u;
       std::lock_guard lock(pipeline_mutex);
-      pipelines.emplace(k.entry, Pipeline{p, t});
+      pipelines.emplace(k.entry, Pipeline{p, t, scale});
     }
   }
+  // "smoke.emit smoke_emit" or "pressure.cycle pressure_cycle x255", plus the
+  // first threadgroup of a split dispatch.
+  static NSString* label(const Chunk& chunk, size_t first, size_t last, size_t base) {
+    std::string text = chunk.kind, entry;
+    size_t count = 0;
+    for (size_t k = first; k <= last && k < chunk.commands.size(); ++k)
+      if (auto d = std::get_if<Dispatch>(&chunk.commands[k])) {
+        if (!count++) entry = d->entry;
+      } else if (std::holds_alternative<Copy>(chunk.commands[k]) && entry.empty()) {
+        entry = "copy";
+      }
+    if (!entry.empty()) text += " " + entry;
+    if (count > 1) text += " x" + std::to_string(count);
+    if (base) text += " from group " + std::to_string(base);
+    return [NSString stringWithUTF8String:text.c_str()];
+  }
+  // About a quarter million threads: a few milliseconds of simple work.
+  static constexpr size_t cold_groups = 4096;
   void submit(const Chunk* chunks, size_t n, Value, Value host_wait, Value signal) override {
     @autoreleasepool {
       auto& batch = batches[signal % in_flight];
-      auto cb = [queue commandBuffer];
-      if (!cb) fail("Metal command allocation failed");
+      auto cb = command_buffer();
       // All engine signals originate on this serial, tracked queue. A
       // self-wait could strand the successor if its predecessor fails.
       // Only the external host can be a different producer.
       if (host_wait) [cb encodeWaitForEvent:host value:host_wait];
-      batch.prefix_seconds = 0;
-      [dev sampleTimestamps:&batch.cpu gpuTimestamp:&batch.gpu];
+      batch.prefix_ns = 0;
+      batch.cpu = batch.gpu = 0;
+      if (n > 1) [dev sampleTimestamps:&batch.cpu gpuTimestamp:&batch.gpu];
       for (size_t i = 0; i < n; i++) {
         auto& commands = chunks[i].commands;
         // Serial compute dispatches see prior writes. Only transfers and
@@ -198,14 +276,23 @@ struct Metal : Backend {
         // for each prefix so a failed write cannot signal the final fence.
         size_t limit = end;
         double fraction = 1;
+        bool cold = false;
         if (n == 1) {
           double ns = predicted_ns(chunks[i]) / budget_scale;
           size_t work = std::count_if(commands.begin(), commands.end(), [](const Command& c) {
             return !std::holds_alternative<Barrier>(c);
           });
           if (ns < 0) {
+            // A first use has no measured rate. A dispatch wider than
+            // cold_groups threadgroups runs in slices, each in its own
+            // buffer, so unmeasured work cannot hold the GPU while it
+            // calibrates. Smaller first uses keep the usual packing.
             fraction = budget_scale;
-            limit = fraction < 1 ? 1 : 64;
+            cold = std::any_of(commands.begin(), commands.end(), [](const Command& c) {
+              auto d = std::get_if<Dispatch>(&c);
+              return d && *std::max_element(d->groups.begin(), d->groups.end()) > cold_groups;
+            });
+            limit = fraction < 1 || cold ? 1 : 64;
           } else if (work && ns > budget_ns) {
             double fit = work * budget_ns / ns;
             limit = std::max<size_t>(1, fit);
@@ -219,18 +306,18 @@ struct Metal : Backend {
             continue;
           }
           if (!left) {
+            auto start_time = timing::Clock::now();
             [cb commit];
             [cb waitUntilCompleted];
             check(cb);
-            batch.prefix_seconds += cb.GPUEndTime - cb.GPUStartTime;
-            cb = [queue commandBuffer];
-            if (!cb) fail("Metal command allocation failed");
+            batch.prefix_ns += timing::buffer_ns(cb.GPUStartTime, cb.GPUEndTime, timing::wall_ns(start_time));
+            cb = command_buffer();
             left = limit;
           }
           --left;
           auto start = j;
           auto attach = [&](auto a) {
-            if (start == first || j + 1 == end) {
+            if (n > 1 && (start == first || j + 1 == end)) {
               a.sampleBuffer = batch.counters;
               a.startOfEncoderSampleIndex = start == first ? 2 * i : MTLCounterDontSample;
               a.endOfEncoderSampleIndex = j + 1 == end ? 2 * i + 1 : MTLCounterDontSample;
@@ -249,6 +336,7 @@ struct Metal : Backend {
             attach(desc.sampleBufferAttachments[0]);
             auto enc = [cb computeCommandEncoderWithDescriptor:desc];
             if (!enc) fail("Metal compute encoder unavailable");
+            enc.label = label(chunks[i], start, j, base);
             const Dispatch* previous = nullptr;
             for (size_t k = start; k <= j; ++k) {
               auto d = std::get_if<Dispatch>(&commands[k]);
@@ -268,18 +356,21 @@ struct Metal : Backend {
               // Below one dispatch per budget the encoder holds just
               // this command. Continue at the next whole threadgroup.
               auto groups = d->groups;
-              if (fraction < 1) {
-                auto axis = std::max_element(groups.begin(), groups.end()) - groups.begin();
-                size_t total = groups[axis];
-                groups[axis] = std::min(total - base, std::max<size_t>(1, total * fraction));
+              auto axis = std::max_element(groups.begin(), groups.end()) - groups.begin();
+              size_t total = groups[axis];
+              size_t slice = fraction < 1 ? std::max<size_t>(1, total * fraction) : total;
+              if (cold) slice = std::min(slice, cold_groups);
+              if (slice < total) {
+                groups[axis] = std::min(total - base, slice);
                 Extent origin{};
                 origin[axis] = uint32_t(base);
                 [enc setStageInRegion:MTLRegionMake3D(
-                    origin[0] * p.threads.width, origin[1] * p.threads.height, origin[2] * p.threads.depth,
-                    groups[0] * p.threads.width, groups[1] * p.threads.height, groups[2] * p.threads.depth)];
+                    origin[0] * p.groups_per_x * p.threads.width, origin[1] * p.threads.height, origin[2] * p.threads.depth,
+                    groups[0] * p.groups_per_x * p.threads.width, groups[1] * p.threads.height, groups[2] * p.threads.depth)];
                 base += groups[axis];
                 if (base == total) base = 0;
               }
+              groups[0] *= p.groups_per_x;
               [enc dispatchThreadgroups:size(groups) threadsPerThreadgroup:p.threads];
               previous = d;
             }
@@ -289,6 +380,7 @@ struct Metal : Backend {
             attach(desc.sampleBufferAttachments[0]);
             auto enc = [cb blitCommandEncoderWithDescriptor:desc];
             if (!enc) fail("Metal blit encoder unavailable");
+            enc.label = label(chunks[i], start, j, 0);
             if (x)
               [enc copyFromBuffer:native(x->src)
                        sourceOffset:x->src.offset
@@ -315,6 +407,7 @@ struct Metal : Backend {
       }];
       batch.count = n;
       batch.active = cb;
+      batch.submitted = timing::Clock::now();
       [cb commit];
     }
   }

@@ -20,6 +20,7 @@ uint2 sourceRuns(int3 tile) {
     }
     return uint2(0);
 }
+#define OUTLET_FAULT() RAY_FAULT_OR(faults[0],rayFaultEmit)
 #include "outlet.slang"
 [[vk::binding(25,0)]] RWStructuredBuffer<float> mixed;
 [[vk::binding(26,0)]] StructuredBuffer<float> heating;
@@ -29,12 +30,18 @@ uint2 sourceRuns(int3 tile) {
 #ifndef PHYSIKA_CPP
 #include "combustion.slang"
 #endif
+// The sign of a density, which is never negative, marks a cell with work left.
+static const uint unfinished=0x80000000;
 [shader("compute")]
 [numthreads(64,1,1)]
 void smoke_emit(uint3 tid:SV_DispatchThreadID) {
     Params c=parameters[0];
     if(tid.x>=c.items) return;
     uint i=tid.x+c.base;
+    if(c.emitPass>0) {
+        i=bins[c.emitRows+i/512]*512+i%512;
+        if((asuint(scalars[i].x)&unfinished)==0) return;
+    }
     int3 x=key(keys,i/512)+local(i);
     // Evaluate the union of outflows after all inlets. A later source
     // must not turn a sink cell into a donor, even for one sweep.
@@ -89,33 +96,71 @@ void smoke_emit(uint3 tid:SV_DispatchThreadID) {
         gas.y=sign(gas.y)*magnitude;
     }
     float afterFade=gas.y;
+    // No thread does more than emitCost of work in one dispatch. Without
+    // combustion the walk changes only density and velocity; everything above
+    // is a pure function of the inputs. A cell with work left carries them
+    // to the next pass through its own output, with the place it has reached.
+    // The 64 cells of a threadgroup keep one place: each counts the sources
+    // that reach their common layer. In slices of the tile's list every group
+    // would wait for the one that marches to all of a slice, and cells with
+    // places of their own would no longer march side by side.
+    uint done=0;
+    if(c.emitPass>0) {
+        float4 carried=scalars[i], place=deltaV[i];
+        d=asfloat(asuint(carried.x)&~unfinished);
+        v=carried.yzw;
+        done=uint(place.x)+65536*uint(place.y);
+    }
     // Do not seed trapped dust inside closed solids. A covered donor
     // would otherwise paint a stationary trail behind a moving fracture.
     uint2 runs=0;
     if(c.sources>0 && aperture>0) runs=sourceRuns(key(keys,i/512));
-    for(uint run=runs.x;run<runs.y;run+=2) {
+    uint passed=0, cost=0;
+    bool left=false;
+    float3 layer=float3(key(keys,i/512)+local(i/64*64));
+    for(uint run=runs.x;run<runs.y && !left;run+=2) {
       uint first=max(c.first_source,bins[run]);
       uint last=min(c.first_source+c.sources,bins[run+1]);
-      for(uint j=first;j<last;++j) {
+      if(last<=first) continue;
+      uint skip=min(max(done,passed)-passed,last-first);
+      for(uint j=first+skip;j<last;++j) {
+        if(c.burn<=0 && cost>=emitCost) {
+            done=passed+(j-first);
+            left=true;
+            break;
+        }
+        ++cost;
         uint u=j*14;
 
         float3 origin=float3(source[u],source[u+1],source[u+2]);
         float3 delta=p-origin;
-        float3 incident=float3(source[u+10],source[u+11],source[u+12]);
-        if(!incidentSide(x,incident,origin,c.h)) continue;
         float fraction=1;
+        float3 middle=origin;
         float3 wind=float3(source[u+4],source[u+5],source[u+6]);
         if(source[u+9]>0) {
             float begin=source[u+7], end=source[u+9];
             float l=max(c.begin,begin), r=min(c.end,end);
             if(r<=l) continue;
+            // Not through a variable of its own: the Metal compiler fuses a
+            // product into the sum it stands in, and then delta rounds otherwise.
             delta-=wind*((.5*(l+r)-begin)/(end-begin));
+            middle+=wind*((.5*(l+r)-begin)/(end-begin));
             fraction=(r-l)/(end-begin);
             wind*=(c.end-c.begin)/((end-begin)*c.dt);
         } else if(source[u+7]<c.begin) continue;
         float r2=dot(delta,delta)/(c.h*c.h);
         float sigma=c.burn>0 ? c.outletSigma : 1.;
+        if(c.burn<=0) {
+            // The same numbers in all 64 threads, and with a margin no nearer
+            // than the test of the cell itself.
+            float3 gap=middle/c.h-layer;
+            gap-=clamp(gap,float3(0.),float3(7,7,0));
+            if(dot(gap,gap)>16.5) continue;
+            cost+=emitNear-1;
+        }
         if(r2>(c.burn>0 ? max(16.,36*sigma*sigma) : 16.)) continue;
+        float3 incident=float3(source[u+10],source[u+11],source[u+12]);
+        if(!incidentSide(x,incident,origin,c.h)) continue;
         if((c.burn==0 || c.obstacles>0) && occluded(x,-delta/c.h,any(incident!=0))) continue;
         // A point inlet prescribes flow. Open area determines the face
         // speed through projection, not a second reduction in fuel supply.
@@ -157,6 +202,12 @@ void smoke_emit(uint3 tid:SV_DispatchThreadID) {
             d+=mass;
         }
       }
+      passed+=last-first;
+    }
+    if(left) {
+        scalars[i]=float4(asfloat(asuint(d)|unfinished),v);
+        deltaV[i]=float4(done&65535,done>>16,0,0);
+        return;
     }
     // In a supplied mixture, include any pilot warming along with
     // prescribed heating. Either can reopen the warm gate in combust().
@@ -196,3 +247,5 @@ void smoke_emit(uint3 tid:SV_DispatchThreadID) {
     scalars[i]=parcel;
     deltaV[i]=impulse;
 }
+// Declared last to keep the earlier binding order of C++ test parameters.
+[[vk::binding(30,0)]] RWStructuredBuffer<uint> faults;

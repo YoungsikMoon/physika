@@ -24,13 +24,35 @@ def inspect_take(path):
     if "cloth" in report["schemas"]:
         manifest = json.loads((Path(path) / "manifest.json").read_bytes())
         if "cloth" in manifest:
-            report.update(modules=["cloth"], intent=manifest["cloth"])
+            report.update(modules=["cloth"], intent=manifest["cloth"],
+                          warnings=[w for tick in report["ticks"] for w in tick["warnings"]])
     return report
 
 
 class Take(Reader):
+    @cached_property
+    def warnings(self):
+        """Messages on published samples, including their one-based frame numbers."""
+        return [w for k in self.ticks() for w in self.index(k)["warnings"]]
+
     def inspect(self):
         return inspect_take(self.path)
+
+    def constraint_events(self, tick):
+        """First transitions through tick, ordered by time then declaration ID."""
+        if "constraints" not in self.manifest:
+            return []
+        columns = {key: self.array(tick, "constraints", key, dtype)
+                   for key, dtype in (("cause", "<u4"), ("tick", "<i8"), ("fraction", "<f4"),
+                                      ("load", "<f4"), ("strain", "<f4"),
+                                      ("substep", "<u4"), ("steps", "<u4"))}
+        events = []
+        for i, cause in enumerate(columns["cause"]):
+            if cause:
+                event = {k: v[i].item() for k, v in columns.items()}
+                event.update(id=i, cause=("active", "release", "force", "strain")[cause])
+                events.append(event)
+        return sorted(events, key=lambda e: (e["tick"], e["fraction"], e["id"]))
 
     def poses(self, tick):
         """Map visible piece IDs to (XYZ position, XYZW quaternion)."""
@@ -71,8 +93,21 @@ class Take(Reader):
     def array(self, tick, table, name, dtype="<f4", width=1):
         import numpy as np
 
-        values = np.frombuffer(self.column(tick, table, name), dtype)
+        if name == "P" and table in ("cloth", "anchors") and "cloth_origin" in self.manifest:
+            values = self._world_points(tick, table).astype(dtype, copy=False).ravel()
+        else:
+            values = np.frombuffer(self.column(tick, table, name), dtype)
         return values.reshape(-1, width) if width > 1 else values
+
+    def _world_points(self, tick, table):
+        # Surfaces retain the double precision translation. Only array()
+        # converts back to the requested column dtype.
+        import numpy as np
+
+        points = np.frombuffer(self.column(tick, table, "P"), "<f4").reshape(-1, 3)
+        if "cloth_origin" in self.manifest:
+            points = points + self.manifest["cloth_origin"]
+        return points
 
     def meshes(self):
         import numpy as np
@@ -113,6 +148,34 @@ class Take(Reader):
 
     def cloth_faces(self):
         return self._cloth_faces
+
+    def export_tear(self, path, sheet=0):
+        """Write discrete mesh samples for Blender without retaining all ticks in RAM."""
+        from .tearing import write_samples
+        origin = self.manifest.get("cloth_origin", (0., 0., 0.))
+
+        def samples():
+            for tick in self.ticks():
+                points, faces = self.cloth_surface(tick, sheet)
+                yield (points-origin).astype("<f4"), faces
+
+        write_samples(path, samples(), origin)
+
+    def cloth_surface(self, tick, sheet=0):
+        """World points and local triangle indices after all breaks through tick."""
+        from .tearing import surface
+
+        records = self.manifest["cloth"]
+        if not 0 <= sheet < len(records):
+            raise IndexError("Choose a cloth sheet in declaration order")
+        row = records[sheet]
+        v = sum(r["vertices"] for r in records[:sheet])
+        f = sum(r["triangles"] for r in records[:sheet])
+        points = self._world_points(tick, "cloth")[v:v+row["vertices"]]
+        faces = self.cloth_faces()[f:f+row["triangles"]] - v
+        if "tear_welds" not in row:
+            return points, faces
+        return surface(points, faces, row["tear_welds"], self.array(tick, "constraints", "cause", "<u4"))
 
     @cached_property
     def liquids(self):
@@ -165,7 +228,7 @@ class Take(Reader):
             points, faces, *_ = surface(np.column_stack((xyz, weight)), row["voxel"], bounds=row.get("bounds"), solids=solids)
             yield row["name"], points, faces
         if "cloth" in self.manifest:
-            points = self.array(tick, "cloth", "P", width=3)
+            points = self._world_points(tick, "cloth")
             faces = self.cloth_faces()
             v = f = 0
             for sheet in self.manifest["cloth"]:
@@ -173,6 +236,20 @@ class Take(Reader):
                 yield sheet["name"], points[v:v+nv], faces[f:f+nf] - v
                 v += nv
                 f += nf
+            if self.manifest.get("anchors"):
+                from .scene import Scene, rotate
+                positions = self._world_points(tick, "anchors")
+                rotations = self.array(tick, "anchors", "orient", width=4)
+                shapes = Scene()
+                for i, body in enumerate(self.manifest["anchors"]):
+                    name = body["name"]
+                    if "vertices" in body:
+                        yield name, positions[i] + rotate(rotations[i], np.array(body["vertices"])), np.array(body["faces"])
+                        continue
+                    size = body["size"]
+                    obj = (shapes.box(name, size=2*np.asarray(size)) if body["kind"] == "BOX"
+                           else shapes.sphere(name, radius=size[0]))
+                    yield name, positions[i] + rotate(rotations[i], obj.vertices), obj.faces
 
     def frames(self):
         """Stream births, visible transforms and live chips including settled chips."""

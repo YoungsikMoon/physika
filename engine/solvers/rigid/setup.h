@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #pragma once
 #include "core/contact.h"
+#include "core/asset.h"
 #include "solvers/fracture/impact.h"
 #include "world/program.h"
 #include <algorithm>
@@ -75,6 +76,10 @@ struct PieceSetup {
   bool sampled = false;
   std::unique_ptr<std::vector<PieceSetup>> children;
 };
+namespace world {
+void load_collision(PieceSetup &, const core::Assets &, core::Hash);
+}
+
 struct LinkSetup {
   std::string type;
   uint32_t a, b;

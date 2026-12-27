@@ -54,6 +54,7 @@ struct DeviceContext {
   uint32_t swept_tiles = 0;
   std::function<void(const std::string&, uint32_t)> reserve_grid;
   bool sample = false;
+  float wall_travel = 0; // collider cells per tick
 };
 struct Context {
   const Intent &intent;
