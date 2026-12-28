@@ -51,8 +51,8 @@ import numpy as np
 
 from . import cloth_fields, supported
 from .cloth_springs import internal_springs
-from .dynamics import frame_position
-from .export import animated, before_modifier
+from .dynamics import frame_position, go_to
+from .export import animated, before_modifier, own_cache
 
 BREAK = 'physika_tear_strength' # attribute of an edge that is sharp or sewn, N/m. The others are those of Soft Body
 HARD = 1e4 # N/m, a strut without a stiffness: 1 N pulls it a tenth of a millimetre longer
@@ -80,6 +80,7 @@ def dress(obj, material, pins):
     s.compression_stiffness, s.compression_damping, s.shear_damping = s.tension_stiffness, s.tension_damping, s.tension_damping
     if pins is not None:
         s.vertex_group_mass = pins
+    fitted(obj)
     return dict(ok=True, object=obj.name, modifier=mod.name, material=material, pins=s.vertex_group_mass or None)
 
 
@@ -279,13 +280,20 @@ def cuts(obj):
     return next((m for m in obj.modifiers if own and m.type == 'SUBSURF' and m.persistent_uid == own), None)
 
 
+def finer(obj):
+    """How often the mesh is cut in front of the cloth, or will be as soon as there is one."""
+    by = cuts(obj)
+    return (by.levels if by.show_viewport else 0) if by else obj.physika_cloth.cut_later
+
+
 def cut(obj, times):
     """Cut the mesh finer in front of the cloth, every edge in half so many times. The shape stays the same."""
     mod, by = modifier(obj), cuts(obj)
+    obj.physika_cloth.cut_later = 0 if mod or by else times
     if by and not times:
         obj.modifiers.remove(by)
         obj.physika_cloth.cut_by = 0
-    elif mod and times:
+    elif times and (mod or by):
         if by is None:
             by = obj.modifiers.new('Finer Cloth', 'SUBSURF')
             by.subdivision_type, by.uv_smooth, by.boundary_smooth = 'SIMPLE', 'NONE', 'PRESERVE_CORNERS'
@@ -384,23 +392,34 @@ def tears(obj):
 
 def tear(obj):
     """Let the cloth tear along its sharp edges, or no longer, as its Tear Strength says."""
-    mod, own, (split, weld) = modifier(obj), obj.physika_cloth, tears(obj)
+    mod, own, (split, weld), at = modifier(obj), obj.physika_cloth, tears(obj), obj.modifiers.find
     if own.tear and mod:
         if split is None:
             split = obj.modifiers.new('Tear', 'EDGE_SPLIT')
             split.use_edge_angle, split.use_edge_sharp = False, True
-            obj.modifiers.move(len(obj.modifiers) - 1, obj.modifiers.find(mod.name))
             own.split_by = split.persistent_uid
+        if at(split.name) > at(mod.name):
+            obj.modifiers.move(at(split.name), at(mod.name))
         if weld is None: # rims that are open are twice a twentieth of the fabric's thickness apart, or more
             weld = obj.modifiers.new('Tear, still whole', 'WELD')
             weld.merge_threshold = 1e-5 / (bpy.context.scene.unit_settings.scale_length or 1)
-            obj.modifiers.move(len(obj.modifiers) - 1, obj.modifiers.find(mod.name) + 1)
             own.weld_by = weld.persistent_uid
+            obj.modifiers.move(at(weld.name), at(mod.name) + 1)
+        elif at(weld.name) < at(mod.name): # the Cloth modifier is a new one, and those that were there come first
+            obj.modifiers.move(at(weld.name), at(mod.name))
     else:
         for m in split, weld:
             if m:
                 obj.modifiers.remove(m)
         own.split_by = own.weld_by = 0
+
+
+def fitted(obj):
+    """The modifiers that Finer Cloth and Tear Strength ask for are there and in their places, whatever was set or added first."""
+    if modifier(obj) and obj.is_editable and not obj.override_library: # an override has them from its own file, and can put none between those
+        if later := obj.physika_cloth.cut_later:
+            cut(obj, later)
+        tear(obj)
 
 
 # A smoothed point goes to (a + 4 p + b) / 6 along each direction of the mesh. Where cloth lies around an edge of 90 degrees that is
@@ -940,7 +959,7 @@ class Read:
     def __init__(self, context, objs, place=None, live=False):
         self.place = place # where the numbers of the solver start, near the cloth
         self.live = live   # the user watches: the cloth stays in sight and the timeline is theirs
-        self.scene, self.context = context.scene, context
+        self.scene, self.layer = context.scene, context.view_layer.name
         self.saved, self.copies, self.meshes, self.changes, self.parts, self.shapes = frame_position(self.scene), [], [], [], [], None
         self.even()
         self.fps = self.scene.render.fps / self.scene.render.fps_base
@@ -1054,14 +1073,21 @@ class Read:
     def local(self, x):
         return (x - self.place) * self.metres
 
+    def evaluated(self):
+        """Blender's graph of the scene that this has begun with, whichever one a window shows meanwhile."""
+        if not (layer := self.scene.view_layers.get(self.layer)):
+            raise Refused('What was baked is gone.')
+        with bpy.context.temp_override(scene=self.scene, view_layer=layer):
+            return bpy.context.evaluated_depsgraph_get()
+
     def frame(self, frame):
         """The library's scene and the motion up to this frame. The same scene object as before if it hasn't changed."""
-        self.scene.frame_set(frame)
+        go_to(self.scene, frame)
         return self.look(frame)
 
     def look(self, frame):
         """The same for the frame that the scene is at."""
-        self.graph = graph = self.context.evaluated_depsgraph_get()
+        self.graph = graph = self.evaluated()
         was = self.shapes or [None] * (len(self.parts) + len(self.bodies))
         sheets = [self.points(p.sheet, graph, k, p.about if p.key is None or p.changing else None) for p, k in zip(self.parts, was)]
         solid = [self.points(o, graph, k, False, by) for (_, o, by), k in zip(self.bodies, was[len(sheets):])]
@@ -1208,7 +1234,7 @@ class Read:
             self.scene.pop(ASIDE, None)
         if not self.live:
             with contextlib.suppress(ReferenceError):
-                self.scene.frame_set(self.saved[0], subframe=self.saved[1])
+                go_to(self.scene, self.saved[0], subframe=self.saved[1])
 
     def enter(self):
         """Go on after leave()."""
@@ -2205,7 +2231,8 @@ def on_disk(obj, cache, files):
             cache.use_disk_cache = True
         name = cache.name or obj.name.encode().hex().upper()
         for f, to in files.items():
-            if there := next(folder.glob(f'{name}_{f:06d}_*.bphys'), None):
+            # Unnamed caches on the same object differ only in the last number.
+            if (there := folder / f'{name}_{f:06d}_{max(0, cache.index):02d}.bphys').is_file():
                 shutil.copyfile(there, to)
             else:
                 raise Refused(f"Frame {f} of the bake can't be read from {folder}. Bake from the start.")
@@ -2221,6 +2248,7 @@ def on_disk(obj, cache, files):
 OURS = 'physika:'
 
 
+TEMP_CACHE = 'physika', 0 # how Blender finds the frames in a take or a waiting folder
 WAITS = re.compile(r'physika-(cloth|hair)-[^/\\]+-\d+-\d+[/\\]?$') # the folder of a bake that waits, see Playback.wait
 
 
@@ -2230,7 +2258,32 @@ def waiting(cache):
         with contextlib.suppress(OSError, ValueError):
             some = json.loads((Path(bpy.path.abspath(cache.filepath)) / 'bake').read_text())
             some['own'][3:] = cache.frame_start, cache.frame_end # the user may have set others since, for the next bake
+            known = cache.id_data.physika_cloth.bakes.get(some['mark'].split(':')[1])
+            if known and known.wish:
+                some['own'][:2] = json.loads(known.wish)
             return some
+
+
+def temporary(cache, own):
+    """Keep a rename for when the frames leave our files. Never redirect a Disk Cache to another bake's files."""
+    if not cache.use_external or (cache.name, cache.index) == TEMP_CACHE:
+        return own
+    name, index, disk, *span = own
+    if not disk:
+        if cache.name != TEMP_CACHE[0]:
+            name = cache.name
+        if cache.index != TEMP_CACHE[1]:
+            index = cache.index
+    cache.name, cache.index = TEMP_CACHE
+    cache.filepath = cache.filepath # ask Blender to read the files again under their original name
+    cache.frame_start, cache.frame_end = span
+    return name, index, disk, *span
+
+
+def wishes(cache):
+    """A rename before the first save belongs to this bake, including through undo."""
+    if cache.use_external and (cache.name, cache.index) != TEMP_CACHE and (some := waiting(cache)) and (known := note(cache)):
+        known.wish = json.dumps(temporary(cache, some['own'])[:2])
 
 
 def mark(cache):
@@ -2372,7 +2425,9 @@ def release(obj):
         if not c.is_baked and (some := waiting(c)):
             blank(obj, c, some['own'])
             c.filepath = some['mark'] # as Blender leaves it with other bakes
-        if not c.is_baked and (known := note(c)):
+        if c.is_baked:
+            wishes(c)
+        elif known := note(c):
             shorter(c, known)
 
 
@@ -2447,8 +2502,8 @@ def respring():
                 if keeps:
                     at = frame_position(scene)
                     bpy.context.view_layer.update() # only now it calls them outdated
-                    scene.frame_set(c.frame_start) # and here no longer
-                    scene.frame_set(at[0], subframe=at[1])
+                    go_to(scene, c.frame_start) # and here no longer
+                    go_to(scene, at[0], subframe=at[1])
                     bpy.ops.ptcache.free_bake()
     finally:
         busy = was
@@ -2478,11 +2533,12 @@ def linked(file, to):
 
 def blank(obj, cache, own):
     """An external cache that is the modifier's own again, and empty."""
-    cache.use_external = False
+    own_cache(cache) # detach before restoring a name, or Blender renames files in the project's cache folder
     cache.filepath = ''
     cache.name, cache.index, disk, cache.frame_start, cache.frame_end = own
     free(obj, cache)
-    cache.use_disk_cache = disk
+    if disk:
+        cache.use_disk_cache = True
 
 
 class Playback:
@@ -2552,11 +2608,12 @@ class Playback:
             c = self.cache
             self.own, self.mark = (c.name, c.index, c.use_disk_cache, c.frame_start, c.frame_end), mark(c)
             at = frame_position(self.scene)
-            self.scene.frame_set(c.frame_start) # or Blender calls its cache outdated
-            c.use_external, c.name, c.index = True, 'physika', 0
+            go_to(self.scene, c.frame_start) # or Blender calls its cache outdated
+            c.use_external = True
+            c.name, c.index = TEMP_CACHE
             self.again(take)
             self.layer.update()
-            self.scene.frame_set(at[0], subframe=at[1])
+            go_to(self.scene, at[0], subframe=at[1])
         elif self.away:
             return
         elif take is not self.of or take.done > self.shows:
@@ -2569,6 +2626,7 @@ class Playback:
         It takes the cache's frames from the files that it finds, and frame 0 for none. They have to be the user's again before that, as
         then it makes the list of marks for the timeline, which draws all frames of the cache and would read on behind a shorter list."""
         c = self.cache
+        self.own = temporary(c, self.own)
         c.filepath = str(take.place_of(self.sheet)) + os.sep
         c.frame_start, c.frame_end = self.own[3:]
         self.shows, self.of = take.done, take
@@ -2587,7 +2645,7 @@ class Playback:
             else:
                 self.leave()
                 self.free()
-                self.scene.frame_set(self.cache.frame_start)
+                go_to(self.scene, self.cache.frame_start)
         self.back()
         self.show(take)
 
@@ -2595,13 +2653,14 @@ class Playback:
         """What is done of the take is the bake from now on, or only what is in the cache."""
         at = frame_position(self.scene)
         self.arrive(take)
+        self.own = temporary(self.cache, self.own)
         if bpy.data.filepath:
             self.move(self.own, name_of(take, self.sheet) if bake else self.mark)
         elif bake:
             self.wait(take)
         else:
             self.empty()
-        self.scene.frame_set(at[0], subframe=at[1])
+        go_to(self.scene, at[0], subframe=at[1])
         self.shows = None
         if bake:
             self.obj.physika_cloth.baked = True
@@ -2627,6 +2686,7 @@ class Playback:
         bakes = obj.physika_cloth.bakes
         known = bakes.get(name) or bakes.add()
         known.name, known.since, known.strange, known.holder, known.called = name, '', False, holder(obj), ''
+        known.wish = ''
         known.against, known.inexact, known.goes_on, known.kept = against, ' '.join(map(str, take.doubts() or ())), '', ''
         known.caught = stuck(take.still) if take.still else ''
         forget_old(obj)
@@ -2658,13 +2718,13 @@ class Playback:
         """The file has a name now."""
         at, some = frame_position(self.scene), waiting(self.cache)
         self.move(some['own'], some['mark'])
-        self.scene.frame_set(at[0], subframe=at[1])
+        go_to(self.scene, at[0], subframe=at[1])
 
     def move(self, own, name):
         """The frames of a folder into the file, or into its cache folder."""
         c = self.cache
         named, index, disk, *span = own
-        self.scene.frame_set(c.frame_start)
+        go_to(self.scene, c.frame_start)
         c.use_disk_cache = False
         c.use_external = False
         self.layer.update()
@@ -2952,6 +3012,7 @@ class Job:
         try:
             for o in self.objs:
                 if o.is_editable and modifier(o):
+                    fitted(o)
                     as_computed(o, computed(o))
             self.playbacks = [Playback(context, o, i) for i, o in enumerate(self.objs)]
         except BaseException:
@@ -3101,8 +3162,8 @@ class Job:
             scene = self.playbacks[0].scene
             at, busy = frame_position(scene), True
             try:
-                scene.frame_set(self.take.first)
-                scene.frame_set(at[0], subframe=at[1])
+                go_to(scene, self.take.first)
+                go_to(scene, at[0], subframe=at[1])
             finally:
                 busy = False
 
@@ -3268,7 +3329,7 @@ class Live:
 
     def scene_at(self, context, frame):
         if context.scene.frame_current != frame:
-            context.scene.frame_set(frame)
+            go_to(context.scene, frame)
 
     def frame(self, context, frame):
         if self.reader is None: # begin() has said why
@@ -3370,6 +3431,8 @@ def _begin(context):
         if live(obj) and obj not in seen:
             group = sorted(together(context, obj, live=True), key=lambda o: o.session_uid)
             seen.update(group)
+            for o in group:
+                fitted(o)
             wanted.append(group)
     keys = [alive(context, g) for g in wanted]
     for this in list(lives):
@@ -3526,20 +3589,24 @@ def those_waiting():
     """Each cache that plays a folder of ours, chosen while it is its turn: what moves its frames, and the cache."""
     for obj in bpy.data.objects:
         for m in [m for m in obj.modifiers if m.type in PLAYS] if not obj.library else (): # a list, see played()
-            some = (m.particle_system if m.type == 'PARTICLE_SYSTEM' else m).point_cache.point_caches
-            if all(waiting(c) is None for c in some):
+            owner = m.particle_system if m.type == 'PARTICLE_SYSTEM' else m
+            indices = [i for i, c in enumerate(owner.point_cache.point_caches) if waiting(c)]
+            if not indices:
                 continue
-            player, seen = PLAYS[m.type](bpy.context, obj, uid=m.persistent_uid), some.active_index
+            player = PLAYS[m.type](bpy.context, obj, uid=m.persistent_uid)
+            seen = player.cache.point_caches.active_index
             try:
-                for i in range(len(some)):
-                    if waiting(some[i]):
-                        if some.active_index != i:
-                            some.active_index = i
-                        if player.cache.is_baked:
-                            yield player, player.cache
+                for i in indices:
+                    # Blender's list belongs to the active cache. Get it anew after each switch.
+                    if player.cache.point_caches.active_index != i:
+                        player.cache.point_caches.active_index = i
+                    c = player.cache
+                    if c.is_baked and waiting(c):
+                        wishes(c)
+                        yield player, c
             finally:
-                if some.active_index != seen:
-                    some.active_index = seen
+                if player.cache.point_caches.active_index != seen:
+                    player.cache.point_caches.active_index = seen
 
 
 def pack():

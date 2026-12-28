@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "physika"
-version = "0.4.1"
+version = "0.4.2"
 name = "Physika"
 tagline = "Cloth, soft bodies, hair and destruction, baked in place"
 maintainer = "Voyager"
@@ -10,7 +10,7 @@ tags = ["Physics", "Animation", "Bake", "Pipeline"]
 blender_version_min = "4.5.0"
 license = ["SPDX:GPL-3.0-or-later"]
 platforms = ["macos-arm64", "linux-x64", "windows-x64"]
-wheels = ["./wheels/physika_api-0.4.1-py3-none-any.whl"]
+wheels = ["./wheels/physika_api-0.4.2-py3-none-any.whl"]
 
 [permissions]
 files = "Write bake caches beside the .blend and run the bundled engine"

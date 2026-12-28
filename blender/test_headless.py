@@ -896,14 +896,24 @@ def clear_checks(root):
     assert bpy.ops.physika.clear() == {'FINISHED'} and baked() == everything - {"ours"}, baked()
     choose("Hairy")
     assert bpy.ops.physika.clear() == {'FINISHED'} and baked() == everything - {"ours", "hair"}, baked()
-    choose()
+    choose("Dots")
+    try: # to bake again is not to delete
+        bpy.ops.physika.particles()
+    except RuntimeError as exc:
+        assert "Clear the previous Physika particle bake first." in str(exc), exc
+    else:
+        raise AssertionError("Baked over a bake")
     left = baked()
+    assert "dots" in left
     for name, key, kind in ("Dots", "dots", "particles"), ("Soft", "soft", "soft_body"):
         assert [(o["kind"], o["object"]) for o in addon.clear(bpy.data.objects[name])["cleared"]] == [(kind, name)]
         left -= {key}
         assert baked() == left, baked()
     # An emitter whose baked system was removed plays nothing, and is in nobody's way.
     dots, point = bpy.data.objects["Dots"], lambda: bpy.context.scene.rigidbody_world.point_cache # undo has made them anew
+    choose("Dots")
+    assert bpy.ops.physika.particles() == {'FINISHED'} and "physika_particles" in dots
+    assert bpy.ops.physika.free_particles() == {'FINISHED'} and "physika_particles" not in dots and not bpy.ops.physika.free_particles.poll()
     import_module(".particles", addon.__name__).bake(bpy.context, dots, addon.executable(), root)
     dots.modifiers.remove(dots.modifiers["It"])
     assert "physika_particles" in dots and not dots.particle_systems and point().is_baked
@@ -970,10 +980,20 @@ def left_by_clear(root):
         assert bpy.ops.physika.bake_strands() == {'FINISHED'}
     solid("Pool", 0)
     addon.liquid(bpy.data.objects["Pool"], voxel=.08)
-    addon.bake()
-    solid("Study", .6)
-    addon.liquid(bpy.data.objects["Study"], voxel=.08)
-    addon.bake_liquid("Study", colliders=[floor]) # after the world's: v.bake() replaces it
+    water = True
+    try:
+        addon.bake()
+    except addon.Error as exc: # a liquid needs graphics. Without any all else is looked at, the one that is imported, too
+        if exc.code not in ("gpu.absent", "gpu.driver"):
+            raise
+        print("SKIP Clear with a liquid of ours:", exc, flush=True)
+        water = False
+        addon.remove("liquid", "Pool")
+        addon.bake()
+    if water:
+        solid("Study", .6)
+        addon.liquid(bpy.data.objects["Study"], voxel=.08)
+        addon.bake_liquid("Study", colliders=[floor]) # after the world's: v.bake() replaces it
     manta, retire = part("manta_import"), part("dust").retire
     gas, sea = bpy.data.objects.new("Gas", bpy.data.volumes.new("Gas")), bpy.data.objects.new("Sea 1", bpy.data.meshes.new("Sea"))
     for obj, x, playback in (gas, 30, manta.playback), (sea, 34, addon.liquid_objects):
@@ -982,7 +1002,8 @@ def left_by_clear(root):
             sea["physika_first"], sea["physika_liquid"] = True, "Sea"
         manta.install_playback(scene, solid(obj.name + " domain", x), obj, playback, retire, frames=[obj])
     frame = {o["physika_liquid"]: o for o in addon.liquid_objects(scene)}
-    frame["Pool"].name, frame["Study"].name = "Pool 1", "Study 1"
+    if water:
+        frame["Pool"].name, frame["Study"].name = "Pool 1", "Study 1"
     choose()
     bpy.ops.wm.save_mainfile()
 
@@ -995,8 +1016,10 @@ def left_by_clear(root):
             groom=part("strands_curves").modifier(o["Groom"]) is not None, gas=any(manta.playback(bpy.context.scene)),
             sea="Sea" in water, pool="Pool" in water, study="Study" in water).items() if there}
     everything, table = left(), {}
-    assert len(everything) == 11, everything
+    assert len(everything) == (11 if water else 9), everything
     for row in WAS:
+        if not water and any(name.startswith(("Pool", "Study")) for name in row):
+            continue
         for call in "button", "function":
             for rigid in True, False:
                 where = root / f"case{len(table)}"
@@ -1014,7 +1037,7 @@ def left_by_clear(root):
                 assert {o.name for o in bpy.context.selected_objects} == set(row), row
                 bpy.ops.physika.clear() if call == "button" else addon.clear()
                 table[row, call, rigid] = " ".join(sorted(before - left()))
-    return table
+    return table, everything
 
 
 # What the published 0.4.0 deletes with these selected, by the button and by v.clear() alike, with the rigid bake and without. Run in 5.2.1 and 4.5.18.
@@ -1054,9 +1077,10 @@ HAIR = {("Hairy",): ("hairy", "hairy"), ("Groom",): ("groom", "groom"), ("Hairy"
 def table_checks(root):
     """Clear deletes what it did in 0.4.0, but v.clear() no cloth, soft body or emitter, and neither does the button with nothing selected."""
     own = {"cloth", "soft", "dots"}
-    for (row, call, rigid), gone in left_by_clear(root).items():
+    table, everything = left_by_clear(root)
+    for (row, call, rigid), gone in table.items():
         there = HAIR if call == "button" and row in HAIR else WAS
-        want = set(there[row][not rigid].split())
+        want = set(there[row][not rigid].split()) & everything
         if call == "function" or not row:
             want -= own
         assert set(gone.split()) == want, (row, call, rigid, gone, want)

@@ -6,6 +6,7 @@ from pathlib import Path
 import bpy
 from mathutils import Vector
 
+from .dynamics import go_to
 from .schema import public
 
 
@@ -25,7 +26,7 @@ def _frame(scene, frames, camera):
     layer = scene.view_layers[bpy.context.view_layer.name]
     collect(layer.layer_collection)
     for frame in frames:
-        scene.frame_set(frame)
+        go_to(scene, frame)
         graph = layer.depsgraph
         graph.update()
         # Glass renders a separate, viewport-hidden child on each moving
@@ -111,7 +112,7 @@ def preview(frames, output, scene=None):
         light.rotation_euler = (-0.6, 0.4, 0)
         scene.collection.objects.link(light)
         for frame in frames:
-            scene.frame_set(frame)
+            go_to(scene, frame)
             light.parent = scene.camera
             path = directory / f"{frame:04d}.png"
             # Passing scene= copies the active scene's frame onto the preview.

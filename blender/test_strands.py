@@ -327,6 +327,49 @@ with bpy.context.temp_override(point_cache=c, object=o, active_object=o):
     bpy.ops.ptcache.free_bake()
 bpy.context.scene.frame_set(3)
 check('and stays when that is deleted', c.frame_end == 120, c.frame_end)
+
+# A texture under Density takes hairs out, which stay in Blender's list: the others keep their places all the same.
+bpy.ops.wm.read_homefile(use_empty=True)
+bpy.context.scene.frame_end = 24
+bpy.ops.mesh.primitive_uv_sphere_add(radius=.2, location=(0, 0, 1))
+o = bpy.context.object
+o.modifiers.new('Hair', 'PARTICLE_SYSTEM')
+ps = o.particle_systems[0]
+p = ps.settings
+p.type, p.count, p.hair_length = 'HAIR', 400, .15
+ps.use_hair_dynamics, ps.point_cache.frame_end = True, 24
+t = bpy.data.textures.new('Thin', 'CLOUDS')
+t.noise_scale, t.contrast, t.intensity = .1, 5, .6
+slot = p.texture_slots.add()
+slot.texture, slot.texture_coords, slot.blend_type, slot.use_map_time, slot.use_map_density = t, 'ORCO', 'MULTIPLY', False, True
+p.count = 401 # or it stays as it was before the texture
+for f, x in (1, 0), (10, .1), (20, 0):
+    o.location.x = x
+    o.keyframe_insert('location', frame=f)
+
+
+def there(f):
+    """Roots on the ball and lengths, of those that exist."""
+    bpy.context.scene.frame_set(f)
+    e = o.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    some = [np.array([k.co[:] for k in h.hair_keys]) for h in e.particle_systems[0].particles if h.is_exist]
+    return np.array([k[0] for k in some]), np.array([np.linalg.norm(np.diff(k, axis=0), axis=1).sum() for k in some])
+
+
+bpy.context.scene.frame_set(1)
+among = o.evaluated_get(bpy.context.evaluated_depsgraph_get()).particle_systems[0].particles
+some, all_ = sum(h.is_exist for h in among), len(among)
+check('the texture takes hairs out that stay in the list', 0 < some < all_, some, all_)
+roots, long = there(1)
+got = strands.bake(o)
+check('those that exist are baked', got['hairs'] == some, got['hairs'], some)
+for f in 2, 10, 24:
+    now, lengths = there(f)
+    if len(now) != some:
+        check(f'thinned by a texture, frame {f}: the same hairs', False, len(now), some)
+        continue
+    off = np.linalg.norm(now - roots, axis=1).max()
+    check(f'thinned by a texture, frame {f}: each root where it grows, each hair as long as it was', off < 1e-4 and abs(lengths / long - 1).max() < .01, off, abs(lengths / long - 1).max())
 print('FAILED' if bad else 'all is well', bad)
 sys.stdout.flush()
 os._exit(bool(bad))

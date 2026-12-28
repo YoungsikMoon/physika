@@ -904,10 +904,26 @@ class PHYSIKA_OT_particles(bpy.types.Operator):
     def execute(self, context):
         obj = context.object
         try:
-            if "physika_particles" in obj:
-                particles.clear(obj)
-            else:
-                particles.bake(context, obj, executable(), device=self.device)
+            particles.bake(context, obj, executable(), device=self.device)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.report({'ERROR'}, _operator_error(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class PHYSIKA_OT_free_particles(bpy.types.Operator):
+    bl_idname = "physika.free_particles"
+    bl_options = {"UNDO"}
+    bl_label = "Clear Physika particle bake"
+    bl_description = "Delete this bake. Its files stay on disk"
+
+    @classmethod
+    def poll(cls, context):
+        return active_bake is None and context.object is not None and "physika_particles" in context.object
+
+    def execute(self, context):
+        try:
+            particles.clear(context.object)
         except (ValueError, RuntimeError, OSError) as exc:
             self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
@@ -917,17 +933,17 @@ class PHYSIKA_OT_particles(bpy.types.Operator):
 def draw_particles(self, context):
     obj = context.object
     if obj and obj.particle_systems.active and obj.particle_systems.active.settings.type == 'EMITTER':
-        label = "Clear Physika particle bake" if "physika_particles" in obj else "Bake particles with Physika"
-        if "physika_particles" in obj and "mesh" in obj["physika_particles"]:
-            self.layout.label(text="Clear restores the source mesh and discards playback mesh edits.", icon='INFO')
-        self.layout.operator("physika.particles", text=label).device = "CPU"
-        if "physika_particles" not in obj:
+        if "physika_particles" in obj:
+            if "mesh" in obj["physika_particles"]:
+                self.layout.label(text="Clear restores the source mesh and discards playback mesh edits.", icon='INFO')
+            self.layout.operator("physika.free_particles")
+        else:
+            self.layout.operator("physika.particles").device = "CPU"
             self.layout.operator("physika.particles", text="Bake particles on GPU").device = "GPU"
-        if "physika_particles" not in obj:
             self.layout.operator("physika.resume_particles", text="Resume particle bake…")
 
 
-classes = (PHYSIKA_OT_particles, PHYSIKA_OT_resume_particles, PHYSIKA_OT_export_flipbook, PHYSIKA_OT_bake_gas, PHYSIKA_OT_fracture, PHYSIKA_OT_bake, PHYSIKA_OT_clear, PHYSIKA_PT_scene)
+classes = (PHYSIKA_OT_particles, PHYSIKA_OT_free_particles, PHYSIKA_OT_resume_particles, PHYSIKA_OT_export_flipbook, PHYSIKA_OT_bake_gas, PHYSIKA_OT_fracture, PHYSIKA_OT_bake, PHYSIKA_OT_clear, PHYSIKA_PT_scene)
 stop_handlers = (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre)
 # Older Blender versions call unregister() on quit without an exit_pre handler.
 if hasattr(bpy.app.handlers, "exit_pre"):

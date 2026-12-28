@@ -15,7 +15,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from .dynamics import frame_position
+from .dynamics import frame_position, go_to
 from .export import copied
 from .field_data import PERMUTATION
 from .fields import active_weight, field_parameters, field_weight
@@ -147,7 +147,7 @@ def births(context, obj, index, matrix=None, channel=None):
             if modifier.type == 'PARTICLE_SYSTEM':
                 modifier.show_viewport = modifier.particle_system == ps
         with context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
-            scene.frame_set(1)
+            go_to(scene, 1)
             evaluated = clone.evaluated_get(context.evaluated_depsgraph_get())
             rows = evaluated.particle_systems[index].particles
             if not len(rows):
@@ -178,7 +178,7 @@ def set_time(scene, time):
         timeline = np.nextafter(timeline, np.float32(np.inf))
     timeline = float(timeline)
     frame = math.floor(timeline)
-    scene.frame_set(frame, subframe=timeline-frame)
+    go_to(scene, frame, subframe=timeline-frame)
 
 
 def world(context, obj, time):
@@ -955,7 +955,7 @@ def load_playback(_):
     if playback in bpy.app.handlers.frame_change_post:
         scene = bpy.context.scene
         frame, fraction = frame_position(scene)
-        scene.frame_set(frame, subframe=fraction)
+        go_to(scene, frame, subframe=fraction)
 
 
 @bpy.app.handlers.persistent
@@ -1138,7 +1138,7 @@ def bake(context, obj, engine, destination=None, *, resume=None, device="CPU"):
         else:
             c.filepath = str(path) + "/"
         obj.update_tag()
-        scene.frame_set(1)
+        go_to(scene, 1)
         evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())
         if not c.is_baked or len(evaluated.particle_systems[index].particles) != n:
             raise RuntimeError("Blender did not accept the particle cache. Check cache permissions.")
@@ -1162,4 +1162,4 @@ def bake(context, obj, engine, destination=None, *, resume=None, device="CPU"):
             shutil.rmtree(folder)
         raise
     finally:
-        scene.frame_set(frame, subframe=fraction)
+        go_to(scene, frame, subframe=fraction)

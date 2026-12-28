@@ -151,6 +151,9 @@ for name, disk, dynamics in ('in the file', False, False), ('on disk', True, Fal
     again = strands.bake(o)
     off = np.abs(np.array(seen(o, frames, at)) - ours).max()
     check(f'{name}: baked once more, nearly the same', off < NEAR, off, [m.name for m in o.modifiers])
+    if dynamics: # taken away by its X, not by the bin
+        o.modifiers.remove(strands_curves.modifier(o))
+        strands.bake(o)
     strands_curves.free(o)
     off = np.abs(np.array(seen(o, frames, 0)) - groom).max()
     check(f'{name}: deleted, all is as before', off < 1e-6 and strands_curves.modifier(o) is None and all(m.show_viewport and m.show_render for m in o.modifiers), [m.name for m in o.modifiers])

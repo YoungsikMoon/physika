@@ -707,6 +707,119 @@ def odd_drawn(root):
     assert len(cloth.cuts_of(obj)) == 1
 
 
+def first_save(root, scene, obj, mod, count):
+    """After a first save and a new session each cache must still play its own frames."""
+    name, want = obj.name, []
+    for i in range(count):
+        if i:
+            stock(obj, 'add')
+            mod.point_cache.frame_end = END
+        scene.gravity.z = -9.81 * (1 + i)
+        addon.bake_cloth(obj)
+        want.append(frames(obj))
+        assert apart(want[i][0], want[i][-1]) > 1e-6
+        if i:
+            assert not same(want[i - 1], want[i])
+    if count == 1:
+        mod.point_cache.name = 'Take'
+    else:
+        mod.point_cache.point_caches.active_index = 1
+    path = save(root, name)
+    bpy.ops.wm.read_homefile(use_empty=True) # drops the session's temporary files
+    bpy.ops.wm.open_mainfile(filepath=path)
+    obj = bpy.data.objects[name]
+    mod = cloth.computed(obj)
+    assert mod.point_cache.point_caches.active_index == count // 2
+    assert len(mod.point_cache.point_caches) == count
+    for i in reversed(range(count)):
+        mod.point_cache.point_caches.active_index = i
+        assert waits(obj) == (False, True) and same(want[i], frames(obj)), (name, i, waits(obj))
+    if count == 1:
+        assert mod.point_cache.name == 'Take'
+
+
+def nameless_slots(root):
+    first_save(root, *base.sheet(ball=False), 3)
+
+
+def soft_slots(root):
+    first_save(root, *soft_cube(end=END, n=3), 3)
+
+
+def renamed_waiting(root):
+    first_save(root, *base.sheet(ball=False), 1)
+
+
+def soft_renamed(root):
+    first_save(root, *soft_cube(end=END, n=3), 1)
+
+
+def disk_slots(root):
+    """Two caches without a name on disk have files of one name, and a number each. Going on takes the right ones."""
+    scene, obj, mod = base.sheet(end=24, ball=False)
+    path = save(root, 'disk_slots')
+    want = []
+    for i in range(2):
+        if i:
+            stock(obj, 'add')
+            mod.point_cache.frame_end = 24
+        mod.point_cache.use_disk_cache = True
+        scene.gravity.z = -9.81 * (1 + 2 * i)
+        addon.bake_cloth(obj)
+        want.append(frames(obj, 24))
+    some = [(c.name, c.index) for c in mod.point_cache.point_caches]
+    assert some[0][0] == some[1][0] == '' and some[0][1] != some[1][1], some
+    cloth.free(obj)
+    n = cut_short(obj, 8).job.take.done
+    assert n < 24 and cloth.reach(cloth.computed(obj).point_cache) == n
+    save(root, 'disk_slots')
+    bpy.ops.wm.open_mainfile(filepath=path)
+    obj = bpy.data.objects['Sheet']
+    addon.bake_cloth(obj, from_this_frame=True)
+    assert again(want[1], frames(obj, 24)), [round(apart(a, b), 5) for a, b in zip(want[1], frames(obj, 24))]
+    cloth.modifier(obj).point_cache.point_caches.active_index = 0
+    assert same(want[0], frames(obj, 24))
+
+
+def renamed_during(root):
+    """The cache is renamed while the bake shows its first frames in it, in a file with a name and in one without."""
+    for how in 'named', 'nameless', 'disk':
+        scene, obj, mod = base.sheet(end=30, ball=False)
+        if how != 'nameless':
+            save(root, how)
+        c = mod.point_cache
+        if how == 'disk': # A rename must never redirect writes into another bake.
+            c.name, c.use_disk_cache = 'Coat', True
+            other = grid('Other', 2, .5, end=30)
+            theirs = cloth.computed(other).point_cache
+            theirs.name, theirs.use_disk_cache = 'Skirt', True
+            addon.bake_cloth(other)
+            files = {f: f.read_bytes() for f in cloth.cache_folder().glob('Skirt_*.bphys')}
+            assert len(files) >= 30
+            bpy.context.view_layer.objects.active = obj
+        step = cloth.Take.step
+        cloth.Take.step = lambda *a: time.sleep(.05) or step(*a)
+        w = Window(obj)
+        try:
+            w.press()
+            w.until(lambda: w.job.reader is None and w.job.take.done > 3 and w.job.playbacks[0].shows)
+            c.name = 'Skirt'
+            bpy.context.view_layer.update()
+            w.until(lambda: False)
+        finally:
+            cloth.Take.step = step
+        assert w.said[-1][0] != 'ERROR' and waits(obj) == (how == 'nameless', True), (how, w.said, waits(obj))
+        want = frames(obj, 30)
+        assert moving(obj, 30) == 30, (how, moving(obj, 30))
+        path = save(root, how)
+        if how == 'disk':
+            assert c.use_disk_cache and all(f.read_bytes() == data for f, data in files.items())
+        assert c.name == ('Coat' if how == 'disk' else 'Skirt') and same(want, frames(obj, 30)), (how, c.name)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        assert same(want, frames(bpy.data.objects['Sheet'], 30)), how
+
+
 def slots(root):
     """Two caches in one modifier: each keeps its own, and going on is offered where the bake is that it goes on from."""
     scene, obj, mod = base.sheet(ball=False)
@@ -1718,6 +1831,30 @@ def reading(root):
     assert not bpy.data.collections.get('.Physika') and cloth.ASIDE not in bpy.context.scene
 
 
+def emitters_together(root):
+    """Two emitters and a new collection before each frame: Blender's particle systems remake its list of objects both at once and free it twice, see dynamics.go_to().
+
+    In a Blender of its own, as that crashes without the mend: 12 of 12 times in 4.5.18 with plain frame_set."""
+    code = f"""
+import bpy
+from importlib import import_module
+go_to = import_module({addon.__name__!r} + '.dynamics').go_to
+bpy.ops.wm.read_homefile(use_empty=True)
+scene = bpy.context.scene
+for i in range(2):
+    bpy.ops.mesh.primitive_plane_add(location=(3 * i, 0, 0))
+    o = bpy.context.object
+    o.modifiers.new('It', 'PARTICLE_SYSTEM')
+    o.particle_systems[0].settings.count = 9
+for k in range(1000):
+    bpy.data.collections.new('x')
+    go_to(scene, k % 9 + 1)
+print('all of them')
+"""
+    ran = subprocess.run([bpy.app.binary_path, '-b', '-t', '8', '--python-exit-code', '1', '--python-expr', code], capture_output=True, text=True, errors='replace')
+    assert ran.returncode == 0 and 'all of them' in ran.stdout, (ran.returncode, ran.stdout[-300:], ran.stderr[-600:])
+
+
 def one_body(root):
     """What we copy of a rigid body to read from is no second one in Blender's world: they would throw each other apart. The copy is where the body is, and in no file that is saved meanwhile."""
     def world_with(kind, what):
@@ -2135,6 +2272,34 @@ def two_scenes(root):
     bpy.context.window.scene = other
     played(other, 1, END)
     assert frames(obj)[-1][:, 2].mean() > .74, frames(obj)[-1][:, 2].mean()
+
+
+def other_scene(root):
+    """Another scene is chosen in the window while this one is read: it is read on as it is, with all that moves in it."""
+    scene, obj, mod = base.sheet(end=20)
+    ball = bpy.data.objects['Ball']
+    swells = ball.modifiers.new('Swells', 'DISPLACE') # the graph of another scene knows nothing of this
+    ball.modifiers.move(1, 0)
+    swells.mid_level = 0
+    for f, x in (1, 0), (20, .15):
+        swells.strength = x
+        swells.keyframe_insert('strength', frame=f)
+    save(root, 'other_scene')
+    addon.bake_cloth(obj)
+    want = frames(obj, 20)
+    stock(obj, 'free_bake')
+    other = bpy.data.scenes.new('Other')
+    scene.frame_set(1)
+    w = Window(obj)
+    w.press()
+    while w.job.next < 5:
+        w.job.look(1e-4)
+    assert w.job.reader
+    bpy.context.window.scene = other
+    w.until(lambda: False)
+    assert other.frame_current == 1 and w.said[-1][0] != 'ERROR', w.said
+    bpy.context.window.scene = scene
+    assert again(want, frames(obj, 20)) and moving(obj, 20) == 20
 
 
 def other_bodies(root):
@@ -3287,9 +3452,10 @@ def smoke(root):
 
 
 TESTS = (nameless, copied_cut, nameless_halfway, nameless_range, nameless_hair, renamed, words, editing,
-         others_play, others_bake, met_as_baked, one_of_two, blenders_came, came_twice, second_cache, copy_left, own_mesh, blenders_beside, finer_live, live_between, hair_beside, stays_no_more, slots, slots_drawn, odd_drawn, calm, asked, without_us, stranger, undone, undone_during, redone, undone_live, render_while_read, no_film, early, cleared, unseen, marked, rests, closed, external, disk, halfway, together, saved, reading, ends, quits, as_if, changed, replayed, two_scenes,
-         alone, other_bodies, live_slots, copied, forgotten,
-         other_mesh, other_edges, large_faces, one_body, emitter_body, smoke, reopened, damaged, shorter, unlocked, live_says, live_fails, textures, counted, from_nought,
+         others_play, others_bake, met_as_baked, one_of_two, blenders_came, came_twice, second_cache, copy_left, own_mesh, blenders_beside, finer_live, live_between, hair_beside, stays_no_more, slots, nameless_slots, soft_slots, renamed_waiting, soft_renamed, disk_slots, renamed_during,
+         slots_drawn, odd_drawn, calm, asked, without_us, stranger, undone, undone_during, redone, undone_live, render_while_read, no_film, early, cleared, unseen, marked, rests, closed, external, disk, halfway, together, saved, reading, ends, quits, as_if, changed, replayed, two_scenes,
+         alone, other_scene, other_bodies, live_slots, copied, forgotten,
+         other_mesh, other_edges, large_faces, one_body, emitter_body, emitters_together, smoke, reopened, damaged, shorter, unlocked, live_says, live_fails, textures, counted, from_nought,
          hair_halfway, curves_halfway, curves_packed, cli)
 
 if __name__ == '__main__':

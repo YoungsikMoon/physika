@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The scene's clock, and Blender's own Hair Dynamics node group."""
 
+import bpy
+
 
 def frame_position(scene):
     """Return the unremapped time as arguments accepted by Scene.frame_set."""
@@ -8,6 +10,16 @@ def frame_position(scene):
     # clamps its subframe argument to [0, 1].
     frame, fraction = scene.frame_current, scene.frame_subframe
     return (frame - 1, fraction + 1) if fraction < 0 else (frame, fraction)
+
+
+def go_to(scene, frame, subframe=0.):
+    """Advance a bake after syncing Blender 4.5's view layers."""
+    if bpy.app.version[:2] == (4, 5):
+        # After a collection is created, two particle systems can rebuild
+        # the same object list at once. Have Blender sync it here first.
+        for layer in scene.view_layers:
+            layer.objects.active
+    scene.frame_set(frame, subframe=subframe)
 
 
 def is_hair(group):

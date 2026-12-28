@@ -28,6 +28,7 @@ class PhysikaBake(bpy.types.PropertyGroup):
     caught: bpy.props.StringProperty(options={'HIDDEN'}) # what went through something from the first frame to the last, in words
     goes_on: bpy.props.StringProperty(options={'HIDDEN'}) # if it was stopped: how many objects, the frame, the metres in a unit
     kept: bpy.props.StringProperty(options={'HIDDEN'}) # what it can go on from, see cloth.Take.packed
+    wish: bpy.props.StringProperty(options={'HIDDEN'}) # name and number that the user has given the cache while it waits, see cloth.wishes
     ends: bpy.props.IntProperty(options={'HIDDEN'}) # where the user's cache ends, if this bake had to make it longer, see cloth.GROWN
 
 
@@ -39,11 +40,12 @@ class PhysikaCloth(bpy.types.PropertyGroup):
     baked: bpy.props.BoolProperty(options={'HIDDEN'}, update=_marks('baked')) # the modifier's bake is ours
     bakes: bpy.props.CollectionProperty(type=PhysikaBake, options={'HIDDEN'})
     cut_by: bpy.props.IntProperty(options={'HIDDEN'}) # which modifier is ours, see cloth.cuts
+    cut_later: bpy.props.IntProperty(options={'HIDDEN'}) # Finer Cloth that was set before there was a Cloth modifier, see cloth.fitted
     finer: bpy.props.IntProperty(
         name="Finer Cloth", options=set(), min=0, max=4,
         description="Cut every edge of the mesh in half so many times, by a Subdivision modifier in front of the cloth. "
                     "Folds smaller than a face can't show. Mass, wind, pressure and pins stay what they are for the drawn mesh. Grey while there is a bake: Delete Bake, under Cache, comes first",
-        get=lambda own: (m.levels if (m := cloth.cuts(own.id_data)) and m.show_viewport else 0),
+        get=lambda own: cloth.finer(own.id_data),
         set=lambda own, times: cloth.cut(own.id_data, times))
     edges: bpy.props.BoolProperty(options={'HIDDEN'}, update=_marks('edges')) # the user's Edges of a soft body is on, see cloth.sprung
     split_by: bpy.props.IntProperty(options={'HIDDEN'})

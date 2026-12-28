@@ -7,7 +7,7 @@ import re
 
 import bpy
 from mathutils import Vector
-from .dynamics import frame_position
+from .dynamics import frame_position, go_to
 
 
 # Empirical Blender units to the fire profile.
@@ -697,7 +697,7 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
     previous = {}
     try:
         for frame in range(start, last+1):
-            scene.frame_set(max(first, frame))
+            go_to(scene, max(first, frame))
             graph = context.evaluated_depsgraph_get()
             evaluated = graph.scene_eval
             gravity = list(evaluated.gravity) if evaluated.use_gravity else [0.]*3
@@ -765,7 +765,7 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
             record.get("flows", []).sort(key=lambda f: order[f["target"]])
         writer.write(path, pose_sample)
     finally:
-        scene.frame_set(current[0], subframe=current[1])
+        go_to(scene, current[0], subframe=current[1])
 
 
 def corner_mask(obj, settings, bounds):
@@ -825,7 +825,7 @@ def bake_domain(context, domain, engine):
         if visible:
             modifier.show_viewport = False
         first = modifier.domain_settings.cache_frame_start
-        scene.frame_set(first)
+        go_to(scene, first)
         report = inspect_domain(context, domain)
         if liquid:
             from .manta_liquid import bake
@@ -1047,7 +1047,7 @@ def bake_domain(context, domain, engine):
         return install_volume(scene, domain, folder/"dust_0000001.vdb", first+offset, last+offset), report_path
     finally:
         try:
-            scene.frame_set(original[0], subframe=original[1])
+            go_to(scene, original[0], subframe=original[1])
         finally:
             if visible:
                 modifier.show_viewport = True

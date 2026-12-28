@@ -5,7 +5,7 @@ import json
 import bpy
 import numpy as np
 
-from .dynamics import frame_position
+from .dynamics import frame_position, go_to
 from .schema import Error
 from .worker import going_on
 
@@ -269,7 +269,7 @@ def bake_liquid(name, *, colliders, executable=None, velocity=(0,0,0), inflow=Fa
     collection = bpy.data.collections.new(name+" liquid")
     previous = frame_position(scene)
     try:
-        scene.frame_set(first)
+        go_to(scene, first)
         vx,vy,vz = map(float,velocity)
         row = dict(rows[0],vx=vx,vy=vy,vz=vz,inflow=int(inflow))
         with tempfile.TemporaryDirectory() as work:
@@ -293,7 +293,7 @@ def bake_liquid(name, *, colliders, executable=None, velocity=(0,0,0), inflow=Fa
             raise
         raise Error("liquid","study",str(exc),"Check geometry, marker budget and engine path.") from exc
     finally:
-        scene.frame_set(previous[0],subframe=previous[1])
+        go_to(scene, previous[0],subframe=previous[1])
 
 
 def float_box(obj, *, density):

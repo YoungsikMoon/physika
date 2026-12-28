@@ -105,8 +105,11 @@ graphics. [What else to know about hair](hair.md#known-limits)
 
 ## Bakes that can be gone after you close the file
 
-**Save the file before your first bake of a cloth or a soft body, and don't rename a cache while it bakes.** Otherwise bakes can be gone when you open the file again, though you have saved it: if one object has three or more caches, or if a cache was renamed during its bake or before the first save.
-Nothing in the window says so, there is at most an error in the console. Physika 0.4.0 does the same, and 0.4.2 is to mend it.
+In 0.4.0 and 0.4.1, a cloth or soft body could lose a bake if you made three or more caches on one object before the first save, or renamed a cache during the bake or before that save.
+From 0.4.2, saving the file keeps each of these bakes. If a bake is already missing from an older file, bake it again.
+
+Until the first save, the cache shows the temporary name `physika`. A name you give it appears when you save.
+With **Disk Cache** on, choose the name before you bake. A change while the bake runs is ignored so the frames go to the original files.
 
 ## Blender can crash beside rigid bodies
 
@@ -122,8 +125,9 @@ To rule it out, start Blender with `--debug-depsgraph-no-threads` for the bake. 
 
 ## Blender 4.5 can crash with two or more particle systems
 
-**In Blender 4.5, save before you bake in a scene with two or more particle systems,** emitters or hair. It can crash now and then during a bake there, or at a later step. Blender 5.2 isn't affected. If you stay with 4.5 and it happens, start Blender with `--debug-depsgraph-no-threads` for the bake. That is slower, but we haven't seen the crash with it.
-The fault is Blender's own: two of its threads can free the same memory, without Physika, too. In 4.5, on Linux, a test that bakes one thing after the other crashed in about one run in 16, with Physika 0.4.0 as often as now, and with that option in none of 150. In 5.2 there was none in 120.
+In Blender 4.5, two particle systems can try to rebuild the same object list at once and crash Blender. This can happen with emitters or hair. As a workaround, Physika 0.4.2 asks Blender to prepare the list before advancing the frame during a bake. Save first.
+
+A script that creates a collection and then sets a frame can still trigger this crash in 4.5. Starting Blender with `--debug-depsgraph-no-threads` helps. Blender 5.2 fixes this problem.
 
 ## Rigid bodies can stand still during a bake
 
@@ -138,7 +142,7 @@ For **particles that a rigid body emits** always bake the rigid bodies first. A 
 ## Rigid bodies in bakes of 0.4.0
 
 **Bake anew what you baked with Physika 0.4.0 beside a rigid body that has a modifier behind its Collision,** a Bevel for example, and hair on a rigid body. While 0.4.0 bakes cloth, a soft body or hair, such a body can be thrown away from where Blender shows it, by more than a metre in our test, and nothing says so.
-0.4.1 mends that. If you stay with 0.4.0, put Collision last among the modifiers of every rigid body. That doesn't help hair that grows on a rigid body: there only 0.4.1 does.
+0.4.1 mends that. If you stay with 0.4.0, put Collision last among the modifiers of every rigid body. That doesn't help hair that grows on a rigid body: use 0.4.1 or later for that.
 
 **Two scenes that share the same rigid bodies** can crash Blender 5.2, or make 4.5 hang when you quit, as soon as a body has changed and both have been played. That happens without Physika, too, and a bake beside such a body with a modifier behind Collision counts as such a change;
 in 4.5 bakes of 0.4.0 happened to get past it. Save first, or give each scene bodies of its own.

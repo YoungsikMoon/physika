@@ -26,6 +26,7 @@ from mathutils.bvhtree import BVHTree
 
 from . import cloth, cloth_fields
 from .cloth import Refused
+from .dynamics import go_to
 from .export import before_modifier
 
 DEFAULT = dict(mass=.3, bending_stiffness=.5, air_damping=1.) # Blender's, of which our fibres are the measure
@@ -123,7 +124,7 @@ class Groom(cloth.Read):
     """The scene, frame by frame, as (what the solver is made of, what happens until this frame)."""
 
     def __init__(self, context, obj, mod):
-        self.place, self.live, self.scene, self.context = None, False, context.scene, context
+        self.place, self.live, self.scene, self.layer = None, False, context.scene, context.view_layer.name
         self.saved, self.copies, self.meshes, self.changes, self.parts, self.shapes = cloth.frame_position(self.scene), [], [], [], [], None
         self.fps = self.scene.render.fps / self.scene.render.fps_base
         self.metres = self.scene.unit_settings.scale_length if self.scene.unit_settings.system != 'NONE' else 1.
@@ -139,7 +140,7 @@ class Groom(cloth.Read):
             self.about()
             if self.last <= self.first:
                 raise Refused('The cache needs at least two frames.')
-            self.scene.frame_set(self.first)
+            go_to(self.scene, self.first)
             self.about() # with keyframes the settings are those of the first frame, wherever the timeline stands
             self.seconds = (cloth.CLOCK if self.own.clock else 1 / self.fps) * self.speed
             self.draw()
@@ -183,9 +184,10 @@ class Groom(cloth.Read):
 
     def draw(self):
         """The hair as it was combed, in the world at the first frame: there Blender shows it so, dynamics or not."""
-        self.scene.frame_set(self.first)
-        e = self.obj.evaluated_get(self.context.evaluated_depsgraph_get())
-        hairs = e.modifiers[self.mod.name].particle_system.particles
+        go_to(self.scene, self.first)
+        e = self.obj.evaluated_get(self.evaluated())
+        # A texture under Density takes hairs out that stay in the list all the same. Blender's hair cache has no rows for them.
+        hairs = [p for p in e.modifiers[self.mod.name].particle_system.particles if p.is_exist]
         count = np.array([len(p.hair_keys) for p in hairs], 'i4')
         if not len(count):
             raise Refused(f'{self.obj.name} has no hair in {self.mod.particle_system.name}.')
@@ -218,7 +220,7 @@ class Groom(cloth.Read):
         self.point[begin[n < 2] + 1] = x[first[:-1][n < 2]] + np.array([0, 0, .001 / self.metres])
 
     def look(self, frame):
-        self.graph = graph = self.context.evaluated_depsgraph_get()
+        self.graph = graph = self.evaluated()
         some = [*([(self.skin, ())] if self.skin else []), *((o, by) for _, o, by in self.bodies)]
         got = [self.points(o, graph, k, by=by) for (o, by), k in zip(some, self.shapes or [None] * len(some))]
         if self.shapes is None:

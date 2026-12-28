@@ -1790,6 +1790,48 @@ def repinned(root):
             raise AssertionError(f'{wrong!r} is no group')
 
 
+def dressed(root):
+    """Finer Cloth and Tear Strength do the same whether they are set before the Cloth modifier is there or after."""
+    scene, obj, mod = sheet(end=3, ball=False)
+
+    def types():
+        return [m.type for m in obj.modifiers if m not in cloth.cuts_of(obj)]
+    own, all_ = obj.physika_cloth, ['SUBSURF', 'EDGE_SPLIT', 'CLOTH', 'WELD']
+    for k in obj.data.edges:
+        k.use_edge_sharp = all(abs(obj.data.vertices[i].co.y) < .01 for i in k.vertices)
+    save(root, 'dressed')
+    for how in 'dress', 'bake', 'play':
+        obj.modifiers.clear()
+        own.finer, own.tear = 0, 0
+        own.finer, own.tear = 1, 500
+        assert (own.finer, own.tear, types()) == (1, 500, []), types()
+        if how == 'dress':
+            addon.cloth(obj)
+        else:
+            obj.modifiers.new('Cloth', 'CLOTH').point_cache.frame_end = 3
+            assert own.finer == 1 # what the panel says is what comes
+            if how == 'bake':
+                addon.bake_cloth(obj)
+            else:
+                own.live = True
+                scene.frame_set(1)
+                panel._play(scene)
+                panel._rest(scene)
+                own.live = False
+        assert types() == all_ and own.finer == 1 and cloth.modifier(obj).settings, (how, types())
+    # The modifier taken away and added again, alone and with the one that opens the edges.
+    for gone in ('CLOTH',), ('CLOTH', 'EDGE_SPLIT'):
+        for m in [m for m in obj.modifiers if m.type in gone]:
+            obj.modifiers.remove(m)
+        addon.cloth(obj)
+        assert types() == all_ and own.finer == 1, (gone, types())
+    own.finer = own.tear = 0
+    assert types() == ['CLOTH']
+    obj.modifiers.clear()
+    addon.cloth(obj)
+    assert types() == ['CLOTH'], types()
+
+
 def walked(root):
     """Each slider from each preset and from a new modifier, two powers of ten down and up: its own property goes with it all the way,
     nothing jumps, and a preset is the measured fabric. Only the weight stops at the lightest fabric."""
@@ -1900,7 +1942,7 @@ def presets():
     assert cloth.fabric(mod.settings)[0] == 'jersey', cloth.fabric(mod.settings)
 
 
-TESTS = bakes, halfway, between, stopped, fails, pressed, needs, ends, undone, above, clear, folds, teeth, creased, pinned, rest, shrinks, sewn, windy, fielded, painted, pairs, excluded, filled, carried, paired, tangled, doubted, later, comes, finer, torn, repinned, plays, everyday, changing, walked, refused
+TESTS = bakes, halfway, between, stopped, fails, pressed, needs, ends, undone, above, clear, folds, teeth, creased, pinned, rest, shrinks, sewn, windy, fielded, painted, pairs, excluded, filled, carried, paired, tangled, doubted, later, comes, finer, torn, repinned, dressed, plays, everyday, changing, walked, refused
 
 def half(devices):
     """All, or with PHYSIKA_HALF=card or processor only those: where another computer runs the other half on the same files."""

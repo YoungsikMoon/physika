@@ -15,6 +15,7 @@ import numpy as np
 
 from . import cloth, strands
 from .cloth import Refused
+from .dynamics import go_to
 from .export import before_modifier
 
 NAME = 'Physika Hair'
@@ -126,7 +127,7 @@ class CurvesGroom(strands.Groom):
 
     def draw(self):
         """The hair in front of our modifier, at the first frame, and the place for that modifier."""
-        self.scene.frame_set(self.first)
+        go_to(self.scene, self.first)
         self.copy = copy = before_modifier(self.obj, len(self.obj.modifiers), self, self.copies)
         copy.hide_viewport = False
         drawn, ours, there = shape(copy), modifier(self.obj), stock(self.obj)
@@ -152,7 +153,7 @@ class CurvesGroom(strands.Groom):
             copy.modifiers.remove(m) # from here on it only says where the object is
 
     def now(self, o):
-        return o.evaluated_get(self.context.evaluated_depsgraph_get())
+        return o.evaluated_get(self.evaluated())
 
     def look(self, frame):
         self.matrix = np.array(self.now(self.copy).matrix_world)
@@ -217,7 +218,9 @@ class Curled(cloth.Playback):
             at = obj.modifiers.find(there.name) + 1
         else:
             at = self.boundary
-            if blenders := stock(obj):
+            blenders = stock(obj)
+            # One that rests already, as ours was removed by hand, has its note: what it says now is not what the user had.
+            if blenders and (blenders.show_viewport or blenders.show_render or obj.get('physika_rests', [0])[0] != blenders.persistent_uid):
                 obj['physika_rests'] = [blenders.persistent_uid, int(blenders.show_viewport), int(blenders.show_render)]
                 blenders.show_viewport = blenders.show_render = False
         obj.modifiers.move(len(obj.modifiers) - 1, at)

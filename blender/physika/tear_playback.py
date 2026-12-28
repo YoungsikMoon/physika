@@ -2,7 +2,7 @@
 """Import a committed tear take as discrete Blender mesh samples."""
 import bpy
 import numpy as np
-from .dynamics import frame_position
+from .dynamics import frame_position, go_to
 
 
 def install(path, name, start=1, source=None):
@@ -43,7 +43,7 @@ def install(path, name, start=1, source=None):
                         obj.keyframe_insert(prop, frame=start+tick+offset)
         scene.collection.children.link(group)
         frame, fraction = frame_position(scene)
-        scene.frame_set(frame, subframe=fraction)
+        go_to(scene, frame, subframe=fraction)
         return group
     except Exception:
         for obj in list(group.objects):
