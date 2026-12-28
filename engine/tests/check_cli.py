@@ -215,9 +215,11 @@ with TemporaryDirectory() as tmp:
     p = subprocess.run([engine, "--worker-v1"], input=requests, capture_output=True, timeout=60)
     assert not p.returncode and p.stdout.splitlines().count(b"END") == 2, p
     for path in outputs:
-        for pattern in ("ticks/*", "packs/*", "checkpoints/*"):
+        for pattern in ("ticks/*", "packs/[0-9]*", "packs/scene.pack"):
             for item in fresh.glob(pattern):
                 assert item.read_bytes() == (path / item.relative_to(fresh)).read_bytes(), item
+        # Blender deletes the take of its worker: nobody goes on from its end.
+        assert list(fresh.glob("checkpoints/*")) and not list(path.glob("*/checkpoint*")) and not (path / "checkpoints").exists()
     missing = base / "unpublished"
     p = subprocess.run([engine, "--worker-v1"], input=b"export\0gas\0" + field(missing),
                        capture_output=True, timeout=60)

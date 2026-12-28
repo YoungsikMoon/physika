@@ -56,6 +56,16 @@ OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+The burning of imported fuel in engine/kernels/smoke/combustion.slang follows the fire
+plugin of Mantaflow (https://github.com/tum-pbs/mantaflow, source/plugin/fire.cpp).
+Physika's version was rewritten in Slang and changed: it works on parcels in kelvin,
+limits the burnt fuel to what is there and passes the soot on for its colour.
+
+MantaFlow fluid solver framework
+Copyright 2016 Sebastian Barschkis, Nils Thuerey
+Copyright 2018, the mantaflow team. All rights reserved.
+Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+
 Physika includes xxHash 0.8.3 (https://github.com/Cyan4973/xxHash).
 Header File
 Copyright (C) 2012-2023 Yann Collet

@@ -171,6 +171,15 @@ void identity() {
   CHECK(l.next(65535) == 0);
 }
 
+// An error that gets other words keeps all else, the driver's own above all.
+static void errors() {
+  Error e("gpu.hang", "It stopped.", "Close programs.", "gpu.submit", "A", 7);
+  e.detail = "Caused GPU Hang Error";
+  auto named = e.with("Frame 12. It stopped.");
+  CHECK(std::string(named.what()) == "Frame 12. It stopped." && named.code == e.code && named.module == e.module &&
+        named.fix == e.fix && named.path == e.path && named.target == e.target && named.bytes == e.bytes && named.detail == e.detail);
+}
+
 int main() {
   Draws zero(0, 0, 0, 0, 0);
   for (auto w : {0x6627e8d5u, 0xe169c58du, 0xbc57ac4cu, 0x9b00dbd8u})
@@ -180,5 +189,6 @@ int main() {
   assets();
   time_tests();
   identity();
+  errors();
   std::cout << "PASS core\n";
 }

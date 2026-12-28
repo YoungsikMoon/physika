@@ -1023,7 +1023,7 @@ def bake_domain(context, domain, engine):
                             write_report(report, report_path)
                             raise RuntimeError(f"{domain.name}.{key} — {detail['path']}. {remedy} See {report_path}")
                         write_report(report, report_path)
-                        raise schema.Error.from_engine(detail, f"{detail['message']}. {detail['fix']} See {report_path}")
+                        raise schema.Error.from_engine(detail, f"{detail['message'].rstrip('.')}. {detail['fix']} See {report_path}")
                 raise RuntimeError(f"{messages[-1000:]} See {report_path}")
             summary = json.loads((dst/"report.json").read_text(encoding="utf8"))
             if summary.get("gas_skipped"):
@@ -1031,6 +1031,12 @@ def bake_domain(context, domain, engine):
                 block(domain.name, "GPU", remedy)
                 write_report(report, report_path)
                 raise RuntimeError(f"{domain.name}.GPU — Gas was skipped. {remedy} See {report_path}")
+            if "recoveries" in summary:
+                report["recoveries"] = summary["recoveries"]
+                # Tick 0 holds the initial poses alone, tick 1 the first frame.
+                report["warnings"] = [worker.going_on(line, first+d["cache_frame_offset"], 1) for line in
+                                      output.splitlines() if line.startswith(b"RECOVERY ")]
+                write_report(report, report_path)
             # This take is temporary and on the destination filesystem.
             # Tick zero contains only initial poses. install_volume validates
             # every grid before changing the scene.

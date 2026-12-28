@@ -118,8 +118,9 @@ blender -b --disable-autoexec --python-exit-code 1 -P examples/run.py -- tower-s
 >
 > **Soft things in Blender** — Keep the scene's own modifiers. Soft Body meshes with an inside bake as solids, sheets and wires as springs.
 > For hair and fur call `v.bake_hair(obj)`. For an emitter select its particle system and call
-> `bpy.ops.physika.particles(device="CPU")`, once. For tears use `physika.tearing`, and for things that hang,
-> stick or snap use `scene.constraint(...)`. Read docs/deformable-agent-guide.md for the entry points and
+> `bpy.ops.physika.particles(device="CPU")`, once. For tears mark edges sharp and set `obj.physika_cloth.tear` in N/m.
+> Things that hang, stick or snap are for plain Python: `scene.constraint(...)`. Read
+> https://github.com/voyager-so/physika/blob/main/docs/deformable-agent-guide.md for the entry points and
 > what to check in each result. Bake a short range through the first contact before the full shot.
 >
 > **New Blender destruction** — Match scene and rigid cache end frames. Leave the wall without
@@ -240,7 +241,8 @@ These are mostly small scenes. Very small ones and the first bake of a session c
 
 Blender 4.5+ on Apple Silicon (macOS 13+), Linux x64 (glibc 2.28+) or Windows x64. Look at [which computer cloth needs](docs/cloth.md#which-computer-it-needs) first.
 
-**From PyPI.** Install into your Blender profile and check it. The last command expects
+**From PyPI.** `uvx` comes with [uv](https://docs.astral.sh/uv/getting-started/installation/). Without it, take the ZIP, as
+below. Install into your Blender profile and check it. The last command expects
 a saved `scene.blend` with an active, dynamic rigid body. For a Cloth modifier on
 a mesh named Curtain, use `uvx physika bake scene.blend --cloth Curtain --json`.
 
@@ -249,6 +251,9 @@ uvx physika install-blender
 uvx physika doctor --json
 uvx physika bake scene.blend --json
 ```
+
+**To update,** run `uvx physika@latest install-blender` and restart Blender. `physika bake` uses the add-on that is in Blender,
+so without that it goes on with the old one. With several Blenders say which: `--blender PATH`.
 
 The bake writes `scene.baked.blend`, refusing existing files unless you pass `--overwrite`. Use `-o result.blend` for
 another destination or `--in-place` to replace the input. [Command line](python/README.md)

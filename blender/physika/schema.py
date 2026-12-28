@@ -167,11 +167,13 @@ def help(module):
                     targets="Save first in Object Mode. Match scene and rigid cache ranges. "
                             "Cloth, Soft Body and Fluid modifiers bake by themselves: v.bake_cloth(obj), "
                             "bpy.ops.physika.bake_soft() and bpy.ops.physika.bake_gas(). Bake what the cloth falls on first.",
-                    output="Check warnings and gas_skipped, then save with external caches. Clear before rebaking.")
+                    output="Check warnings and gas_skipped, then save with external caches. Before rebaking deselect all and call v.clear(): it "
+                           "deletes the scene's rigid, smoke, fire, debris, gas and liquid bakes. v.clear(obj) deletes the bake of one object.")
     if module == "cloth" and module not in MODULES:
         return dict(ok=True, module=module, example='v.cloth(banner, material="denim", pins="Hem"); v.bake_cloth(banner)',
                     targets="One mesh. v.cloth gives it Blender's own Cloth modifier with the fabric's preset, or sets the "
-                            "one it has. Everything else is set on the modifier. v.bake_cloth takes any Cloth modifier.",
+                            "one it has. Without pins the Pin Group stays as it is, pins='' clears it. Everything else is set on the modifier. "
+                            "v.bake_cloth takes any Cloth modifier, and Soft Body.",
                     materials=["cotton", "denim", "jersey", "silk", "leather", "rubber"],
                     options=dict(distance="obj.physika_cloth.distance: Blender's Distances instead of the fabric's thickness",
                                  finer="obj.physika_cloth.finer: cut every edge in half so many times, for finer folds",

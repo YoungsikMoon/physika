@@ -4,6 +4,7 @@ from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from collections import UserString
 import gc
 import os
 import sys
@@ -12,6 +13,7 @@ import time
 import blf
 import bpy
 import numpy as np
+from mathutils import Vector
 from physika import _addon as addon
 sys.path.append(str(Path(__file__).parent)) # after the extension, whose name is that of a folder here
 import cores  # noqa: E402
@@ -39,11 +41,18 @@ def apart(a, b):
     return float(abs(a - b).max())
 
 
+def far(d):
+    """How far two bakes are apart that should be the same, for whoever reads a red test. `d`: m, a frame or a cloth each."""
+    first, most = next(i for i, k in enumerate(d) if k), max(range(len(d)), key=lambda i: d[i])
+    print(f'NOT THE SAME AGAIN on {device}, {bpy.path.basename(bpy.data.filepath)}: {1e3 * d[most]:.3g} mm at most, in comparison {most + 1} of {len(d)}, '
+          f'the first that differs is {first + 1} with {1e3 * d[first]:.3g} mm, {sum(map(bool, d))} differ', flush=True)
+
+
 def again(*d):
-    """The same bake twice: to the bit on the processor. A card adds in another order each time, and a fold may fall the other way."""
-    if device != 'cpu':
-        print(f'the same bake again on {device}: {1e3 * max(d):.2g} mm apart')
-    return max(d) == 0 or device != 'cpu'
+    """The same bake twice, or gone on from one of its frames: to the bit, on a processor and on a card alike."""
+    if max(d):
+        far(d)
+    return max(d) == 0
 
 
 def blenders_time():
@@ -98,8 +107,9 @@ def bakes(root):
     bpy.ops.wm.open_mainfile(filepath=path)
     obj = bpy.data.objects['Sheet']
     assert max(apart(frames[f], shown(obj, f)) for f in (1, 6, 12)) < 1e-6
-    obj.select_set(True)
-    addon.clear()
+    bpy.ops.object.select_all(action='DESELECT') # a script doesn't go by that
+    assert addon.clear()['cleared'] == [] and cloth.modifier(obj).point_cache.is_baked
+    assert [o['object'] for o in addon.clear(obj)['cleared']] == ['Sheet']
     assert not cloth.modifier(obj).point_cache.is_baked and not addon.inspect()['outputs']
 
 
@@ -545,14 +555,16 @@ def folds(root):
     assert addon.bake_cloth(obj)['ok']
 
 
-def held(degrees, thick=0.):
+def held(degrees, thick=0., offset=-1, scale=(1, 1, 1)):
     """A sheet that is held everywhere and folded by a shape key along the diagonal from the first corner of each face to its third, so its points
-    are the same on every device. Upwards, or down if below zero. With a Solidify if `thick`, not centred, as Blender makes it."""
+    are the same on every device. Upwards, or down if below zero. With a Solidify if `thick`, as Blender makes it, not centred, or with this Offset."""
     scene, obj, mod = sheet(n=14, ball=False)
+    obj.scale = scale
     if thick:
         solid = obj.modifiers.new('Solidify', 'SOLIDIFY')
         solid.thickness = thick
         assert solid.offset == -1
+        solid.offset = offset
     obj.vertex_groups.new(name='Pin').add([v.index for v in obj.data.vertices], 1, 'REPLACE')
     mod.settings.vertex_group_mass = 'Pin'
     obj.shape_key_add(name='Basis')
@@ -577,7 +589,17 @@ def teeth(root):
             scene.frame_set(f)
             mesh = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
             mesh.calc_loop_triangles()
-            some += sum(frozenset(t.vertices) not in known for t in mesh.loop_triangles)
+            for t in mesh.loop_triangles: # the points of a Solidify's other side come behind all of the first; its rim has faces of its own
+                own = frozenset(k % len(obj.data.vertices) for k in t.vertices)
+                some += len(own) == 3 and own not in known
+        return some
+
+    def bent():
+        """Whether the cloth itself has a quad that Blender turns."""
+        ours, = cloth.cuts_of(obj)
+        ours.show_viewport = False
+        some = other()
+        ours.show_viewport = True
         return some
 
     def needed():
@@ -613,15 +635,152 @@ def teeth(root):
     scene, obj, mod = held(100, .06)
     save(root, 'teeth')
     addon.bake_cloth(obj)
-    obj.modifiers['Solidify'].show_viewport = False # its own faces are others
     needed()
+    # Its other side counts as well: here the first is folded by 70 degrees, the second by 114, or 104 with Even Thickness. Also where the object is
+    # mirrored, turned inside out or scaled unevenly, and with Offset above -1, up to a cloth that isn't drawn itself, only a shell around it.
+    for fold, offset, scale, even in ((-70, -1, (1, 1, 1), False), (-70, -1, (1, 1, 1), True), (-70, -1, (-1, 1, 1), False), (-70, -1, (-1, -1, -1), True), (70, 1, (1, 1, 1), False),
+                                      (70, 1, (1, -1, 1), False), (80, 0, (1, 1, 1), False), (80, 0, (1, 1, -1), False), (80, .4, (-1, 1, 1), False), (-70, -1, (-1, .8, 1.3), False)):
+        scene, obj, mod = held(fold, .06, offset, scale)
+        solid = obj.modifiers['Solidify']
+        solid.use_even_offset = even
+        save(root, 'teeth')
+        addon.bake_cloth(obj)
+        try:
+            needed()
+            solid.show_viewport = False
+            assert obj.modifiers['Physika Triangulate'] and not bent(), 'the cloth itself is folded far here, this shows nothing'
+        except (AssertionError, ValueError) as exc:
+            raise AssertionError(fold, offset, scale, even, str(exc)) from exc
+        solid.show_viewport = True
+    # Two sides, none folded far: none comes, mirrored or not. With the wrong sign the second of these would get one.
+    for scale in (1, 1, 1), (-1, 1, 1):
+        scene, obj, mod = held(70, .06, -1, scale)
+        save(root, 'teeth')
+        addon.bake_cloth(obj)
+        assert not cloth.cuts_of(obj) and not other(), (scale, other())
+    # An object whose scale is keyed is judged by that of each frame: Blender cuts by its own lengths, and there this is folded by 80 degrees only.
+    for scale in (1, 1, 1.4), (-1, 1, 1.4):
+        scene, obj, mod = held(80)
+        for frame, now in (1, (1, 1, 1)), (12, scale):
+            obj.scale = now if frame > 1 else (scale[0], 1, 1)
+            obj.keyframe_insert('scale', frame=frame)
+        save(root, 'teeth')
+        addon.bake_cloth(obj)
+        assert not cloth.cuts_of(obj) and not other(), (scale, other())
+    # With the cut for large faces missing in front, the one behind is still found: it isn't put there twice, and is taken away.
+    scene, obj, mod = held(100)
+    obj.shape_key_clear()
+    obj.data.clear_geometry()
+    obj.data.from_pydata([(0, 0, 0), (1, 0, 0), (1.5, 1, 0), (.5, 1.5, 0), (-.5, 1, 0)], [], [(0, 1, 2, 3, 4)])
+    for folded, want in (True, ['TRIANGULATE', 'CLOTH', 'TRIANGULATE']), (False, ['TRIANGULATE', 'CLOTH']):
+        cloth.uncut(obj)
+        cloth.cut_at(obj, 1, quad_method='FIXED', ngon_method='CLIP')
+        cloth.as_computed(obj, mod, folded)
+        assert [m.type for m in obj.modifiers] == want, (folded, [m.type for m in obj.modifiers])
+    # What we take for these sides is what Blender draws, whatever Offset says.
+    scene, obj, mod = held(-70, .06)
+    solid = obj.modifiers['Solidify']
+    shape = [np.array(k, 'i4') for k in ([v for p in obj.data.polygons for v in p.vertices], [p.loop_start for p in obj.data.polygons])]
+    part, reader = SimpleNamespace(obj=obj, mod=mod), SimpleNamespace(off=(), metres=1.)
+    mod.show_viewport = False # its shape key alone
+    for f in 6, 12:
+        scene.frame_set(f)
+        for solid.offset, solid.thickness, solid.use_even_offset in (-1, .06, False), (-1, .06, True), (.4, .06, False), (0, .06, False), (1, .06, True), (1, -.06, False):
+            solid.show_viewport = False
+            x = np.array([v.co for v in obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices], float)
+            solid.show_viewport = True
+            y = np.array([v.co for v in obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices], float)
+            *_, ends, even = cloth.solid(part, shape, reader)
+            sides = cloth.shells(x, *shape, ends, even)
+            off = min(abs(np.vstack(k) - y).max() for k in (sides, sides[::-1]))
+            assert off < (2e-3 if even else 1e-5), (f, solid.offset, solid.thickness, even, off) # of 60 mm
+    # Where that can't be told the cloth itself is judged, as without a Solidify.
+    assert cloth.solid(part, shape, reader)
+    for key, value, back in ('vertex_group', 'Pin', ''), ('thickness_clamp', 1, 0), ('solidify_mode', 'NON_MANIFOLD', 'EXTRUDE'), ('use_quality_normals', True, False), ('use_rim_only', True, False):
+        setattr(solid, key, value)
+        assert cloth.solid(part, shape, reader) is None, key
+        setattr(solid, key, back)
+    second = obj.modifiers.new('Second', 'SOLIDIFY')
+    assert cloth.solid(part, shape, reader) is None
+    obj.modifiers.remove(second)
+    assert cloth.solid(part, shape, reader)
+    solid.keyframe_insert('thickness', frame=1)
+    assert cloth.solid(part, shape, reader) is None
     # One that falls and folds as it likes, with a Solidify as most have it.
     scene, obj, mod = sheet(n=40)
     obj.modifiers.new('Solidify', 'SOLIDIFY').thickness = .005
     save(root, 'teeth')
     addon.bake_cloth(obj)
-    obj.modifiers['Solidify'].show_viewport = False
     assert not other(), other()
+
+
+def creased(root):
+    """Quads that Blender cuts from their second corner on the first frame: the others keep their guard, as long as that draws fewer wrong in all.
+    When a fold counts, and a second bake."""
+    def judged(at_first, now, scale=(1, 1, 1)):
+        mesh = bpy.data.meshes.new('Quads')
+        mesh.from_pydata(at_first, [], [(0, 1, 2, 3), (4, 5, 6, 7)])
+        shape = cloth.shape_of(mesh)
+        take = SimpleNamespace(quads=[cloth.quads((*shape, 8), shape[2])], cuts=[0, 8], solid=[None], folded=set(), turns=[[0, 0]])
+        cloth.Take.judge(take, np.array(now, 'f8') * scale, None, dict(turned=[np.diag(scale)]))
+        return int((~take.quads[0][1]).sum()), bool(take.folded)
+    flat = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0)]
+    over = lambda x, h: (*x, h)
+    bent = [flat[0], over((.4, .6), .1), *flat[2:]] # its second corner lies over the diagonal between the first and the third
+    both = [*bent[:5], over((3.4, .6), .1), *flat[6:]]
+    assert judged(flat, flat) == (2, False) and judged(flat, bent) == (2, True)
+    assert judged(bent, bent) == (1, False) and judged(bent, both) == (1, False) and judged(bent, [*flat[:4], *both[4:]]) == (1, True) # none, one and two wrong by itself, one with it
+    steep = [(0, 0, 0), (1, 0, .7), (1, 1, 0), (0, 1, .7), *flat[4:]] # just short of a right angle, and beyond it in the world
+    assert not judged(flat, steep)[1] and not judged(flat, steep, (1, 1, 3))[1] and judged(flat, [(a, b, 1.1 * c) for a, b, c in steep], (1, 1, .3))[1]
+
+    # What was counted during the bake is what Blender draws, and the better of the two is there.
+    chosen = []
+    for many, thick in (0, 0), (1, 0), (6, 0), (30, 0), (6, .02), (30, .02): # the last two mirrored and with a Solidify, whose both sides count
+        scene, obj, mod = sheet(n=16)
+        x, faces = [v.co.copy() for v in obj.data.vertices], [tuple(p.vertices) for p in obj.data.polygons]
+        for k in np.random.default_rng(many).choice(len(faces), many, replace=False):
+            a, b, c, d = faces[k]
+            faces[k] = b, c, d, a
+            x[a] = x[c] + .3 * (x[a] - x[c]) + Vector((0, 0, .01)) # over the diagonal between its neighbours
+        obj.data.clear_geometry()
+        obj.data.from_pydata(x, [], faces)
+        if thick:
+            obj.scale.x = -1
+            obj.modifiers.new('Solidify', 'SOLIDIFY').thickness = thick
+        save(root, 'creased')
+        addon.bake_cloth(obj)
+        take = list(cloth.takes.values())[-1]
+        known, ours = {tuple(sorted(t)) for t in take.read[0][0]['triangle'].tolist()}, cloth.cuts_of(obj)
+
+        def wrong():
+            some = 0
+            for f in range(1, 13):
+                scene.frame_set(f)
+                e = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                mesh = e.to_mesh()
+                mesh.calc_loop_triangles()
+                n = len(obj.data.vertices)
+                some += len({k for k in ((min(t.vertices) // n, tuple(sorted({v % n for v in t.vertices}))) for t in mesh.loop_triangles) if len(k[1]) == 3 and k[1] not in known}) // 2
+                e.to_mesh_clear()
+            return some
+        with_it = wrong() if ours else None
+        for m in ours:
+            m.show_viewport = False
+        assert not many or take.turns[0][0] == wrong(), (many, take.turns, wrong()) # without any odd one it stops at the first fold
+        assert not ours or take.turns[0][1] == with_it, (many, take.turns, with_it)
+        assert bool(ours) == (take.turns[0][0] > take.turns[0][1]), (many, take.turns)
+        chosen.append(bool(ours))
+    assert chosen[0] and not chosen[3], chosen
+
+    scene, obj, mod = sheet()
+    judge = cloth.Take.judge
+    for fold in True, False: # over the first bake, without Delete Bake
+        cloth.Take.judge = (lambda self, *_: self.folded.add(0)) if fold else (lambda self, *_: None)
+        try:
+            addon.bake_cloth(obj)
+        finally:
+            cloth.Take.judge = judge
+        assert bool(cloth.cuts_of(obj)) == fold, list(obj.modifiers)
 
 
 def pinned(root):
@@ -1089,8 +1248,9 @@ def tangled(root):
     def doubtful(take, *args):
         for f in take.found:
             take.found[f], take.pulled[f] = (True, None), 2.
-        while take.still and not any('Until it comes free' in line for line in map(str, w.lines)) and time.monotonic() < late: # until the panel was drawn
-            time.sleep(.01)
+        # Until the panel was drawn. Outside of Python, as our worker waits: in 4.5 Blender's thread draws nothing while one is in it, see cloth_fields.
+        while take.still and not any('Until it comes free' in line for line in map(str, w.lines)) and time.monotonic() < late:
+            cloth.cloth_fields.gate.cloth_gate_rest(cloth.cloth_fields.gate.cloth_gate_turn(), .01)
         during.append(' '.join(map(str, w.lines)))
         return judge(take, *args)
     cloth.Take.judge, w, late, during = doubtful, Window(up), time.monotonic() + 60, []
@@ -1611,6 +1771,25 @@ def changing(root):
     assert max(map(apart, want[:4], now)) < 1e-5 and all(apart(a, b) > 1e-4 for a, b in zip(want[4:], now[4:]))
 
 
+def repinned(root):
+    """Another fabric leaves the pins, and pins='' takes them off."""
+    scene, obj, mod = sheet(end=3, ball=False)
+    obj.vertex_groups.new(name='Pin').add([v.index for v in obj.data.vertices if v.co.y > .49], 1, 'REPLACE')
+    assert addon.cloth(obj, 'silk')['pins'] is None and addon.cloth(obj, 'silk', pins='Pin')['pins'] == 'Pin'
+    assert addon.cloth(obj, 'denim')['pins'] == 'Pin' == mod.settings.vertex_group_mass
+    assert addon.cloth(obj, 'denim', pins='')['pins'] is None and not mod.settings.vertex_group_mass
+    s = mod.settings
+    s.mass, s.vertex_group_mass = .777, 'Pin'
+    for wrong in 'Pim', False, 0, True, 3, UserString(''):
+        was = s.mass, s.tension_stiffness, s.vertex_group_mass
+        try:
+            addon.cloth(obj, 'leather', pins=wrong)
+        except addon.Error:
+            assert (s.mass, s.tension_stiffness, s.vertex_group_mass) == was, wrong
+        else:
+            raise AssertionError(f'{wrong!r} is no group')
+
+
 def walked(root):
     """Each slider from each preset and from a new modifier, two powers of ten down and up: its own property goes with it all the way,
     nothing jumps, and a preset is the measured fabric. Only the weight stops at the lightest fabric."""
@@ -1721,7 +1900,7 @@ def presets():
     assert cloth.fabric(mod.settings)[0] == 'jersey', cloth.fabric(mod.settings)
 
 
-TESTS = bakes, halfway, between, stopped, fails, pressed, needs, ends, undone, above, clear, folds, teeth, pinned, rest, shrinks, sewn, windy, fielded, painted, pairs, excluded, filled, carried, paired, tangled, doubted, later, comes, finer, torn, plays, everyday, changing, walked, refused
+TESTS = bakes, halfway, between, stopped, fails, pressed, needs, ends, undone, above, clear, folds, teeth, creased, pinned, rest, shrinks, sewn, windy, fielded, painted, pairs, excluded, filled, carried, paired, tangled, doubted, later, comes, finer, torn, repinned, plays, everyday, changing, walked, refused
 
 def half(devices):
     """All, or with PHYSIKA_HALF=card or processor only those: where another computer runs the other half on the same files."""

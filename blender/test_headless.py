@@ -6,6 +6,7 @@ from fractions import Fraction
 import hashlib
 from importlib import import_module
 import json
+from queue import SimpleQueue
 from statistics import median
 import struct
 from time import perf_counter
@@ -236,7 +237,7 @@ def panel_checks():
     assert addon._bake_label(translated) == "Baked · 1234 frames"
     addon.clear()
     panel = Mock()
-    job = SimpleNamespace(scene=scene, first=5, last=120, completed=29, timer=True, window=object())
+    job = SimpleNamespace(scene=scene, first=5, last=120, completed=29, timer=True, window=object(), going_on=None)
     with patch.object(addon, "active_bake", job):
         for window, text in [(job.window, "Baking · Esc to cancel"), (object(), "Baking")]:
             addon.PHYSIKA_PT_scene.draw(panel, SimpleNamespace(scene=scene, window=window))
@@ -640,6 +641,12 @@ def scene_checks(root, driver_frames=(1, 2) * 30):
         assert all(detail[key] in str(exc) for key in ("code", "message", "fix")), exc
     else:
         raise AssertionError("Missing liquid failure")
+    # A take that went on after the graphics stopped says so, in frames.
+    said = []
+    assert list(liquid_progress(type("Pour", (list,), dict(returncode=0))([b"PROGRESS 1 64", b"RECOVERY 1", b"PROGRESS 2 64"]), 10, said)) == [0, 1]
+    assert said == ["The graphics stopped. Going on from frame 11."]
+    assert [addon.worker.going_on(b"RECOVERY %d" % n, 10, 1) for n in (0, 1, 4)] == [
+        f"The graphics stopped. Going on from frame {n}." for n in (10, 10, 13)]
 
     original_engine, original_export, original_populate = addon.ENGINE, addon.export, addon.cache.populate
     fake_engine = root / "fake-engine"
@@ -731,10 +738,14 @@ def scene_checks(root, driver_frames=(1, 2) * 30):
         yield b"ERROR " + json.dumps(detail).encode()
         request.returncode = 1
 
-    for attempt, (code, kernel) in enumerate((("pressure.graph", "pressure_cycle room sum"),
-                                              ("smoke.trace", "smoke_correct"))):
-        detail = dict(ok=False, code=code, module=code.split(".")[0], message=f"Bound exceeded in {kernel}",
-                      fix="Report this bake to Physika.")
+    # What the driver said about a hang is for the report, not for the user.
+    raw = "Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)"
+    for attempt, (code, message, fix, extra) in enumerate((
+            ("pressure.graph", "Bound exceeded in pressure_cycle room sum", "Report this bake to Physika.", {}),
+            ("smoke.trace", "Bound exceeded in smoke_correct", "Report this bake to Physika.", {}),
+            ("gpu.hang", "The Mac's graphics stopped answering.", "Close other programs that use them, then bake again.",
+             dict(detail=raw)))):
+        detail = dict(ok=False, code=code, module=code.split(".")[0], message=message, fix=fix, **extra)
         with patch.object(addon.worker.Request, "__iter__", fault):
             try:
                 addon.bake()
@@ -745,7 +756,7 @@ def scene_checks(root, driver_frames=(1, 2) * 30):
             try:
                 bpy.ops.physika.bake()
             except RuntimeError as exc:
-                assert kernel in str(exc) and detail["fix"] in str(exc), exc
+                assert f"{message.rstrip('.')}. {fix}" in str(exc) and raw not in str(exc), exc
             else:
                 raise AssertionError("Operator accepted a failed bake")
         assert not world.point_cache.is_baked and addon.active_bake is None
@@ -788,8 +799,9 @@ def scene_checks(root, driver_frames=(1, 2) * 30):
 
 
 def clear_checks(root):
-    """Clear takes the bake of what is selected. When nothing selected has one it takes the scene's, that is the rigid bodies with what
-    came of them, gas and liquid, and never the cache of a cloth, a soft body, hair or particles."""
+    """v.clear() takes what v.bake() has made and v.clear(obj) the bake of one object. The button takes the bake of what is
+    selected. When nothing selected has one it takes the scene's, that is the rigid bodies with what came of them, gas and liquid, and never the
+    cache of a cloth, a soft body, hair or particles."""
     bpy.ops.wm.read_homefile(use_empty=True)
     sc, last = bpy.context.scene, 4
     sc.frame_end = last
@@ -834,11 +846,12 @@ def clear_checks(root):
     # Before the first bake, and twice: a script may clear as a precaution, whatever is selected.
     for names in (box.name,), ("Native",), ():
         choose(*names)
-        addon.clear()
-        assert not baked() and not bpy.ops.physika.clear.poll()
+        nothing = dict(ok=True, cleared=[])
+        assert addon.clear() == nothing and not baked() and not bpy.ops.physika.clear.poll()
         addon.bake()
         choose(*names)
-        assert baked() == {"rigid"} and addon.clear() is addon.clear() is None and not baked(), (names, baked())
+        assert baked() == {"rigid"}, baked()
+        assert [o["kind"] for o in addon.clear()["cleared"]] == ["rigid"] and addon.clear() == nothing and not baked(), (names, baked())
     addon.bake_cloth(ours)
     addon.bake_cloth(soft)
     with bpy.context.temp_override(point_cache=caches()["native"], object=native, active_object=native):
@@ -850,15 +863,23 @@ def clear_checks(root):
     everything = {"rigid", "ours", "soft", "native", "dots", "hair"}
     assert baked() == everything, baked()
     own = everything - {"rigid"} # each an object's own
-    for clear in addon.clear, bpy.ops.physika.clear:
-        choose("Camera")
-        clear()
-        assert baked() == own, baked()
-        # With nothing left that it may take a script goes on, and the button doesn't say that it did something.
-        for names in ("Camera",), (box.name,), ("Native", "Camera"):
-            choose(*names)
-            assert clear() == (None if clear is addon.clear else {'CANCELLED'}) and baked() == own, (names, baked())
+    for names in ("Ours",), ("Soft", "Camera"), ("Hairy", "Dots"):
+        choose(*names)
+        assert addon.clear()["cleared"] == [] and baked() == everything, (names, baked())
+    for names in ("Camera",), (), ("Native",), ("Hairy",), ("Ours", box.name), (box.name,):
+        choose(*names)
+        assert [o["kind"] for o in addon.clear()["cleared"]] == ["rigid"] and baked() == own, (names, baked())
+        assert addon.clear()["cleared"] == [] == addon.clear(camera)["cleared"] == addon.clear(native)["cleared"] and baked() == own, (names, baked())
         addon.bake()
+    choose("Camera")
+    assert bpy.ops.physika.clear() == {'FINISHED'} and baked() == own, baked()
+    # With nothing left that it may take the button doesn't say that it did something. Nor does it take hair that isn't selected, but its liquid.
+    bpy.data.objects["Camera"]["physika_water_source"] = bpy.data.objects["Hairy"]
+    for names in ("Camera",), (box.name,), ("Native", "Camera"), ():
+        choose(*names)
+        assert bpy.ops.physika.clear() == {'CANCELLED'} and baked() == own, (names, baked())
+    del bpy.data.objects["Camera"]["physika_water_source"]
+    addon.bake()
     # Undo brings it back, as it does without a selection.
     for names in (), ("Camera",):
         choose(*names)
@@ -869,12 +890,177 @@ def clear_checks(root):
         bpy.ops.ed.undo_push(message="cleared")
         bpy.ops.ed.undo()
         assert baked() == kept, (names, baked(), kept)
-        if not names: # this one took the bakes of cloth, soft body and particles, too, and undo gave them back
-            assert kept == everything
+        assert kept == everything
+    bpy.data.objects["Ours"]["physika_domain"] = bpy.data.objects["Cube"] # as the cloth importer of 0.3 left it
     choose("Ours", "Camera")
-    addon.clear()
-    assert baked() == everything - {"ours"}, baked()
+    assert bpy.ops.physika.clear() == {'FINISHED'} and baked() == everything - {"ours"}, baked()
+    choose("Hairy")
+    assert bpy.ops.physika.clear() == {'FINISHED'} and baked() == everything - {"ours", "hair"}, baked()
+    choose()
+    left = baked()
+    for name, key, kind in ("Dots", "dots", "particles"), ("Soft", "soft", "soft_body"):
+        assert [(o["kind"], o["object"]) for o in addon.clear(bpy.data.objects[name])["cleared"]] == [(kind, name)]
+        left -= {key}
+        assert baked() == left, baked()
+    # An emitter whose baked system was removed plays nothing, and is in nobody's way.
+    dots, point = bpy.data.objects["Dots"], lambda: bpy.context.scene.rigidbody_world.point_cache # undo has made them anew
+    import_module(".particles", addon.__name__).bake(bpy.context, dots, addon.executable(), root)
+    dots.modifiers.remove(dots.modifiers["It"])
+    assert "physika_particles" in dots and not dots.particle_systems and point().is_baked
+    choose("Cube")
+    assert bpy.ops.physika.clear() == {'FINISHED'} and not point().is_baked
+    addon.bake()
+    choose()
+    assert [o["kind"] for o in addon.clear(scene=bpy.context.scene)["cleared"]] == ["rigid"] and not point().is_baked
     print("PASS Clear by selection", flush=True)
+
+
+def left_by_clear(root):
+    """What the button and v.clear() leave of a scene with a bake of every kind, for each selection, with the rigid bake and without.
+    Runs with 0.4.0, too: WAS is from there."""
+    part = lambda name: import_module("." + name, addon.__name__)
+    base = root / "table"
+    base.mkdir()
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene, last = bpy.context.scene, 3
+    scene.frame_end = last
+    floor, crate = box((0, 0, -1), 2, 'PASSIVE'), box((0, 9, .65), .2)
+    floor.name, crate.name = "Floor", "Crate"
+    scene.rigidbody_world.point_cache.frame_end = last
+    scene.collection.objects.link(bpy.data.objects.new("Camera", bpy.data.cameras.new("Camera")))
+
+    def solid(name, x, size=.4):
+        bpy.ops.mesh.primitive_cube_add(size=size, location=(x, 0, .3))
+        bpy.context.object.name = name
+        return bpy.context.object
+
+    def grid(name, x, kind):
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, location=(x, 20, 1))
+        obj = bpy.context.object
+        obj.name = name
+        mod = obj.modifiers.new("It", kind)
+        cache = obj.particle_systems[0].point_cache if kind == 'PARTICLE_SYSTEM' else mod.point_cache
+        cache.frame_end = last
+        return obj, cache
+    cloth, soft, (native, cache) = grid("Cloth", 0, 'CLOTH')[0], grid("Soft", 4, 'SOFT_BODY')[0], grid("Native", 8, 'CLOTH')
+    dots, hairy = grid("Dots", 12, 'PARTICLE_SYSTEM')[0], grid("Hairy", 16, 'PARTICLE_SYSTEM')[0]
+    for obj, kind in (dots, 'EMITTER'), (hairy, 'HAIR'):
+        settings = obj.particle_systems[0].settings
+        settings.type, settings.count = kind, 9
+    dots.particle_systems[0].settings.frame_end = 1
+    hairy.particle_systems[0].use_hair_dynamics = True
+    data = bpy.data.hair_curves.new("Groom")
+    data.add_curves([5] * 3)
+    data.position_data.foreach_set("vector", [v for i in range(3) for k in range(5) for v in (24 + i * .1, 0, 1 + k * .05)])
+    groom = bpy.data.objects.new("Groom", data)
+    scene.collection.objects.link(groom)
+    bpy.ops.wm.save_as_mainfile(filepath=str(base / "table.blend"))
+
+    def choose(*names):
+        for o in bpy.context.scene.objects:
+            o.select_set(o.name in names)
+        bpy.context.view_layer.objects.active = bpy.data.objects[names[0]] if names else None
+    addon.bake_cloth(cloth)
+    addon.bake_cloth(soft)
+    with bpy.context.temp_override(point_cache=cache, object=native, active_object=native):
+        bpy.ops.ptcache.bake(bake=True)
+    part("particles").bake(bpy.context, dots, addon.executable(), base)
+    for name in "Hairy", "Groom":
+        choose(name)
+        assert bpy.ops.physika.bake_strands() == {'FINISHED'}
+    solid("Pool", 0)
+    addon.liquid(bpy.data.objects["Pool"], voxel=.08)
+    addon.bake()
+    solid("Study", .6)
+    addon.liquid(bpy.data.objects["Study"], voxel=.08)
+    addon.bake_liquid("Study", colliders=[floor]) # after the world's: v.bake() replaces it
+    manta, retire = part("manta_import"), part("dust").retire
+    gas, sea = bpy.data.objects.new("Gas", bpy.data.volumes.new("Gas")), bpy.data.objects.new("Sea 1", bpy.data.meshes.new("Sea"))
+    for obj, x, playback in (gas, 30, manta.playback), (sea, 34, addon.liquid_objects):
+        scene.collection.objects.link(obj)
+        if obj == sea:
+            sea["physika_first"], sea["physika_liquid"] = True, "Sea"
+        manta.install_playback(scene, solid(obj.name + " domain", x), obj, playback, retire, frames=[obj])
+    frame = {o["physika_liquid"]: o for o in addon.liquid_objects(scene)}
+    frame["Pool"].name, frame["Study"].name = "Pool 1", "Study 1"
+    choose()
+    bpy.ops.wm.save_mainfile()
+
+    def left():
+        o, water = bpy.data.objects, {k["physika_liquid"] for k in addon.liquid_objects(bpy.context.scene)}
+        return {name for name, there in dict(
+            rigid=bpy.context.scene.rigidbody_world.point_cache.is_baked, cloth=o["Cloth"].modifiers["It"].point_cache.is_baked,
+            soft=o["Soft"].modifiers["It"].point_cache.is_baked, native=o["Native"].modifiers["It"].point_cache.is_baked,
+            dots="physika_particles" in o["Dots"], hairy=o["Hairy"].particle_systems[0].point_cache.is_baked,
+            groom=part("strands_curves").modifier(o["Groom"]) is not None, gas=any(manta.playback(bpy.context.scene)),
+            sea="Sea" in water, pool="Pool" in water, study="Study" in water).items() if there}
+    everything, table = left(), {}
+    assert len(everything) == 11, everything
+    for row in WAS:
+        for call in "button", "function":
+            for rigid in True, False:
+                where = root / f"case{len(table)}"
+                shutil.copytree(base, where)
+                bpy.ops.wm.open_mainfile(filepath=str(where / "table.blend"))
+                if not rigid:
+                    with bpy.context.temp_override(point_cache=bpy.context.scene.rigidbody_world.point_cache):
+                        assert bpy.ops.ptcache.free_bake() == {'FINISHED'}
+                before = left()
+                assert before == (everything if rigid else everything - {"rigid"}), before
+                for name in row: # a domain or a source hides behind its bake
+                    bpy.data.objects[name].hide_viewport = False
+                    bpy.data.objects[name].hide_set(False)
+                choose(*row)
+                assert {o.name for o in bpy.context.selected_objects} == set(row), row
+                bpy.ops.physika.clear() if call == "button" else addon.clear()
+                table[row, call, rigid] = " ".join(sorted(before - left()))
+    return table
+
+
+# What the published 0.4.0 deletes with these selected, by the button and by v.clear() alike, with the rigid bake and without. Run in 5.2.1 and 4.5.18.
+WAS = {
+    (): ("cloth dots gas pool rigid sea soft study", "cloth dots gas pool sea soft study"),
+    ("Camera",): ("gas pool rigid sea study", "gas pool sea study"),
+    ("Crate",): ("rigid", "gas pool sea study"),
+    ("Cloth",): ("cloth", "cloth"),
+    ("Soft",): ("soft", "soft"),
+    ("Native",): ("gas pool rigid sea study", "gas pool sea study"),
+    ("Dots",): ("dots", "dots"),
+    ("Hairy",): ("gas pool rigid sea study", "gas pool sea study"),
+    ("Groom",): ("gas pool rigid sea study", "gas pool sea study"),
+    ("Gas",): ("gas", "gas"),
+    ("Gas domain",): ("gas", "gas"),
+    ("Sea 1",): ("sea", "sea"),
+    ("Sea 1 domain",): ("sea", "sea"),
+    ("Pool 1",): ("pool", "pool"),
+    ("Pool",): ("pool", "pool"),
+    ("Study 1",): ("study", "study"),
+    ("Study",): ("study", "study"),
+    ("Crate", "Pool 1"): ("pool rigid", "pool"),
+    ("Crate", "Study 1"): ("rigid study", "study"),
+    ("Crate", "Gas"): ("gas rigid", "gas"),
+    ("Crate", "Cloth"): ("cloth rigid", "cloth"),
+    ("Cloth", "Camera"): ("cloth", "cloth"),
+    ("Cloth", "Pool 1"): ("cloth pool", "cloth pool"),
+    ("Hairy", "Cloth"): ("cloth", "cloth"),
+    ("Hairy", "Pool 1"): ("pool", "pool"),
+    ("Crate", "Hairy"): ("rigid", "gas pool sea study"),
+}
+# With hair selected the button deletes the hair now.
+HAIR = {("Hairy",): ("hairy", "hairy"), ("Groom",): ("groom", "groom"), ("Hairy", "Cloth"): ("cloth hairy", "cloth hairy"),
+        ("Hairy", "Pool 1"): ("hairy pool", "hairy pool"), ("Crate", "Hairy"): ("hairy rigid", "hairy")}
+
+
+def table_checks(root):
+    """Clear deletes what it did in 0.4.0, but v.clear() no cloth, soft body or emitter, and neither does the button with nothing selected."""
+    own = {"cloth", "soft", "dots"}
+    for (row, call, rigid), gone in left_by_clear(root).items():
+        there = HAIR if call == "button" and row in HAIR else WAS
+        want = set(there[row][not rigid].split())
+        if call == "function" or not row:
+            want -= own
+        assert set(gone.split()) == want, (row, call, rigid, gone, want)
+    print("PASS Clear as in 0.4.0, selection by selection", flush=True)
 
 
 def format_check(root):
@@ -1589,6 +1775,23 @@ def intent_checks(root):
     assert addon.dust.COLORS.keys() == addon.help("smoke")["presets"].keys()
     assert "implicit" not in row and "implicit" not in scene["physika_intent"]
     assert addon.help("fracture")["presets"]["wood"]["density"] == 650
+    # While a bake goes on after a stop of the graphics the panel says so, until the next new frame. The report keeps it.
+    sentence = "The graphics stopped. Going on from frame 151."
+    job = addon._Bake()
+    job.scene, job.window, job.timer, job.first, job.last = scene, None, True, 1, 250
+    job.requests, job.warnings, job.completed = SimpleQueue(), [], 212
+    said = []
+    layout = Mock()
+    layout.box.return_value.label.side_effect = lambda text, **_: said.append(text)
+    def shown(*lines):
+        job.process = lines
+        job.drain()
+        said.clear()
+        with patch.object(addon, "active_bake", job), patch.object(addon, "_draw_fire_preview"):
+            addon.PHYSIKA_PT_scene.draw(Mock(layout=layout), Mock(scene=scene, window=None))
+        return sentence in said
+    assert not shown(b"PROGRESS 212 250") and shown(b"RECOVERY 150") and shown()
+    assert not shown(b"PROGRESS 213 250") and job.warnings == [sentence]
     job = addon._Bake()
     job.process = Mock(returncode=1)
     job.scene = scene
@@ -3248,6 +3451,7 @@ if __name__ == "__main__":
         field_checks(root)
         liquid_refusal_checks()
         clear_checks(root)
+        table_checks(root)
         scene_checks(root)
         if not shared:  # The Unix suite runs this once in its own installed profile.
             engine_checks(root)

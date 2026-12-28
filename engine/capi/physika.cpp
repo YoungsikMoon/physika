@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "cli.h"
+#include "gpu/backend.h"
 #include "world/module.h"
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 using namespace physika::core;
@@ -14,8 +16,9 @@ struct vs_world {
   bool device = false;
   uint64_t budget, disk_budget, written = 0;
   vsim::Catalog catalog;
-  std::string error, checkpoint, saved_pack;
-  uint64_t saved_bytes = 0;
+  std::string error, checkpoint;
+  std::map<int64_t, uint64_t> checkpoints;
+  std::function<void(uint64_t)> before_frames;
   int64_t last = -1;
   bool busy = false, sampling = false, closed = false;
   std::optional<bool> writing;
@@ -121,6 +124,7 @@ bool publish(vs_world &w, const Generation &g, const vs_callbacks &cb) {
   Write output;
   if (cb.write) {
     output = [&, sink = writer(cb.write, cb.ctx)](const Block &block, const void *src) {
+      if (w.before_frames) w.before_frames(block.bytes);
       if (block.bytes > w.disk_budget - w.written)
         throw Error("world.disk", "Take exceeds disk budget", "Increase disk budget or reduce tick count",
                     block.pack, {}, w.written + std::min(block.bytes, UINT64_MAX - w.written));
@@ -258,11 +262,12 @@ extern "C" int vs_save(vs_world *w, vs_write_chunk write, void *ctx, const char 
     if (!write || !index) throw Error("abi.save", "Missing writer or index", "Supply both destinations");
     auto sink = writer(write, ctx);
     uint64_t used = w->written, bytes = 0;
-    std::string pack;
+    int64_t tick = -1;
     w->checkpoint = w->engine.save([&](const Block &block, const void *src) {
-      if (pack.empty()) {
-        pack = block.pack;
-        if (pack == w->saved_pack) used -= w->saved_bytes;
+      if (tick < 0) {
+        tick = std::stoll(block.pack.substr(std::strlen("checkpoint-")));
+        // Saved again, a tick replaces its own pack.
+        if (auto old = w->checkpoints.find(tick); old != w->checkpoints.end()) used -= old->second;
       }
       if (block.bytes > w->disk_budget - used - bytes)
         throw Error("world.disk", "Checkpoint exceeds disk budget", "Increase disk budget");
@@ -270,8 +275,7 @@ extern "C" int vs_save(vs_world *w, vs_write_chunk write, void *ctx, const char 
       bytes += block.bytes;
     });
     w->written = used + bytes;
-    w->saved_pack = std::move(pack);
-    w->saved_bytes = bytes;
+    w->checkpoints[tick] = bytes;
     *index = w->checkpoint.c_str();
     return VS_OK;
   });
@@ -303,7 +307,16 @@ int physika::cli::replay(vs_world &w, uint32_t threads, gpu::Session *session,
     auto info = world::defaults({threads, 0, w.budget, 0, w.disk_budget});
     info.session = session;
     w.engine = world::World(info);
-    if (session) session->discard();
+    if (session) {
+      session->discard();
+      // Without a device a world skips smoke. A take that has some must not
+      // go on without it.
+      try {
+        gpu::acquire(session);
+      } catch (const Error &e) {
+        throw gpu::stopped("gpu.lost", e.what());
+      }
+    }
     auto read = reader(cb.read, cb.ctx);
     w.engine.load(vsim::load(manifest, scene, read, w.budget));
     if (!checkpoint.empty()) w.engine.restore(checkpoint, read);
@@ -345,11 +358,17 @@ void physika::cli::copy_prefix(vs_world &w, const std::filesystem::path &source,
 }
 
 bool physika::cli::host_sampled(const vs_world &w) { return w.engine.host_sampled(); }
+bool physika::cli::can_go_on(const vs_world &w) { return w.engine.can_go_on(); }
+void physika::cli::before_frames(vs_world &w, std::function<void(uint64_t)> call) { w.before_frames = std::move(call); }
 
-void physika::cli::retire_checkpoint(vs_world &w, uint64_t bytes) {
-  if (bytes > w.written - w.saved_bytes) throw Error("cli.pack", "Checkpoint size changed", "Check take storage");
-  w.written -= bytes;
+const std::map<int64_t, uint64_t> &physika::cli::checkpoints(const vs_world &w) { return w.checkpoints; }
+void physika::cli::retire_checkpoint(vs_world &w, int64_t tick, bool freed) {
+  auto old = w.checkpoints.find(tick);
+  if (old == w.checkpoints.end()) return;
+  if (freed) w.written -= old->second;
+  w.checkpoints.erase(old);
 }
+bool physika::cli::between_frames(const vs_world &w) { return w.engine.between_frames(); }
 
 int64_t physika::cli::last_tick(const vs_world &w) { return w.last; }
 

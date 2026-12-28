@@ -12,6 +12,8 @@ The `physika` command runs `physika_cli`. Inside Blender, import `physika` for t
 
 For the commands below use a saved scene with a camera and an active dynamic rigid body through frame 120.
 Run it from PyPI with `uvx physika`, or install it once with `uv tool install physika` and drop the `uvx`.
+The commands use the add-on that is in Blender. After an update run `uvx physika@latest install-blender`, or `physika install-blender`
+with the new package, or they go on with the old one. It takes the first Blender that it finds: say which with `--blender PATH`.
 
 ```sh
 uvx physika install-blender
@@ -37,9 +39,9 @@ records as returned by `v.intent()`. Inspection leaves size-dependent resolution
 Use `physika_cli.help("smoke")` for the schema
 and catch `physika_cli.Error` to read its `report`.
 
-Use `physika help fire --json` for [Blender fire controls](../docs/smoke-fire.md).
-For existing gas setups run the [domain operator](../docs/bake-with-physika.md#run-headlessly).
-Check `gas_skipped` and warnings before exporting. [Pre-warm GPU workers](../docs/standalone.md#pre-warm-gpu-workers)
+Use `physika help fire --json` for [Blender fire controls](https://github.com/voyager-so/physika/blob/main/docs/smoke-fire.md).
+For existing gas setups run the [domain operator](https://github.com/voyager-so/physika/blob/main/docs/bake-with-physika.md#run-headlessly).
+Check `gas_skipped` and warnings before exporting. [Pre-warm GPU workers](https://github.com/voyager-so/physika/blob/main/docs/standalone.md#pre-warm-gpu-workers)
 with the installed driver and the worker account.
 
 Use `physika export-vdb shot.vsim -o volumes` or `pk.Take("shot.vsim").export_vdb("volumes")`
@@ -71,11 +73,11 @@ of `(tick, fraction, table, columns)` samples. The destination must be new or em
 
 Bake disables script auto-execution and uses the saved active scene. Pass `--overwrite` to replace an existing output.
 Only `--in-place` can replace the input. Its directory must be writable for temporary frames.
-See [reports and Python API](../skills/physika/SKILL.md) and [coverage](../blender/README.md#coverage).
+See [reports and Python API](https://github.com/voyager-so/physika/blob/main/skills/physika/SKILL.md) and [coverage](https://github.com/voyager-so/physika/blob/main/blender/README.md#coverage).
 
 ## Build from source
 
-Build on the target platform with the [extension's build requirements](../blender/README.md#build-from-source).
+Build on the target platform with the [extension's build requirements](https://github.com/voyager-so/physika/blob/main/blender/README.md#build-from-source).
 The wheel build includes a fresh extension ZIP. Linux needs readelf for the glibc tag.
 
 ```sh

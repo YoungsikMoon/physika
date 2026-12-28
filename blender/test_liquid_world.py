@@ -214,6 +214,7 @@ with tempfile.TemporaryDirectory() as tmp:
     trough=min(heights)
     assert .35<trough<.7 and max(heights[heights.index(trough):])>trough+.04, heights
     sc.frame_set(1)
+    bpy.ops.object.select_all(action='DESELECT') # with the crate selected its water would stay, and hide the pool
     v.clear()
     # A centered light box must bob without picking up lateral thrust
     # from the discrete pressure quadrature in still water.
@@ -225,6 +226,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert np.linalg.norm(still[:,:2],axis=1).max()<.02,still
     assert still[:,2].min()>.55 and np.ptp(still[:,2])>.04,still
     sc.frame_set(1)
+    bpy.ops.object.select_all(action='DESELECT')
     v.clear()
     v.float_box(crate,density=550)
     pool.location=(-.38,0,.35)

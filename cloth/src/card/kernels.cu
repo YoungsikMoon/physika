@@ -544,6 +544,7 @@ F void search_(int i, int) {
   int kind = 0, all[4] = {g.n, g.c, g.clothEdges, g.clothEdges};
   while (kind < 4 && i >= all[kind]) i -= all[kind++];
   if (kind == 4 || g.treeEnd[kind] == g.treeAt[kind]) return;
+  if (!kind && i >= g.c && g.kind[i] == 3) return; // on no face any more
   int side = kind & 1;
   f4 lo, hi;
   int2 e = make_int2(i, i);
@@ -641,6 +642,7 @@ F void judge(f3 p, float solid) {
 F void caught_(int i, int) {
   if (i < g.c) { if (!(openPoint(i) & 2) && !lifted(i)) judge(xyz(g.spot[i]), bears(i)); }
   else if (i < g.n) {
+    if (g.kind[i] == 3) return; // on no face any more
     f4 y = g.spot[i], lo = g.boxLo[i], hi = g.boxHi[i];
     for (int k = g.treeAt[0]; k < g.treeEnd[0];) {
       int4 q = g.node[k];

@@ -47,6 +47,9 @@
 #include <cerrno>
 #include <sched.h>
 #endif
+#ifdef PHYSIKA_TEST_FAULT
+#include "tests/fault.h"
+#endif
 
 namespace physika::fracture { int cut(); int surface(); }
 namespace fs = std::filesystem;
@@ -190,8 +193,63 @@ struct Bake {
   std::vector<std::string> warnings;
   std::exception_ptr failure;
   bool interrupted_field = false;
+  // About what has to be solved again when the graphics stop. Saving takes
+  // a twentieth of the time at most, also on a slow disk.
+  Timer::duration interval = std::chrono::minutes(1), save_time{};
+  int share = 20;
+  Timer::time_point saved = Timer::now();
+  // Only a bake whose device can give up has a use for them.
+  bool (*wanted)(const vs_world &) = can_go_on;
+  bool rolling = false;
+  bool (*sampled)(const vs_world &) = host_sampled;
+  // A test gives less room, stops within a frame, lets saving fail, says that a
+  // host samples, and counts.
+  uintmax_t room = UINTMAX_MAX;
+  int (*progressed)(const char *) = [](const char *) { return int(cancelled); };
+  decltype(&vs_save) save = vs_save;
+  uint64_t unspent = 0;
+  size_t saves = 0;
 
   Bake(std::istream &input, Path source, Path target) : host(input), source(source), output{target} {}
+
+  Path checkpoint_pack(int64_t tick) const {
+    return output.path / "packs" / ("checkpoint-" + vsim::pack_name(tick) + ".pack");
+  }
+  Path checkpoint_index(int64_t tick) const {
+    return output.path / "checkpoints" / (vsim::pack_name(tick) + ".json");
+  }
+  // Between the checkpoints that were asked for and the one at the end, a
+  // bake keeps its latest only.
+  bool spare(int64_t tick) const {
+    return tick >= 0 && tick < end && !(every && tick && tick % every == 0);
+  }
+  static bool remove(const Path &path) {
+    std::error_code ec;
+    fs::remove(path, ec);
+    return !ec;
+  }
+  // The latest one there is, of either kind.
+  static int64_t newest(const vs_world &w) {
+    return checkpoints(w).empty() ? -1 : checkpoints(w).rbegin()->first;
+  }
+  void retire(vs_world &w, int64_t tick) {
+    remove(checkpoint_index(tick));
+    retire_checkpoint(w, tick, remove(checkpoint_pack(tick)));
+  }
+  // Frames come first. The checkpoint that the engine keeps for itself gives way
+  // to them, not one that was asked for or that a host's fields need. Nothing
+  // else ever costs one before the next is in place.
+  void make_room(vs_world &w, uint64_t bytes) {
+    const auto tick = newest(w);
+    if (!spare(tick) || sampled(w)) return;
+    std::error_code ec;
+    auto available = fs::space(output.path, ec).available;
+    if (bytes > disk_left(w) || (!ec && bytes + 2 * block_size > available)) retire(w, tick);
+  }
+
+  static std::string going_on(int64_t tick) {
+    return "The graphics stopped. Going on from tick " + std::to_string(tick) + ".";
+  }
 
   void flush_prefix(const std::string &name) {
     if (prefix.empty()) return;
@@ -288,7 +346,7 @@ struct Bake {
 
   static int sample(void *ctx, const vs_sample *s) {
     auto &b = *static_cast<Bake *>(ctx);
-    return b.attempt([&] {
+    if (b.attempt([&] {
       b.drain();
       if (b.volumes.grids.empty()) {
         PendingTick frame{s->tick, s->index_json, s->pack_bytes};
@@ -298,6 +356,11 @@ struct Bake {
         }));
         b.pending = PendingTick{s->tick, {}, 0};
       } else {
+        // The volumes take less than their values, but for the tree.
+        uint64_t bytes = block_size;
+        for (size_t i = 0; i < s->count; ++i)
+          if (b.volumes.grids.count(s->columns[i].table)) bytes += 5ull * s->columns[i].count * s->columns[i].lanes;
+        b.make_room(*b.volumes.world, bytes);
         b.volumes.submit(*s);
         b.pending = PendingTick{s->tick, s->index_json, s->pack_bytes};
       }
@@ -305,7 +368,9 @@ struct Bake {
         *diagnostic_stream << "WARNING " << s->warnings[i] << '\n';
         b.warnings.emplace_back(s->warnings[i]);
       }
-    });
+    })) return 1;
+    // Stop at this frame to save a checkpoint.
+    return b.rolling && Timer::now() - b.saved >= std::max(b.interval, b.share * b.save_time);
   }
 
   void admit(vs_world *w, std::string &manifest, std::string &scene) {
@@ -320,6 +385,7 @@ struct Bake {
       // on this volume. Measure after both are complete, before admission.
       std::error_code ec;
       auto available = fs::space(output.path, ec).available;
+      available = std::min(available, room);
       if (!ec && available != uintmax_t(-1)) {
         if (!available) throw Error("world.disk", "No output space available", "Free space on the target volume");
         budget_output(*w, available);
@@ -374,14 +440,46 @@ struct Bake {
     volumes.open(*w, output.path, manifest, threads);
     std::string().swap(manifest);
     auto built = Timer::now();
-    vs_callbacks cb{this, sample, [](void *, const char *) -> int { return cancelled; }, field, read, write};
+    auto heard = [](void *ctx, const char *json) -> int {
+#ifdef PHYSIKA_TEST_FAULT
+      fault::progress(json);
+#endif
+      return static_cast<Bake *>(ctx)->progressed(json);
+    };
+#ifdef PHYSIKA_TEST_FAULT
+    fault::install(interval, share);
+    save = fault::save;
+    fault::begin(output.path);
+#endif
+    vs_callbacks cb{this, sample, heard, field, read, write};
     int status = VS_OK;
-    int64_t checkpointed = -1;
-    gpu::BusyRetry retries;
+    rolling = wanted(*w) && !every; // who asks for some gets those alone: ours could take the room of one
+    before_frames(*w, [this, world = w.get()](uint64_t bytes) { make_room(*world, bytes); });
+    gpu::Retries retries;
+    struct Recovery {
+      std::string error;
+      int64_t tick, from;
+    };
+    std::vector<Recovery> recoveries;
+    std::string unsaved; // the device's error, if it cost the last checkpoint
+    auto warn = [&](std::string text) {
+      *diagnostic_stream << "WARNING " << text << std::endl;
+      warnings.push_back(std::move(text));
+    };
     auto recover = [&] {
       int result = VS_ERROR;
-      while (result == VS_ERROR && !failure && !cancelled && error.json &&
+      while (result == VS_ERROR && !failure && error.json &&
              retries.wait(vsim::Json(error.json).root()["code"].str())) {
+        const auto checkpointed = newest(*w), from = std::max(checkpointed, resume) + 1;
+        recoveries.push_back({error.json, last + 1, from});
+        // Blender counts its frames otherwise, and words this by itself.
+        std::cout << "RECOVERY " << from << std::endl;
+        if (session) warnings.push_back(going_on(from));
+        else warn(going_on(from));
+#ifdef PHYSIKA_TEST_FAULT
+        fault::note("recovery", ",\"tick\":" + std::to_string(last + 1) + ",\"from\":" +
+                    std::to_string(recoveries.back().from) + ",\"error\":" + error.json);
+#endif
         auto replay = cb;
         std::string index;
         if (checkpointed >= 0 || resume >= 0) {
@@ -427,39 +525,79 @@ struct Bake {
       do {
         status = vs_advance(w.get(), target, &cb, &error);
         attempt([&] { drain(); });
+        // The bake stopped itself to save.
+        if (status == VS_CANCELLED && !cancelled && !failure) status = VS_OK;
         if (status != VS_ERROR) break;
         status = recover();
         // Replay can stop before reaching the published boundary. Only
         // ordinary advance cancellation has a checkpointable current tick.
         replay_cancelled = status == VS_CANCELLED;
       } while (status == VS_OK);
-      if (replay_cancelled || status == VS_ERROR || failure || last == checkpointed) break;
+      if (replay_cancelled || status == VS_ERROR || failure || last == newest(*w)) break;
       bool starting = initial;
       initial = false;
       if (starting && last < end && status == VS_OK && !host_sampled(*w)) continue;
-      fs::create_directories(dir);
-      const char *index = nullptr;
-      while (vs_save(w.get(), write, this, &index, &error) != VS_OK) {
-        auto result = recover();
-        if (result != VS_OK) {
-          status = result;
-          break;
+      // Blender deletes the take of its worker: nobody goes on from its end.
+      if (last == end && session) {
+        if (spare(newest(*w))) retire(*w, newest(*w));
+        break;
+      }
+      if (!between_frames(*w)) {
+        const auto tick = newest(*w);
+        warn("Stopped within tick " + std::to_string(last + 1) + ", which can't be saved. " +
+             (tick < 0 ? "There is no checkpoint to resume from." : "Resume from tick " + std::to_string(tick) + "."));
+        break;
+      }
+      // No checkpoint is worth a frame. If it can't be had, for whatever
+      // reason, the bake goes on without it.
+      const bool needed = status == VS_CANCELLED || !spare(last);
+      const Path pack = checkpoint_pack(last), staged = Path(pack).concat(".tmp"), row = checkpoint_index(last);
+      std::string problem;
+      auto began = Timer::now();
+      for (;;) {
+        const char *index = nullptr;
+        const auto before = newest(*w);
+        bool placed = false;
+        try {
+          if (save(w.get(), write, this, &index, &error) != VS_OK) {
+            if (failure) std::rethrow_exception(failure);
+            vsim::Json cause(error.json);
+            const bool device = error.code != VS_BUDGET && cause.root()["module"].str() == "gpu";
+            // The next frame needs a device. After the last one nothing does.
+            if (device && status == VS_OK && last < end) {
+              if (auto result = recover(); result != VS_OK) {
+                status = result;
+                break;
+              }
+              began = Timer::now();
+              continue;
+            }
+            if (device) unsaved = error.json;
+            throw std::runtime_error(cause.root()["message"].str());
+          }
+          fs::create_directories(dir);
+          fs::rename(staged, pack);
+          placed = true;
+          publish_text(row, index);
+          ++saves;
+          // It is in place. The one before goes, unless somebody asked for it.
+          // There is no other such one: it went the same way.
+          if (spare(before)) retire(*w, before);
+        } catch (const std::exception &e) {
+          failure = nullptr;
+          problem = e.what();
+          for (auto &path : {staged, Path(row).concat(".tmp")}) remove(path);
+          if (placed) remove(pack);
+          retire_checkpoint(*w, last, true);
         }
+        break; // the one before still serves
       }
-      if (status == VS_ERROR || !index) break;
-      auto name = vsim::pack_name(last);
-      auto pack = output.path / "packs" / ("checkpoint-" + name + ".pack");
-      fs::rename(Path(pack).concat(".tmp"), pack);
-      publish_text(dir / (name + ".json"), index);
-      if (checkpointed >= 0 && host_sampled(*w) && (!every || !checkpointed || checkpointed % every)) {
-        auto prior = vsim::pack_name(checkpointed);
-        auto old_pack = output.path / "packs" / ("checkpoint-" + prior + ".pack");
-        auto bytes = fs::file_size(old_pack);
-        fs::remove(dir / (prior + ".json"));
-        fs::remove(old_pack);
-        retire_checkpoint(*w, bytes);
+      saved = Timer::now();
+      save_time = saved - began;
+      if (needed && !problem.empty()) {
+        if (problem.back() == '.') problem.pop_back();
+        warn("Checkpoint " + std::to_string(last) + " could not be saved: " + problem + ". No frame is missing.");
       }
-      checkpointed = last;
     } while (status == VS_OK && last < end);
     auto done = Timer::now();
     if (failure) status = interrupted_field ? VS_CANCELLED : VS_ERROR;
@@ -475,38 +613,59 @@ struct Bake {
       }
     }
 
-    vsim::Json stats(diagnostics(*w));
-    vsim::Output out;
-    auto report = out.val(stats.root());
-    for (auto& [key,value] : physika::cli::metrics(*w)) out.put(report,key,value);
-    if (!failure_json.empty()) out.put(report, "error", vsim::Json(failure_json).root());
-    out.put(report, "ok", status == VS_OK);
-    out.put(report, "cancelled", status == VS_CANCELLED);
-    out.put(report, "last_tick", last);
-    out.put(report, "resumable", checkpointed >= 0);
-    out.put(report, "threads", threads);
-    out.put(report, "frames", uint64_t(end)+1);
-    out.put(report, "peak_bytes", peak_bytes());
-    auto timings = out.put(report, "timings", out.obj());
-    auto seconds = [&](const char *name, auto duration) {
-      double t = std::chrono::duration<double>(duration).count();
-      out.put(report, name, t);
-      out.put(timings, name, t);
+#ifdef PHYSIKA_TEST_FAULT
+    fault::end(output.path, status, last, failure_json);
+#endif
+    unspent = disk_left(*w);
+    auto describe = [&] {
+      vsim::Json stats(diagnostics(*w));
+      vsim::Output out;
+      auto report = out.val(stats.root());
+      for (auto& [key,value] : physika::cli::metrics(*w)) out.put(report,key,value);
+      if (!failure_json.empty()) out.put(report, "error", vsim::Json(failure_json).root());
+      out.put(report, "ok", status == VS_OK);
+      out.put(report, "cancelled", status == VS_CANCELLED);
+      out.put(report, "last_tick", last);
+      out.put(report, "resumable", newest(*w) >= 0);
+      if (newest(*w) >= 0) out.put(report, "resume_tick", newest(*w));
+      if (!unsaved.empty()) out.put(report, "checkpoint_error", vsim::Json(unsaved).root());
+      out.put(report, "threads", threads);
+      out.put(report, "frames", uint64_t(end)+1);
+      out.put(report, "peak_bytes", peak_bytes());
+      auto timings = out.put(report, "timings", out.obj());
+      auto seconds = [&](const char *name, auto duration) {
+        double t = std::chrono::duration<double>(duration).count();
+        out.put(report, name, t);
+        out.put(timings, name, t);
+      };
+      seconds("parse_seconds", parsed-start);
+      seconds("build_seconds", built-parsed);
+      seconds("sim_seconds", done-built);
+      if (!recoveries.empty()) {
+        auto rows = out.put(report, "recoveries", out.arr());
+        for (auto &r : recoveries) {
+          vsim::Json cause(r.error);
+          auto row = out.val(cause.root());
+          out.put(row, "tick", r.tick);
+          out.put(row, "from", r.from);
+          out.append(rows, row);
+        }
+      }
+      auto messages = out.put(report, "warnings", out.arr());
+      for (const auto &message : warnings) out.append(messages, message);
+      auto path = output.path.u8string();
+      out.put(report, "take", path);
+      out.append(out.put(report, "outputs", out.arr()), path);
+      out.put(out.put(report, "modules", out.obj()), "rigid", stats.root());
+      return out.dump(report);
     };
-    seconds("parse_seconds", parsed-start);
-    seconds("build_seconds", built-parsed);
-    seconds("sim_seconds", done-built);
-    auto messages = out.put(report, "warnings", out.arr());
-    for (const auto &message : warnings) out.append(messages, message);
-    auto path = output.path.u8string();
-    out.put(report, "take", path);
-    out.append(out.put(report, "outputs", out.arr()), path);
-    out.put(out.put(report, "modules", out.obj()), "rigid", stats.root());
-    auto text = out.dump(report);
+    auto text = describe();
     try {
       publish_text(output.path / "report.json", text);
-    } catch (...) {
-      if (failure_json.empty()) throw;
+    } catch (const std::exception &e) {
+      // The checkpoint stays, and so does the error of a bake that ended before.
+      if (status == VS_OK) throw;
+      warn(std::string("The report could not be written: ") + e.what() + ".");
     }
     if (!failure_json.empty()) throw failure_json;
     std::cout << "DONE " << text << std::endl;

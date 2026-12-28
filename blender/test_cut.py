@@ -147,7 +147,8 @@ def bake(name, o, cloth):
     longer = (np.linalg.norm(now[sides[:, 0]] - now[sides[:, 1]], axis=1) - np.linalg.norm(x[sides[:, 0]] - x[sides[:, 1]], axis=1)).max()
     print(f'cut: {name}, {len(x)} points, {flat} flat triangles, {joined} points joined, {many} diagonals changed, {last} frames in {taken:.1f} s on '
           f'{sheets.chosen()}, {take.unsolved} unsolved, no edge more than {1e3 * longer:.2f} mm longer', flush=True)
-    # On a card one bake is like another only nearly. In 80 on an L4 five had one inexact frame, the last, none had two; the panel names it.
+    # Blender numbers the faces of a new UV sphere otherwise each time, and the cloth folds otherwise with that. In 80 such scenes on an L4 five had one
+    # inexact frame, the last, none had two; the panel names it.
     bad = [f for f, (inexact, _) in take.found.items() if inexact]
     said = sheets.doubted(cloth.point_cache)
     assert len(bad) <= 1 and all(f'Frame {f} is not exact' in said for f in bad), (bad, said)

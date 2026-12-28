@@ -67,19 +67,20 @@ PRESETS = {'cotton': (.3, 15, 15, .5, 5), 'denim': (1, 40, 40, 10, 25), 'leather
 
 
 def dress(obj, material, pins):
-    """A Cloth modifier with a fabric's preset. The modifier is all there is, nothing is noted elsewhere."""
+    """A Cloth modifier with a fabric's preset. The modifier is all there is, nothing is noted elsewhere. Pins None: as they are, '': none."""
     if not isinstance(obj, bpy.types.Object) or obj.type != 'MESH' or not obj.is_editable:
         raise ValueError('Pass a local mesh.')
     if material not in PRESETS:
         raise ValueError(f'Choose a material from {", ".join(PRESETS)}.')
-    if pins is not None and pins not in obj.vertex_groups:
+    if pins is not None and (not isinstance(pins, str) or pins and pins not in obj.vertex_groups):
         raise ValueError(f'{obj.name} has no vertex group {pins!r}.')
     mod = modifier(obj) or obj.modifiers.new('Cloth', 'CLOTH')
     s = mod.settings
     s.mass, s.tension_stiffness, s.shear_stiffness, s.bending_stiffness, s.tension_damping = PRESETS[material]
     s.compression_stiffness, s.compression_damping, s.shear_damping = s.tension_stiffness, s.tension_damping, s.tension_damping
-    s.vertex_group_mass = pins or ''
-    return dict(ok=True, object=obj.name, modifier=mod.name, material=material, pins=pins)
+    if pins is not None:
+        s.vertex_group_mass = pins
+    return dict(ok=True, object=obj.name, modifier=mod.name, material=material, pins=s.vertex_group_mass or None)
 
 
 # Sliders at zero: a hanging sheet gets about as long as Blender's, whose springs still hold a little there.
@@ -435,7 +436,7 @@ def cut_at(obj, at, **how):
         obj.modifiers.remove(m)
 
 
-def as_computed(obj, mod, folded=False):
+def as_computed(obj, mod, folded=None):
     """Blender cuts a bent face into triangles anew in every frame, and not always into those that were computed. A Triangulate modifier
     keeps them, as long as the cloth has its frames: in front for faces of more than four corners, those alone, and right behind the cloth if
     `folded`, a bent quad would be drawn along its other diagonal. Nothing goes in front of a soft body, Blender wants its mesh as it is. Never
@@ -447,13 +448,16 @@ def as_computed(obj, mod, folded=False):
     if others:
         uncut(obj, ours[:sum(obj.modifiers.find(m.name) < at for m in ours)])
         ours = cuts_of(obj)
-    at, places = obj.modifiers.find(mod.name), [obj.modifiers.find(m.name) for m in ours]
+    at = obj.modifiers.find(mod.name)
+    # What is taken away is ours only where and as we put it. Changed or moved by hand, or a copy further down, it's the user's, and we add none then.
+    after = [m for m in ours if obj.modifiers.find(m.name) == at + 1 and (m.quad_method, m.ngon_method, m.min_vertices) == ('FIXED', 'CLIP', 4)]
     whole = any(m.type == 'SOFT_BODY' for m in list(obj.modifiers)[:at + 1])
-    if not whole and not others and any(k.loop_total > 4 for k in obj.data.polygons) and not obj.data.shape_keys and not any(k < at for k in places):
+    if not whole and not others and any(k.loop_total > 4 for k in obj.data.polygons) and not obj.data.shape_keys and not any(obj.modifiers.find(m.name) < at for m in ours):
         cut_at(obj, 0, min_vertices=5)
-        at = obj.modifiers.find(mod.name)
-    if folded and not any(k > at for k in places):
-        cut_at(obj, at + 1, quad_method='FIXED', ngon_method='CLIP') # larger ones as Blender cuts them without it
+    if folded is False: # after a bake: what is there is of an earlier one
+        uncut(obj, after)
+    if folded and not any(obj.modifiers.find(m.name) > at for m in ours):
+        cut_at(obj, obj.modifiers.find(mod.name) + 1, quad_method='FIXED', ngon_method='CLIP') # larger ones as Blender cuts them without it
 
 
 def outlived(obj):
@@ -508,6 +512,25 @@ def normals(x, sheet, turned):
         for j in range(3):
             n[:, j] += np.bincount(sheet[:, k], each[:, j], len(x))
     return n / np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None] @ turned.T
+
+
+def shells(x, corner, first, far, even):
+    """The sides that a Solidify draws: `x` moved this far along the normals, in which each face counts by its angle at the point. With Even
+    Thickness as much further as the faces lean away from the normal there, so that they are as far apart as it says."""
+    sides = np.diff(np.append(first, len(corner)))
+    face, at = np.repeat(np.arange(len(first)), sides), np.arange(len(corner))
+    after, before = at + 1, at - 1
+    after[first + sides - 1], before[first] = first, first + sides - 1
+    p, q, o = x[corner], x[corner[after]], x[corner[before]]
+    unit = lambda v: v / np.maximum(np.linalg.norm(v, axis=1), 1e-300)[:, None]
+    gather = lambda where, v, n: np.stack([np.bincount(where, v[:, k], n) for k in range(3)], 1)
+    normal = unit(gather(face, np.cross(p - x[corner[first]][face], q - x[corner[first]][face]), len(first)))[face]
+    angle = np.arccos((unit(q - p) * unit(o - p)).sum(1).clip(-1, 1))
+    n = unit(gather(corner, normal * angle[:, None], len(x)))
+    if even:
+        lean = np.maximum(abs((n[corner] * normal).sum(1)), 1e-3)
+        n *= (np.bincount(corner, angle / lean, len(x)) / np.maximum(np.bincount(corner, angle, len(x)), 1e-300))[:, None]
+    return [x + n * k for k in far]
 
 
 def turn(x, triangle, cell, size):
@@ -1004,14 +1027,9 @@ class Read:
         try:
             x = np.empty(3 * len(mesh.vertices))
             mesh.vertices.foreach_get('co', x)
-            corner, first = np.empty(len(mesh.loops), 'i4'), np.empty(len(mesh.polygons), 'i4')
-            mesh.loops.foreach_get('vertex_index', corner)
-            mesh.polygons.foreach_get('loop_start', first)
+            corner, first = faces_of(mesh)
             if was is None:
-                mesh.calc_loop_triangles()
-                t = np.empty(3 * len(mesh.loop_triangles), 'i4')
-                mesh.loop_triangles.foreach_get('vertices', t)
-                was = corner, first, t.reshape(-1, 3), len(mesh.vertices)
+                was = *shape_of(mesh), len(mesh.vertices)
                 if about and not len(x):
                     raise Refused(f'{obj.name} has no points at frame {self.scene.frame_current}. {MOVE}')
                 if about is not False:
@@ -1071,6 +1089,8 @@ class Read:
         was, solid = ([k for k, yes in zip(q, on) if yes] for q in (was, solid))
         felt = [(c.cloth_friction, c.thickness_outer) for c in about] # what the parts read of the bodies' own settings
         self.seconds = alike(self.parts, 'Speed Multiplier', lambda p: p.pace(graph))
+        for p in self.parts: # the object's axes in the world, as its points have come here
+            p.turned = np.array(p.sheet.evaluated_get(graph).matrix_world)[:3, :3]
         got = [p.frame(graph, frame, x, q) for p, (x, q) in zip(self.parts, sheets)]
         if self.at_first:
             self.at_first = False
@@ -1155,7 +1175,8 @@ class Read:
         return q
 
     def move(self, motions, solid):
-        q = dict(seconds=self.seconds, gravity=motions[0]['gravity'], fields=[m['fields'] for m in motions], feel=[p.feel() for p in self.parts], shift=[m.get('shift') for m in motions])
+        q = dict(seconds=self.seconds, gravity=motions[0]['gravity'], fields=[m['fields'] for m in motions], feel=[p.feel() for p in self.parts], shift=[m.get('shift') for m in motions],
+                 turned=[p.turned for p in self.parts])
         q['press'] = [m['press'] or {} for m, k in zip(motions, self.new[0]) for _ in k['fabric']] if len(motions) > 1 else motions[0]['press']
         q['press'] = q['press'] or None
         lean = [m['gravity'] - q['gravity'] for m in motions]
@@ -1492,8 +1513,6 @@ class Sheet(Part):
     def frame(self, graph, frame, x, t):
         e = self.sheet.evaluated_get(graph)
         s, c = e.modifiers[-1].settings, e.modifiers[-1].collision_settings
-        m = np.array(e.matrix_world)
-        self.turned = m[:3, :3]
         thick, side, smooth = (0., 0., 0.) if self.own.distance else drawn_as(behind(self.obj, self.mod, self.read.off))
         self.shell = float('%.4g' % (thick * np.linalg.norm(self.turned, 2))), side, smooth # Solidify goes by the object's own scale
         self.shift = None
@@ -1711,17 +1730,52 @@ def jumped(old, new):
     return np.isin(np.arange(n), other) if len(other) else None
 
 
+def faces_of(mesh):
+    """The points at the corners of its faces, and where in these each face begins."""
+    corner, first = np.empty(len(mesh.loops), 'i4'), np.empty(len(mesh.polygons), 'i4')
+    mesh.loops.foreach_get('vertex_index', corner)
+    mesh.polygons.foreach_get('loop_start', first)
+    return corner, first
+
+
+def shape_of(mesh):
+    """The same with the triangles that Blender cuts them into."""
+    mesh.calc_loop_triangles()
+    t = np.empty(3 * len(mesh.loop_triangles), 'i4')
+    mesh.loop_triangles.foreach_get('vertices', t)
+    return *faces_of(mesh), t.reshape(-1, 3)
+
+
 def quads(shape, computed):
-    """The faces with four corners, without those that mended() has changed. None if there are none, or if one isn't cut from its first corner."""
-    corner, first, triangle, n, *_ = shape
-    sides = np.diff(np.append(first, len(corner)))
-    at, first = (np.cumsum(sides - 2) - sides + 2)[sides == 4], first[sides == 4]
-    of = corner[first[:, None] + np.arange(4)]
-    halves = [of[:, [0, 1 + k, 2 + k]] for k in (0, 1)]
-    if not len(of) or not all(np.array_equal(np.sort(triangle[at + k], 1), np.sort(t, 1)) for k, t in enumerate(halves)):
+    """The faces with four corners as they are computed, and which of them are odd: cut from their second corner, as Blender begins with those that
+    are concave or folded sharply. Without those of which mended() has taken a triangle. None if there are none.
+
+    No modifier cuts each face its own way but nodes, and with those Blender crashes in one of four starts where two cloths push each other
+    (27 December, 4.5.18 and 5.2.1)."""
+    corner, first, _, n, *_ = shape
+    of = corner[first[np.diff(np.append(first, len(corner))) == 4][:, None] + np.arange(4)]
+    if not len(of):
         return None
     name = lambda t: np.sort(t, 1).astype('i8') @ np.array([n * n, n, 1])
-    return of[np.all([np.isin(name(t), name(computed)) for t in halves], 0)]
+    known = name(computed)
+    usual, odd = (np.all([np.isin(name(of[:, half]), known) for half in halves], 0) for halves in (([0, 1, 2], [0, 2, 3]), ([0, 1, 3], [1, 2, 3])))
+    odd &= ~usual
+    return of[usual | odd], odd[usual | odd]
+
+
+def solid(part, shape, reader):
+    """The faces of a part, then for shells() how far from them in m the sides lie that a Solidify behind it draws, and whether with Even Thickness.
+    None without one, and where its sides can't be told from that: two of them, a thickness that is painted, clamped or keyed, other modes, or
+    something in between that moves the cloth. Then the cloth itself is judged."""
+    some = [m for m in behind(part.obj, part.mod, reader.off) if m.type != 'COLLISION' and m not in cuts_of(part.obj)]
+    if not some or some[0].type != 'SOLIDIFY' or any(m.type == 'SOLIDIFY' for m in some[1:]):
+        return None
+    m = some[0]
+    keyed = animated(part.obj, lambda path: path.startswith(f'modifiers["{bpy.utils.escape_identifier(m.name)}"].'))
+    if m.solidify_mode != 'EXTRUDE' or m.vertex_group or m.thickness_clamp or m.use_rim_only or m.use_quality_normals or keyed:
+        return None
+    ends = sorted({m.thickness * (m.offset + k) / 2 * reader.metres for k in (-1, 1)}, key=abs)
+    return *shape[:2], ends, m.use_even_offset
 
 
 class Take:
@@ -1755,9 +1809,11 @@ class Take:
         self.before, self.at = before, at
         self.jumped = None         # points whose rest shape has since the last step
         count = [len(q['triangle']) for q in reader.new[0]]
-        self.quads = [None if not 0 < len(q['triangle']) <= len(k[2]) or any(smooths(m) or m.type == 'TRIANGULATE' for m in behind(p.obj, p.mod, reader.off)) else quads(k, q['triangle'])
+        self.quads = [None if not 0 < len(q['triangle']) <= len(k[2]) or any(smooths(m) or m.type == 'TRIANGULATE' and m not in cuts_of(p.obj) for m in behind(p.obj, p.mod, reader.off)) else quads(k, q['triangle'])
                       for p, k, q in zip(reader.parts, reader.shapes, reader.new[0])]
-        self.folded = set()        # parts with a quad that Blender cuts the other way in some frame
+        self.solid = [solid(p, k, reader) for p, k in zip(reader.parts, reader.shapes)] # what a Solidify behind it draws
+        self.folded = set()        # parts of which Blender by itself draws more quads otherwise than computed than with Physika Triangulate
+        self.turns = [[0, 0] for _ in self.quads] # how many, over all frames: by itself, and with it
         self.thread = None
 
     @property
@@ -1799,16 +1855,28 @@ class Take:
         return self.folder / f'state_{frame:06d}'
 
     def judge(self, x, scene, motion):
-        """Whether a quad is folded so far that Blender draws it along its other diagonal than the computed one."""
+        """Whether quads are folded so far that Blender draws them along their other diagonal than the computed one, on any side that is drawn. The
+        modifier cuts them all from the first corner, so with it the odd ones are drawn wrong in every frame: only if that makes fewer in all."""
         for i, some in enumerate(self.quads):
-            if some is None or i in self.folded:
+            if some is None:
                 continue
-            a, b, c, d = x[some.T + self.cuts[i]]
-            b, c, d = b - a, c - a, d - a
-            dot = lambda p, q: np.einsum('ij,ij->i', p, q)
-            bent = dot(b, d) * dot(c, c) > dot(b, c) * dot(c, d) # (b x c).(d x c) > 0: both corners on one side of the diagonal
-            if bent.any(): # a fold has teeth then, also where it goes through nothing
-                self.folded.add(i)
+            of, odd = some
+            if i in self.folded and not odd.any():
+                continue
+            # In the object's own lengths of this frame, by which Blender judges and a Solidify goes: so mirrored ones need nothing more.
+            own, turns = x[self.cuts[i]:self.cuts[i + 1]] @ np.linalg.pinv(motion['turned'][i]).T, self.turns[i]
+            corner, first, ends, even = self.solid[i] or (None, None, [0], False)
+            for far in ends: # the nearer side first. Without odd ones the first that is bent decides
+                side, = shells(own, corner, first, [far], even) if far else (own,)
+                a, b, c, d = side[of.T]
+                b, c, d = b - a, c - a, d - a
+                dot = lambda p, q: np.einsum('ij,ij->i', p, q)
+                bent = dot(b, d) * dot(c, c) > dot(b, c) * dot(c, d) # (b x c).(d x c) > 0: both corners on one side of the diagonal
+                turns[0] += int((bent != odd).sum()) # a fold has teeth then, also where it goes through nothing
+                turns[1] += int(odd.sum())
+                if turns[0] and not odd.any():
+                    break
+            (self.folded.add if turns[0] > turns[1] else self.folded.discard)(i)
 
     def side(self, x, motion):
         """From the middle of the fabric to the side of it that is drawn, and where it is held. Pinned points lie where the scene has them."""
@@ -1849,7 +1917,7 @@ class Take:
         if not q['seconds'] > 0: # Speed Multiplier 0: time stands still
             return None
         fields, feels, lean = q.pop('fields'), q.pop('feel'), q.pop('lean')
-        q.pop('shift')
+        q.pop('shift'), q.pop('turned')
         if lean or any(len(some) for some in fields):
             x, v = cloth.read()
             q['pull'] = np.zeros_like(x)
@@ -2316,9 +2384,9 @@ def shorter(cache, known):
         known.ends = 0
 
 
-def released(scene):
+def released(scene, graph=None):
     """Blender tells nobody of a Delete Bake, so whatever happens next looks for it, as long as anything waits."""
-    if not (bpy.data.filepath or busy or job or rendering):
+    if not (bpy.data.filepath or busy or job or rendering(graph)):
         for obj in having('baked', scene):
             release(obj)
 
@@ -2906,7 +2974,7 @@ class Job:
         """Read on for so long. True as long as there is more to read."""
         end = time.perf_counter() + seconds
         r = self.reader
-        while r and self.next <= r.last and time.perf_counter() < end:
+        while r and self.next <= r.last and time.perf_counter() < end and (self.take is None or self.working): # nobody computes the rest after an error
             if r.fields.domains and self.take and self.next > max(self.take.done, self.at or 0) + AHEAD and self.working: # smoke takes much memory
                 cloth_fields.serve(.002)
                 continue
@@ -3046,6 +3114,20 @@ class Job:
             self.lent = self.take.done
             self.settle()
 
+    def cut(self, i):
+        """The modifier that this bake needs, see as_computed(). There is one for all bakes of an object, so what others need stays: it is taken away
+        only if no other cache of the object holds a bake, whoever made it, and no part of this one was there before. It draws all as it was
+        computed, so it does no harm where nobody needs it. But for odd quads, see judge(): with those nothing is changed then, or what is baked
+        would change its look. So if the first bake needs it and a second doesn't, a few faces are drawn otherwise in that. See later.md."""
+        obj, some = self.objs[i], self.take.quads[i]
+        if not obj.is_editable:
+            return
+        mod = computed(obj)
+        others = any(c.is_baked and not ((known := note(c)) and known.name == self.take.folder.name) for c in mod.point_cache.point_caches)
+        alone = self.at is None and not others
+        if alone or i in self.take.folded and not (some and some[1].any()):
+            as_computed(obj, mod, i in self.take.folded)
+
     def finish(self):
         """The end of it, however it comes. Raises what went wrong."""
         global job
@@ -3064,8 +3146,8 @@ class Job:
                 if self.new and take.resumes: # the bake is there now. What follows is extra
                     takes[take.folder.name], take.before = take, None
                     spared(retire)
-                for i in take.folded if self.new and take.done > take.first else ():
-                    spared(lambda obj: obj.is_editable and as_computed(obj, computed(obj), True), self.objs[i])
+                for i in range(len(take.quads)) if self.new and take.done > take.first else ():
+                    spared(self.cut, i)
             else:
                 for p in self.playbacks:
                     p.leave()
@@ -3108,7 +3190,13 @@ def bake(obj, here=False):
 # While the timeline plays
 
 lives = [] # one for each cloth, or group of cloths, that is computed while the timeline plays
-playing = rendering = saving = busy = twice = False
+playing = saving = busy = twice = False
+
+
+def rendering(graph=None):
+    """Whether a picture is made of this frame, or a render runs beside the window. It is asked anew each time: Blender says when a render
+    begins, but not when one ends that couldn't open its film."""
+    return graph is not None and graph.mode == 'RENDER' or bpy.app.is_job_running('RENDER')
 
 
 def alive(context, objs):
@@ -3310,13 +3398,14 @@ def rest(*_):
         _each(Live.end)
 
 
-def moved(scene, *_):
+def moved(scene, graph=None):
     """The timeline is at another frame."""
     context = bpy.context
-    released(scene)
-    if not (busy or rendering):
-        noted(scene)
-    if job or busy or rendering or scene != context.scene or not bpy.data.filepath:
+    released(scene, graph)
+    if busy or rendering(graph):
+        return
+    noted(scene)
+    if job or scene != context.scene or not bpy.data.filepath:
         return
     if playing:
         _each(lambda this: this.frame(context, scene.frame_current))
@@ -3333,8 +3422,8 @@ def moved(scene, *_):
 
 def edited(scene, graph):
     """Something else than the frame has changed."""
-    released(scene)
-    if not (job or busy or rendering) and (having('baked') or having('edges')): # to go through the updates goes through all objects
+    released(scene, graph)
+    if not (job or busy or rendering(graph)) and (having('baked') or having('edges')): # to go through the updates goes through all objects
         for u in graph.updates:
             if isinstance(u.id, bpy.types.Object):
                 sprung(u.id.original)
@@ -3346,22 +3435,30 @@ def edited(scene, graph):
                 this.stale = True
 
 
-def render(on):
-    global rendering
-    if on and not job and threading.current_thread() is threading.main_thread(): # a script may have deleted a bake just now
+def render():
+    """One begins, if it can."""
+    if not job and threading.current_thread() is threading.main_thread(): # a script may have deleted a bake just now
         all_sprung()
         noted(bpy.context.scene) # its frames come in another thread
-    rendering = on
+
+
+def pictured(scene):
+    """A render is about to make the picture of this frame. It goes on when all frames are there that it looks at: with Motion Blur, or a pass
+    of how fast things move, those behind this one, too."""
+    if job and not busy and scene == job.playbacks[0].scene:
+        r = scene.render
+        after = max(math.ceil(r.motion_blur_shutter) if r.use_motion_blur else 0, any(k.use_pass_vector for k in scene.view_layers))
+        job.await_(-(-(scene.frame_current + after) * r.frame_map_old // r.frame_map_new))
 
 
 def comes(scene):
-    """The timeline, or a render, is about to look at the frame that the scene is at now."""
-    if job and not busy and scene == job.playbacks[0].scene:
-        if rendering:
-            job.await_(frame_shown(scene))
-        elif not job.reader:
+    """The timeline is about to show the frame that the scene is at now."""
+    if busy or rendering():
+        return
+    if job:
+        if scene == job.playbacks[0].scene and not job.reader:
             job.moves()
-    elif not (job or busy or playing or rendering): # Blender's own Bake begins, maybe right after Delete Bake
+    elif not playing: # Blender's own Bake begins, maybe right after Delete Bake
         all_sprung()
 
 

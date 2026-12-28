@@ -1244,6 +1244,8 @@ void World::release(uint64_t token, uint64_t wait) {
 bool World::host_sampled() const {
   return std::any_of(impl_->modules.begin(), impl_->modules.end(), [](auto &m) { return m->host_sampled(); });
 }
+bool World::between_frames() const { return impl_->current && !impl_->pending; }
+bool World::can_go_on() const { return impl_->info.device && impl_->info.device->limits().gives_up; }
 std::map<std::string,double> World::metrics() const {
   std::map<std::string,double> values;
   if (!impl_->current) return values;

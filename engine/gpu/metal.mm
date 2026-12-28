@@ -30,7 +30,11 @@ struct Metal : Backend {
     size_t count;
     uint64_t prefix_ns;
     timing::Clock::time_point submitted;
+    Value signal;
+    std::string work; // the chunks it holds, for an error
+    const char* planted; // see fault in backend.h
   };
+  bool cut = false; // a planted error left work undone
   std::array<Batch, in_flight> batches{};
   std::array<Value, in_flight> finished{};
   struct Pipeline {
@@ -86,6 +90,7 @@ struct Metal : Backend {
             dev.name.UTF8String,
             build,
             "metal/" + core::hex(core::hash({host_id, sizeof host_id}))};
+    caps.gives_up = true;
   }
   void drain() noexcept override {
     for (auto& batch : batches) [batch.active waitUntilCompleted];
@@ -107,32 +112,71 @@ struct Metal : Backend {
   }
   static std::string unfinished(NSError* error) {
     NSArray* infos = error.userInfo[MTLCommandBufferEncoderInfoErrorKey];
-    std::string faulted, pending;
+    std::string faulted, affected, pending;
     for (id<MTLCommandBufferEncoderInfo> info in infos) {
       auto state = info.errorState;
-      if (state != MTLCommandEncoderErrorStateFaulted && state != MTLCommandEncoderErrorStatePending) continue;
-      auto& list = state == MTLCommandEncoderErrorStateFaulted ? faulted : pending;
+      if (state != MTLCommandEncoderErrorStateFaulted && state != MTLCommandEncoderErrorStateAffected &&
+          state != MTLCommandEncoderErrorStatePending) continue;
+      auto& list = state == MTLCommandEncoderErrorStateFaulted ? faulted
+                 : state == MTLCommandEncoderErrorStateAffected ? affected : pending;
       list += (list.empty() ? "" : ", ") + std::string(info.label.UTF8String ?: "unlabelled");
     }
     std::string text;
     if (!faulted.empty()) text += "; faulted: " + faulted;
+    if (!affected.empty()) text += "; affected: " + affected;
     if (!pending.empty()) text += "; not run: " + pending;
     return text;
   }
-  static void check(id<MTLCommandBuffer> cb) {
-    if (cb.status != MTLCommandBufferStatusError) return;
-    NSError* error = cb.error;
-    NSString* message = error.localizedDescription;
-    // The driver's callback code is embedded in the description. It is
-    // not an MTLCommandBufferError enum value.
-    if ([message containsString:@"kIOGPUCommandBufferCallbackErrorImpactingInteractivity"] ||
-        [message containsString:@"Impacting Interactivity"])
-      throw core::Error("gpu.busy", "The GPU is busy with other work.",
-                        "Close other GPU apps or pause rendering, then retry the bake.", "gpu.submit");
-    fail((message.UTF8String ?: "Metal command failed") + unfinished(error), "gpu.submit", "gpu.driver");
+  static bool failed(const Batch& batch) {
+    return batch.active.status == MTLCommandBufferStatusError ||
+           (batch.planted && batch.active.status == MTLCommandBufferStatusCompleted);
+  }
+  static std::string reason(const Batch& batch) {
+    if (batch.planted) return batch.planted;
+    return batch.active.error.localizedDescription.UTF8String ?: "Metal command failed";
+  }
+  // Two buffers can be under way. Let both end. The first that failed says
+  // why: the next one ran on what it left unfinished, and may fault for that
+  // alone. Only a hang counts from either, as each one stops every program.
+  [[noreturn]] void give_up() const {
+    enum Cause { completed, busy, victim, hang, other } cause = completed;
+    std::string message, detail;
+    std::array<const Batch*, in_flight> order;
+    for (size_t i = 0; i < in_flight; ++i) order[i] = &batches[i];
+    std::sort(order.begin(), order.end(), [](auto a, auto b) { return a->signal < b->signal; });
+    for (auto batch : order) {
+      if (!batch->active) continue;
+      [batch->active waitUntilCompleted];
+      std::string text = "Completed";
+      if (failed(*batch)) {
+        text = reason(*batch);
+        // The driver's callback code is embedded in the description. It is
+        // not an MTLCommandBufferError enum value.
+        auto has = [&](const char* code) { return text.find(code) != std::string::npos; };
+        // Submissions are ignored after a hang of ours.
+        auto found = has("CallbackErrorHang") || has("CallbackErrorTimeout") || has("CallbackErrorSubmissionsIgnored") ? hang
+                   : has("CallbackErrorInnocentVictim") ? victim
+                   : has("Impacting Interactivity") || has("CallbackErrorImpactingInteractivity") ? busy : other;
+        text += unfinished(batch->active.error);
+        if (cause == completed || (found == hang && cause != other)) {
+          cause = found;
+          message = text;
+        }
+      }
+      detail += (detail.empty() ? "" : " | ") + text + "; held: " + batch->work;
+    }
+    if (cause == hang) throw stopped("gpu.hang", detail);
+    if (cause == victim) throw stopped("gpu.victim", detail);
+    core::Error error = cause == busy
+        ? core::Error("gpu.busy", "The GPU is busy with other work.",
+                      "Close other GPU apps or pause rendering, then retry the bake.", "gpu.submit")
+        : core::Error("gpu.driver", message, "Check device support, queue ownership and command ranges", "gpu.submit");
+    error.detail = detail;
+    throw error;
   }
   Value completed() const override {
-    for (auto& batch : batches) check(batch.active);
+    for (auto& batch : batches)
+      if (failed(batch)) give_up();
     return event.signaledValue;
   }
   void wait_host(Value v) override {
@@ -141,7 +185,7 @@ struct Metal : Backend {
     }
   }
   void sync(Value v) override {
-    auto& [counters, active, cpu, gpu, count, prefix_ns, submitted] = batches[v % in_flight];
+    auto& [counters, active, cpu, gpu, count, prefix_ns, submitted, signal, work, planted] = batches[v % in_flight];
     if (active) {
       [active waitUntilCompleted];
       if (completed() < v) fail("Missing Metal signal");
@@ -251,11 +295,36 @@ struct Metal : Backend {
     if (base) text += " from group " + std::to_string(base);
     return [NSString stringWithUTF8String:text.c_str()];
   }
+  // "smoke.emit x3, pressure.cycle x8", in order.
+  static std::string summary(const Chunk* chunks, size_t n) {
+    std::string text;
+    for (size_t i = 0, k = 0; i < n; i = k) {
+      while (k < n && chunks[k].kind == chunks[i].kind) ++k;
+      text += (i ? ", " : "") + chunks[i].kind + (k - i > 1 ? " x" + std::to_string(k - i) : "");
+    }
+    return text;
+  }
   // About a quarter million threads: a few milliseconds of simple work.
   static constexpr size_t cold_groups = 4096;
   void submit(const Chunk* chunks, size_t n, Value, Value host_wait, Value signal) override {
     @autoreleasepool {
       auto& batch = batches[signal % in_flight];
+      batch.signal = signal;
+      batch.work = summary(chunks, n);
+      // A planted error leaves the later half of a buffer undone. Nothing may
+      // read what is missing: a kernel that does can fault or hang the card
+      // for real. So the work ends in order, and no later buffer has any.
+      size_t allowed = cut ? 0 : SIZE_MAX;
+      auto plant = [&] {
+        batch.planted = fault ? fault() : nullptr;
+        cut |= batch.planted != nullptr;
+      };
+      plant();
+      if (batch.planted && allowed) {
+        allowed = 0;
+        for (size_t i = 0; i < n; ++i) allowed += chunks[i].commands.size();
+        allowed /= 2;
+      }
       auto cb = command_buffer();
       // All engine signals originate on this serial, tracked queue. A
       // self-wait could strand the successor if its predecessor fails.
@@ -271,6 +340,8 @@ struct Metal : Backend {
         size_t first = 0, end = commands.size();
         while (first + 1 < end && std::holds_alternative<Barrier>(commands[first])) first++;
         while (end > first + 1 && std::holds_alternative<Barrier>(commands[end - 1])) end--;
+        end = first + std::min(end - first, allowed);
+        allowed -= end - first;
         // An oversized chunk is submitted alone by the executor. Preserve
         // one timing pair and receipt across its serial dispatches. Wait
         // for each prefix so a failed write cannot signal the final fence.
@@ -309,8 +380,11 @@ struct Metal : Backend {
             auto start_time = timing::Clock::now();
             [cb commit];
             [cb waitUntilCompleted];
-            check(cb);
+            batch.active = cb;
+            completed();
+            batch.active = nil;
             batch.prefix_ns += timing::buffer_ns(cb.GPUStartTime, cb.GPUEndTime, timing::wall_ns(start_time));
+            plant();
             cb = command_buffer();
             left = limit;
           }
@@ -395,8 +469,9 @@ struct Metal : Backend {
       // A failed predecessor must leave a permanent gap in the public
       // timeline. Completion handlers may arrive out of order. The slot
       // stays alive until waitUntilCompleted has drained its handler.
+      const bool planted = batch.planted;
       [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status != MTLCommandBufferStatusCompleted) return;
+        if (planted || done.status != MTLCommandBufferStatusCompleted) return;
         @synchronized (event) {
           finished[signal % in_flight] = signal;
           auto value = event.signaledValue;

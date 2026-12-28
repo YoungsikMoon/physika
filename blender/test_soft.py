@@ -738,6 +738,32 @@ def lettered(root):
     assert "Blender's own Bake" in base.Window(bpy.context.object, panel.draw).draw()[0]
 
 
+def teeth(root):
+    """The sides that a Solidify draws are judged at the size of the object, mirrored ones as well: a cut only where one is folded past a right angle."""
+    for scale in (1, 1, 1), (.1, .1, .1), (-1, 1, 1), (.1, -.1, .1):
+        # The second side is folded by 114 degrees, by less than the first, and by a little more: in the world's lengths that one would look like 114 at a tenth.
+        for fold, thick, many in (-70, .06, 1), (70, .06, 0), (-70, .006, 0):
+            scene, obj, sheet = base.held(fold, thick, -1, scale)
+            obj.modifiers.remove(sheet)
+            mod = obj.modifiers.new('Softbody', 'SOFT_BODY') # Blender puts it in front of the Solidify
+            assert [m.type for m in obj.modifiers] == ['SOFT_BODY', 'SOLIDIFY']
+            mod.point_cache.frame_end = 12
+            s = mod.settings
+            s.use_goal, s.vertex_group_goal, s.goal_min, s.goal_max, s.goal_default = True, 'Pin', 0, 1, 1
+            save(root, 'teeth')
+            addon.bake_cloth(obj)
+            known, n, wrong = {frozenset(t) for t in list(cloth.takes.values())[-1].read[0][0]['triangle'].tolist()}, len(obj.data.vertices), 0
+            for f in range(1, 13):
+                scene.frame_set(f)
+                e = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                mesh = e.to_mesh()
+                mesh.calc_loop_triangles()
+                some = [frozenset(k % n for k in t.vertices) for t in mesh.loop_triangles]
+                wrong += sum(len(k) == 3 and k not in known for k in some) # its rim has faces of its own
+                e.to_mesh_clear()
+            assert len(cloth.cuts_of(obj)) == many and not wrong, (scale, fold, thick, list(obj.modifiers), wrong)
+
+
 def refused(root):
     def no(text, change, **sliders):
         scene, obj, mod = cube(end=4, n=2, **sliders)
@@ -755,7 +781,7 @@ def refused(root):
     no('two frames', lambda o, s: setattr(soft.modifier(o).point_cache, 'frame_end', 1))
 
 
-TESTS = bakes, halfway, held, let_go, sliders, springs_shrink, keyed, windy, paired, which, turned, alike, nets, springs, monkey, pressed, capped, pieces, lettered, plays, refused
+TESTS = bakes, halfway, held, let_go, sliders, springs_shrink, keyed, windy, paired, which, turned, alike, nets, springs, monkey, pressed, capped, pieces, lettered, plays, teeth, refused
 
 if __name__ == '__main__':
     names = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []

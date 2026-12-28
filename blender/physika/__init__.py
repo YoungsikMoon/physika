@@ -36,7 +36,7 @@ from .dynamics import frame_position
 from .liquid import (bake_liquid, export_liquid, float_box, install as install_liquid, generated as liquid_objects,
                      is_generated as is_liquid_frame,
                      retire as retire_liquid)
-from . import worker, intent_v2, cache, debris as chips, dust, take, impact, manta_import, cloth as sheets, cloth_panel, soft, soft_panel, strands, strands_panel
+from . import worker, intent_v2, cache, debris as chips, dust, take, impact, manta_import, particles, cloth as sheets, cloth_panel, soft, soft_panel, strands, strands_curves, strands_panel
 from .records import debris, fire, liquid, force, smoke, intent, remove, old_notes, OWNERS
 from .schema import Error, help, public
 from .preview import preview
@@ -235,6 +235,7 @@ def _redraw_properties():
 class _Bake:
     completed = 0
     process = timer = temp = sampler = None
+    going_on = shown = None # what the panel says until a new frame comes
     changed = False
     destination = save = None
 
@@ -302,7 +303,10 @@ class _Bake:
                 if line.startswith(b"SAMPLE "):
                     self.requests.put(line)
                 elif line.startswith(b"PROGRESS "):
-                    self.progress = line
+                    self.progress, self.going_on = line, None
+                elif line.startswith(b"RECOVERY "):
+                    self.going_on = worker.going_on(line, self.first)
+                    self.warnings.append(self.going_on)
                 elif line.startswith(b"WARNING "):
                     self.warnings.append(line[8:].decode(errors="replace").strip())
                 elif line.startswith(b"ERROR "):
@@ -318,6 +322,9 @@ class _Bake:
             if completed != self.completed:
                 self.completed = completed
                 _redraw_properties()
+        if self.timer and self.going_on != self.shown:
+            self.shown = self.going_on
+            _redraw_properties()
         try:
             request = self.requests.get(timeout=timeout)
         except Empty:
@@ -430,7 +437,7 @@ class _Bake:
                                   resumable=False, take=None, peak_bytes=summary.get("peak_bytes"),
                                   bodies=len(self.objects), frames=self.last - self.first + 1,
                                   breaks=breaks, warnings=self.warnings, timings=timings)
-                    for key in ("pressure_relative_l2", "pressure_discarded_divergence"):
+                    for key in ("pressure_relative_l2", "pressure_discarded_divergence", "recoveries"):
                         if key in summary:
                             report[key] = summary[key]
                     if self.save:
@@ -568,66 +575,75 @@ def _may_clear(context):
 def _can_clear(context):
     return _may_clear(context) and (_rigid_baked(context.scene) or any(sheets.baked(context.scene))
                                     or any(manta_import.playback(context.scene))
-                                    or any("physika_particles" in o for o in context.scene.objects)
+                                    or any("physika_particles" in o for o in context.scene.objects) or any(strands.baked(context.scene))
                                     or any(liquid_objects(context.scene)))
 
 
-@public("clear", "Use the active editable scene in Object Mode.")
-def clear(scene=None):
+@public("clear", "Use the active editable scene in Object Mode, and pass nothing or one object of it.")
+def clear(of=None, *, scene=None):
+    """Delete the scene's rigid, smoke, fire, debris, gas and liquid bakes, or the bake that one object has of its own: cloth, soft body, hair, particles, a gas or liquid domain.
+    If something selected belongs to the rigid bake, or has a bake of its own other than hair, clear() deletes only what is selected of the rigid bake, gas and liquid.
+    The report's `cleared` lists what is gone, nothing if there was no such bake."""
     context = bpy.context
-    if scene not in (None, context.scene) or not _may_clear(context):
+    of = scene if of is None else of # by this name scripts pass the scene
+    scene, one = context.scene, isinstance(of, bpy.types.Object)
+    if not one and of not in (None, scene) or not _may_clear(context):
         raise RuntimeError("Clear requires the active editable scene in Object Mode and no bake that runs")
-    if _can_clear(context): # a script may clear before its first bake
-        _clear(context, context.scene)
+    if one and scene not in of.users_scene:
+        raise RuntimeError(f"{of.name} isn't in this scene")
+    if one:
+        return dict(ok=True, cleared=_clear(context, scene, *_own_bakes(scene, {of})))
+    _, _, _, gas, liquids, rigid = _meant(scene, set(context.selected_objects), hair=False)
+    return dict(ok=True, cleared=_clear(context, scene, [], [], [], gas, liquids, rigid))
 
 
-def _clear(context, sc):
-    """Whether there was anything to clear."""
-    selected = set(context.selected_objects)
+def _owner(obj):
+    """A whole take is meant by any of its frames or by its source."""
+    return obj.get("physika_domain") or obj.get("physika_water_source") or obj
 
-    # Select a whole take via any frame or its source. Rigid world,
-    # impact, chips and dust share a single scene-wide point cache.
-    def owner(obj):
-        return obj.get("physika_domain") or obj.get("physika_water_source") or obj
 
-    def liquid_key(obj):
-        return obj.get("physika_domain") or obj.get("physika_liquid")
+def _liquid_key(obj):
+    return obj.get("physika_domain") or obj.get("physika_liquid")
 
-    liquids = list(liquid_objects(sc))
-    water_keys = {liquid_key(o) for o in liquids if o in selected or owner(o) in selected}
-    owners = {owner(o) for o in selected}
-    emitters = [o for o in sc.objects if "physika_particles" in o]
-    scoped = bool(selected)
 
-    def chosen(objects):
-        return (o for o in objects if not scoped or owner(o) in owners)
+def _own_bakes(sc, objs):
+    """The bakes that these objects have of their own: emitters, cloths, hair, gas and liquid."""
+    owners, liquids = {_owner(o) for o in objs}, list(liquid_objects(sc))
+    keys = {_liquid_key(o) for o in liquids if o in objs or _owner(o) in objs}
+    return ([o for o in sc.objects if _owner(o) in owners and "physika_particles" in o], [o for o in sheets.baked(sc) if _owner(o) in owners],
+            list(dict.fromkeys(o for o, *_ in strands.baked(sc) if o in objs)), [o for o in manta_import.playback(sc) if _owner(o) in owners],
+            [o for o in liquids if _liquid_key(o) in keys])
 
-    systems, cloths = list(chosen(emitters)), list(chosen(sheets.baked(sc)))
-    rigid = _rigid_baked(sc) and (not scoped or any(
-        o.rigid_body or o.rigid_body_constraint or o.get("physika_dust_cache")
-        or chips.is_generated(o) or "physika_birth" in o for o in selected))
-    if scoped and not (rigid or water_keys or systems or cloths or any(chosen(manta_import.playback(sc)))):
-        # What is selected has no bake, a camera for one. Then the scene's goes, as before 0.4. Cloth, soft bodies and
-        # particles keep theirs, each is an object's own.
-        scoped, rigid = False, _rigid_baked(sc)
-        if not (rigid or liquids or any(manta_import.playback(sc))):
-            return False
 
-    gas_links = dust.cached(sc, lambda scene: chosen(manta_import.playback(scene)))
-    water = dust.cached(sc, lambda _: (o for o in liquids if not scoped or liquid_key(o) in water_keys))
+def _meant(sc, objs, hair=True):
+    """What Clear takes with these objects selected: the bakes of their own, and whether the rigid one goes, which it does with any part of it.
+    If none of them has a bake, all gas and liquid and the rigid bake. As in 0.4.0, where hair didn't count: `hair` says whether it does."""
+    own = _own_bakes(sc, objs)
+    rigid = _rigid_baked(sc) and any(
+        o.rigid_body or o.rigid_body_constraint or o.get("physika_dust_cache") or chips.is_generated(o) or "physika_birth" in o for o in objs)
+    if rigid or any(some for some in own if hair or some is not own[2]):
+        return *own, rigid
+    return [], [], [], list(manta_import.playback(sc)), list(liquid_objects(sc)), _rigid_baked(sc)
+
+
+def _clear(context, sc, emitters, cloths, hair, gas, liquids, rigid=False):
+    """Delete these bakes, and with `rigid` the rigid one with all that came of it but liquid. Returns what is gone."""
+    before = _bakes(sc)
+    gone = [dict(kind="rigid", name=None, object=None)] if rigid and baked(sc) else []
+    gas_links, water = dust.cached(sc, lambda _: gas), dust.cached(sc, lambda _: liquids)
     if rigid:
         cache.sync_owner(sc)
         links = dust.cached(sc)
         chip_links = dust.cached(sc, chips.generated)
-    # Particle Clear owns the selected system. Validate all of them
-    # before changing any native cache.
-    from . import particles
-    for obj in systems:
+    # Validate all emitters before changing any native cache.
+    for obj in emitters:
         particles.clear_system(obj)
-    for obj in systems:
+    for obj in emitters:
         particles.clear(obj)
     for obj in cloths:
         sheets.free(obj)
+    for obj in hair:
+        strands.free(obj)
     sheets.restack()
     with dust.detached(gas_links), dust.detached(water):
         if rigid:
@@ -635,7 +651,21 @@ def _clear(context, sc):
         manta_import.restore(sc, gas_links + water)
     dust.cleanup(dust.retire, gas_links)
     retire_liquid(water)
-    return True
+    left = _bakes(sc)
+    return gone + [o for o in before if o not in left]
+
+
+def _bakes(scene):
+    """Each bake of ours that something in this scene plays."""
+    some = [("liquid", o["physika_liquid"], o) for o in liquid_objects(scene) if o.get("physika_first")]
+    some += [("cloth" if sheets.modifier(o) else "soft_body", o.name, o) for o in sheets.baked(scene)]
+    some += [("hair", name, o) for o, name, *_ in strands.baked(scene)]
+    some += [("particles", system.name, o) for o in scene.objects
+             if (record := o.get("physika_particles")) and (system := particles.baked_system(o, record))]
+    some += [(o.get("physika_kind", "smoke"), o.get("physika_record"), o) for o in dust.generated(scene)]
+    some += [("debris", name, o) for o in chips.generated(scene) for name in json.loads(o.get("physika_records", "[]"))]
+    some += [("gas", getattr(o.get("physika_domain"), "name", None), o) for o in manta_import.playback(scene)]
+    return [dict(kind=kind, name=name, object=o.name) for kind, name, o in some]
 
 
 def _clear_rigid(context, sc, links, chip_links):
@@ -653,6 +683,8 @@ def _clear_rigid(context, sc, links, chip_links):
 class PHYSIKA_OT_clear(bpy.types.Operator):
     bl_idname = "physika.clear"
     bl_label = "Clear"
+    bl_description = ("Delete the bakes of what is selected. If nothing selected has one, delete the scene's rigid, smoke, fire, gas and liquid bakes. "
+                      "Cloth, soft bodies, hair and particles lose theirs only if they are selected")
     bl_options = {'UNDO'}
 
     @classmethod
@@ -660,7 +692,9 @@ class PHYSIKA_OT_clear(bpy.types.Operator):
         return _can_clear(context)
 
     def execute(self, context):
-        if _clear(context, context.scene):
+        meant = _meant(context.scene, set(context.selected_objects))
+        if any(meant):
+            _clear(context, context.scene, *meant)
             return {'FINISHED'}
         self.report({'INFO'}, "Nothing selected has a bake to clear. Select the cloth, soft body or emitter whose bake should go")
         return {'CANCELLED'}
@@ -739,6 +773,8 @@ class PHYSIKA_PT_scene(bpy.types.Panel):
             total = job.last - job.first + 1
             text = "Baking · Esc to cancel" if context.window == job.window else "Baking"
             rigid_bodies.progress(factor=job.completed / total, text=text)
+            if text := job.going_on:
+                rigid_bodies.label(text=text, icon='ERROR')
         elif baked(context.scene):
             point = context.scene.rigidbody_world.point_cache
             rigid_bodies.label(text=_bake_label(point))
@@ -771,6 +807,8 @@ class PHYSIKA_OT_bake_gas(bpy.types.Operator):
         except (ValueError, RuntimeError, OSError, Error) as exc:
             self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
+        for warning in json.loads(report.read_text(encoding="utf8")).get("warnings", ()):
+            self.report({'WARNING'}, warning)
         self.report({'INFO'}, f"Baked {volume.name}. Translation report saved to {report}")
         return {'FINISHED'}
 
@@ -841,7 +879,6 @@ class PHYSIKA_OT_resume_particles(bpy.types.Operator):
         return context.window_manager.invoke_props_dialog(self, width=480)
 
     def execute(self, context):
-        from . import particles
         try:
             if not self.folder:
                 raise ValueError("Choose the particle bake folder containing the cache directory.")
@@ -865,7 +902,6 @@ class PHYSIKA_OT_particles(bpy.types.Operator):
         return active_bake is None and obj is not None and obj.particle_systems.active is not None
 
     def execute(self, context):
-        from . import particles
         obj = context.object
         try:
             if "physika_particles" in obj:
@@ -915,7 +951,6 @@ def _exit(*_):
 
 
 def register():
-    from . import particles
     bpy.app.handlers.load_post.append(particles.load_playback)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(particles.sync_playback)
@@ -948,7 +983,6 @@ def register():
 
 
 def unregister():
-    from . import particles
     bpy.app.handlers.load_post.remove(particles.load_playback)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(particles.sync_playback)

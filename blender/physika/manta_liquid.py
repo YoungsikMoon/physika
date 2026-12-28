@@ -350,10 +350,14 @@ def bake(context, domain, engine, report, path):
                                  time_scale=d["time_scale"], domain=domain, tank=(domain,dict(d,bounds=bounds,origin=origin)),
                                  sample=sample)
                 process.send(export_path(src))
-                reader = PublishedColumns(dst,liquid_progress(process))
+                warnings = []
+                reader = PublishedColumns(dst,liquid_progress(process,first+d["cache_frame_offset"],warnings))
                 with install([dict(row,origin=origin,solids=solids,**report["mesher"])],
                              reader,scene,first+d["cache_frame_offset"],last+d["cache_frame_offset"]) as frames:
                     reader.finish()
+                    if warnings:
+                        report["warnings"] = warnings
+                        write_report(report,path)
                     return frames[0],path
     except (OSError,RuntimeError,ValueError) as exc:
         report["blockers"].append(dict(object=domain.name,property="bake",remedy=str(exc)))

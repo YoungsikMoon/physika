@@ -167,8 +167,6 @@ def build():
         binary = addon / "bin" / target
         binary.mkdir(parents=True)
         shutil.copy2(Path("engine/build") / engine, binary)
-        shutil.copy2(Path("engine/build") / engine.replace("physika_engine","liquid_study"),binary)
-
         shutil.copy2(Path("engine/build") / engine.replace("physika_engine", "physika_cloth"), binary)
         shutil.copy2(Path("engine/build/physika_vsim_native.bin"), binary)
         library = cloth_library(target)

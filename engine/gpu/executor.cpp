@@ -196,9 +196,15 @@ Receipt Backend::run(const Chunks& chunks, Value ready, Value host,
   return r;
 }
 
-bool BusyRetry::wait(std::string_view code) {
-  if (code != "gpu.busy" || attempts >= 2) return false;
-  std::this_thread::sleep_for(std::chrono::milliseconds(50 << attempts++));
+bool Retries::wait(std::string_view code) {
+  // A hang of ours stops every program that uses the card, so a bake tries
+  // again only once after one. The other two are the work of others.
+  const bool hang = code == "gpu.hang", victim = code == "gpu.victim";
+  if (!hang && !victim && code != "gpu.busy") return false;
+  if (hang ? hangs >= 1 : others >= 2) return false;
+  const auto attempt = hang ? hangs++ : others++;
+  // The system resets the card after a hang. Leave it time for that.
+  std::this_thread::sleep_for(std::chrono::milliseconds((hang || victim ? 1000 : 50) << attempt));
   return true;
 }
 
@@ -230,8 +236,14 @@ void Session::finish() {
   static_cast<Backend &>(*native).budget_scale = 1;
   // All world owners are gone. Retire the last submission before recycling
   // any pages, keeping the device timeline monotonic across requests.
-  native->wait(static_cast<Backend &>(*native).last);
-  native->executor().collect();
-  pool->begin_frame();
+  try {
+    native->wait(static_cast<Backend &>(*native).last);
+    native->executor().collect();
+    pool->begin_frame();
+  } catch (const core::Error &) {
+    // The request has all its results. Only the next one needs a device.
+    discard();
+    budget_scale = 1;
+  }
 }
 }  // namespace physika::gpu

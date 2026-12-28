@@ -70,11 +70,11 @@ def same(a, b):
 
 
 def again(a, b):
-    """The same bake computed twice: a card adds in another order each time, see test_cloth."""
-    d = max(map(apart, a, b))
-    if base.device != 'cpu':
-        print(f'   computed again on {base.device}: {1e3 * d:.2g} mm apart')
-    return len(a) == len(b) and d < (1e-6 if base.device == 'cpu' else .005)
+    """The same bake computed twice, on a card as well, see test_cloth."""
+    d = [apart(*k) for k in zip(a, b)]
+    if max(d):
+        base.far(d)
+    return len(a) == len(b) and max(d) < 1e-6
 
 
 def moving(obj, last=END):
@@ -470,10 +470,11 @@ def blenders_beside(root):
         if how == 'plays':
             panel._play(scene)
         else:
-            cloth.render(True)
+            cloth.render()
         for f in range(1, END + 1):
             scene.frame_set(f)
-        panel._rest(scene) if how == 'plays' else cloth.render(False)
+        if how == 'plays':
+            panel._rest(scene)
         stock(top, 'bake_from_cache')
         assert not bake_name(top), how
         was = frames(top)
@@ -584,6 +585,126 @@ def stays_no_more(root):
     bpy.data.objects.remove(low)
     assert w.until(lambda: False) == 'FINISHED' and w.timer is None and 'Low kept the earlier bake' in w.said[-1][1], w.said
     assert moving(top) == END and cloth.job is None
+
+
+def otherwise(obj, last=END):
+    """How many triangles are drawn along another diagonal than Physika computes, from the first corner of a face to its third, in all frames."""
+    known, some = {frozenset(t) for t in cloth.shape_of(obj.data)[2].tolist()}, 0
+    for f in range(1, last + 1):
+        bpy.context.scene.frame_set(f)
+        e = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = e.to_mesh()
+        mesh.calc_loop_triangles()
+        some += sum(frozenset(t.vertices) not in known for t in mesh.loop_triangles)
+        e.to_mesh_clear()
+    return some
+
+
+def slots_drawn(root):
+    """There is one Physika Triangulate for all bakes of an object: one that doesn't need it leaves it to another that does. By a script, without
+    a window, so nobody gets another turn when the cache changes."""
+    scene, obj, mod = base.held(100)
+    save(root, 'slots_drawn')
+    addon.bake_cloth(obj)
+    assert len(cloth.cuts_of(obj)) == 1 and not otherwise(obj)
+    stock(obj, 'add')
+    mod.point_cache.frame_end = 3 # not folded far until then
+    addon.bake_cloth(obj)
+    path = save(root, 'slots_drawn')
+    for opened in False, True:
+        if opened:
+            bpy.ops.wm.open_mainfile(filepath=path)
+            obj = bpy.data.objects['Sheet']
+            mod = cloth.modifier(obj)
+        for i in 0, 1, 0: # always the list of the cache that is active: another one is of no use
+            mod.point_cache.point_caches.active_index = i
+            assert not otherwise(obj, 3 if i else END), (opened, i, otherwise(obj))
+    # An external cache that finds no files holds none.
+    cloth.free(obj)
+    mod.point_cache.use_external = True
+    assert [(c.is_baked, c.use_external) for c in mod.point_cache.point_caches] == [(False, True), (True, False)]
+    # Once it is the only bake, it goes with it. A copy that the user has changed, or put further down, stays.
+    obj.modifiers.new('Solidify', 'SOLIDIFY')
+    names = []
+    for quads, polygons in ('SHORTEST_DIAGONAL', 'BEAUTY'), ('FIXED', 'CLIP'):
+        copy = obj.modifiers.new(cloth.CUT, 'TRIANGULATE')
+        copy.quad_method, copy.ngon_method = quads, polygons
+        assert copy in cloth.cuts_of(obj)
+        names.append(copy.name)
+    mod.point_cache.point_caches.active_index = 1
+    addon.bake_cloth(obj)
+    assert [m.name for m in cloth.cuts_of(obj)] == names, list(obj.modifiers)
+    # Folded again none is added beside them.
+    mod.point_cache.frame_end = END
+    addon.bake_cloth(obj)
+    assert [m.name for m in cloth.cuts_of(obj)] == names, list(obj.modifiers)
+    # Nor beside ours, once the user has moved it behind a Solidify.
+    for name in names:
+        obj.modifiers.remove(obj.modifiers[name])
+    addon.bake_cloth(obj)
+    assert [m.type for m in obj.modifiers] == ['CLOTH', 'TRIANGULATE', 'SOLIDIFY']
+    obj.modifiers.move(1, 2)
+    for _ in range(2):
+        addon.bake_cloth(obj)
+        assert [m.type for m in obj.modifiers] == ['CLOTH', 'SOLIDIFY', 'TRIANGULATE'] and obj.modifiers['Solidify'].show_viewport, list(obj.modifiers)
+
+
+def three():
+    """A pinned cloth of three quads. One is odd from the start, cut from its second corner, the two others are folded in frame 21."""
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene, flat = bpy.context.scene, [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+    over = lambda x, k: (k * 2 + .4, .6, .1) if x == 1 else (flat[x][0] + 2 * k, *flat[x][1:]) # its second corner lies over the diagonal between its neighbours
+    mesh = bpy.data.meshes.new('Three')
+    mesh.from_pydata([over(x, k) if k == 0 else (flat[x][0] + 2 * k, *flat[x][1:]) for k in range(3) for x in range(4)], [], [range(4 * k, 4 * k + 4) for k in range(3)])
+    obj = bpy.data.objects.new('Three', mesh)
+    bpy.context.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    addon.cloth(obj)
+    mod = cloth.modifier(obj)
+    obj.vertex_groups.new(name='Pin').add(range(12), 1, 'REPLACE')
+    mod.settings.vertex_group_mass = 'Pin'
+    obj.shape_key_add(name='Basis')
+    fold = obj.shape_key_add(name='Fold') # one quad is odd from the start, the two others are folded in the last frame
+    for i, k in enumerate(fold.data):
+        k.co = over(i % 4, i // 4)
+    for f, value in (20, 0), (21, 1):
+        fold.value = value
+        fold.keyframe_insert('value', frame=f)
+    return scene, obj, mod
+
+
+def odd_drawn(root):
+    """With odd quads nothing is changed by a bake that goes on, nor by one beside another: what is baked keeps its look."""
+    scene, obj, mod = three()
+    mod.point_cache.frame_end = scene.frame_end = 21
+    save(root, 'odd_drawn')
+    addon.bake_cloth(obj)
+    assert list(cloth.takes.values())[-1].turns == [[2, 21]] and not cloth.cuts_of(obj), list(cloth.takes.values())[-1].turns
+    want = otherwise(obj, 21)
+    scene.frame_set(20)
+    addon.bake_cloth(obj, from_this_frame=True) # two wrong without and one with it, from here on
+    assert not cloth.cuts_of(obj) and otherwise(obj, 21) == want
+    cloth.free(obj)
+    n = cut_short(obj, 13).job.take.done # stopped, saved, opened, gone on
+    assert 12 < n < 21 and cloth.reach(cloth.computed(obj).point_cache) == n
+    path = save(root, 'odd_drawn')
+    bpy.ops.wm.open_mainfile(filepath=path)
+    obj = bpy.data.objects['Three']
+    mod = cloth.modifier(obj)
+    addon.bake_cloth(obj, from_this_frame=True)
+    assert not cloth.cuts_of(obj) and otherwise(obj, 21) == want
+    stock(obj, 'add')
+    mod.point_cache.frame_end = 44 # folded for more than half of it
+    addon.bake_cloth(obj)
+    alone, cut = list(cloth.takes.values())[-1].turns[0]
+    assert alone > cut and not cloth.cuts_of(obj), (alone, cut)
+    mod.point_cache.point_caches.active_index = 0
+    assert otherwise(obj, 21) == want
+    # Alone it gets what makes fewer wrong.
+    cloth.free(obj)
+    mod.point_cache.point_caches.active_index = 1
+    addon.bake_cloth(obj)
+    assert len(cloth.cuts_of(obj)) == 1
 
 
 def slots(root):
@@ -1070,18 +1191,136 @@ def render_while_read(root):
     while w.job.next < 20:
         w.job.look(1e-4)
     assert w.job.reader and w.job.take
-    panel._render_starts(scene)
+    scene.frame_set(50) # one that isn't read yet
+    at_once(w, lambda: panel._pictured(scene))
+    w.until(lambda: False)
+    assert moving(obj, 60) == 60 and mod.point_cache.is_baked
+
+
+def at_once(w, what):
+    """This doesn't wait for a frame of the bake. If it does, not for ever."""
     late = threading.Timer(5, lambda: setattr(w.job, 'asked', None))
     late.start()
     try:
         t = time.monotonic()
-        scene.frame_set(50) # one that isn't read yet
+        what()
         assert time.monotonic() - t < 2, 'it waited'
     finally:
         late.cancel()
-        panel._render_ends(scene)
-    w.until(lambda: False)
-    assert moving(obj, 60) == 60 and mod.point_cache.is_baked
+
+
+def no_film(root):
+    """A render that can't begin its film says that it begins, and nothing after that. The timeline doesn't take what comes then for its pictures."""
+    scene, obj, mod = base.sheet(end=60, n=12, ball=False)
+    scene.camera = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))
+    scene.collection.objects.link(scene.camera)
+    save(root, 'no_film')
+    r, begun = scene.render, []
+
+    def begins(*_):
+        begun.append(1)
+
+    def film():
+        if hasattr(r.image_settings, 'media_type'):
+            r.image_settings.media_type = 'VIDEO'
+        r.image_settings.file_format, r.ffmpeg.format, r.ffmpeg.codec = 'FFMPEG', 'MPEG4', 'H264'
+        r.engine, r.resolution_x, r.resolution_y, r.filepath = 'CYCLES', 17, 17, str(root / 'film') # sides that this codec refuses
+        begun.clear()
+        bpy.app.handlers.render_init.append(begins)
+        try:
+            bpy.ops.render.render(animation=True)
+        except RuntimeError as exc:
+            assert 'not divisible' in str(exc), exc
+        finally:
+            bpy.app.handlers.render_init.remove(begins)
+        assert begun and not list(root.glob('film*')), 'it made one'
+    film()
+    w, given, gate = Window(obj), cloth.Take.given, cloth.cloth_fields.gate
+
+    def slow(take, frame):
+        """Nothing beyond frame 12."""
+        turn = gate.cloth_gate_turn()
+        while frame > 12 and take.wanted():
+            gate.cloth_gate_rest(turn, .1)
+            turn = gate.cloth_gate_turn()
+        return given(take, frame)
+    cloth.Take.given = slow
+    try:
+        w.press()
+        w.until(lambda: w.job.reader is None and w.job.playbacks[0].shows)
+        at_once(w, lambda: scene.frame_set(50))
+        esc(w)
+    finally:
+        cloth.Take.given = given
+    # What Blender bakes after a Delete Bake is Blender's.
+    stock(obj, 'free_bake')
+    scene.frame_set(1)
+    scene.frame_set(2)
+    stock(obj)
+    assert mod.point_cache.is_baked and not bake_name(obj)
+    # Compute while Playing.
+    stock(obj, 'free_bake')
+    obj.physika_cloth.live = True
+    film()
+    played(scene, 1, 8)
+    assert cloth.lives and cloth.lives[0].take and cloth.lives[0].take.done == 8
+
+
+def early(root):
+    """An error ends the reading, too, and doesn't wait for the last frame of the timeline."""
+    scene, obj, mod = base.sheet(end=200, ball=False)
+    save(root, 'early')
+    step, frame, read = cloth.Take.step, cloth.Read.frame, []
+
+    def fails(*_):
+        raise RuntimeError('the graphics card is gone')
+
+    def slowly(self, f):
+        """As with a heavy scene: the solver is done with a frame before the next is read."""
+        read.append(f)
+        end = time.monotonic() + 10
+        while cloth.job.working and cloth.job.take.done < f - 1 and time.monotonic() < end:
+            cloth.cloth_fields.serve(.01)
+        return frame(self, f)
+    cloth.Take.step, cloth.Read.frame = fails, slowly
+    try:
+        addon.bake_cloth(obj)
+    except addon.Error as exc:
+        assert str(exc).startswith('Frame 2: '), exc
+    else:
+        raise AssertionError('it said nothing')
+    finally:
+        cloth.Take.step, cloth.Read.frame = step, frame
+    assert max(read) < 6, f'{max(read)} frames were read'
+    assert cloth.job is None and no_worker() and scene.frame_current == 1
+
+
+def cleared(root):
+    """v.clear(obj) takes away the bake of just this object, of whatever kind, and says so. v.clear() takes none of these."""
+    def one(obj, kind):
+        bpy.ops.object.select_all(action='DESELECT')
+        assert addon.clear() == dict(ok=True, cleared=[])
+        got = addon.clear(obj)
+        assert got['ok'] and [(o['kind'], o['object']) for o in got['cleared']] == [(kind, obj.name)], got
+        assert addon.clear(obj) == dict(ok=True, cleared=[])
+    _, obj, mod = base.sheet(ball=False)
+    save(root, 'cleared')
+    addon.bake_cloth(obj)
+    one(obj, 'cloth')
+    assert not mod.point_cache.is_baked
+    _, obj, mod = soft_cube(end=END, floor=False)
+    save(root, 'cleared_soft')
+    addon.bake_cloth(obj)
+    one(obj, 'soft_body')
+    assert not mod.point_cache.is_baked
+    _, obj, system = hair(root, 'cleared_hair', END)
+    addon.bake_hair(obj)
+    one(obj, 'hair')
+    assert system.point_cache.frame_end == END and not system.point_cache.is_baked
+    _, obj = groom(root, 'cleared_curves', END)
+    addon.bake_hair(obj)
+    one(obj, 'hair')
+    assert curves.modifier(obj) is None
 
 
 def rests(root):
@@ -1098,10 +1337,10 @@ def rests(root):
     given, gate = cloth.Take.given, cloth.cloth_fields.gate
 
     def asked(take, frame):
-        """Beyond frame 4 only when Blender has some, or it might have all that are looked at, and beyond 12 only for a render, or the bake
-        would be over first where Blender is slow."""
+        """Beyond frame 4 only when Blender has some, or it might have all that are looked at, and beyond 12 only as far as a render asks for,
+        or a fast card would have the next ones, too, and the bake would be over first where Blender is slow."""
         turn = gate.cloth_gate_turn()
-        while frame > (12 if w.job.playbacks[0].shows else 4) and not w.job.asked and take.wanted():
+        while frame > max(w.job.asked or 0, 12 if w.job.playbacks[0].shows else 4) and take.wanted():
             gate.cloth_gate_rest(turn, .1)
             turn = gate.cloth_gate_turn()
         return given(take, frame)
@@ -1118,6 +1357,11 @@ def rests(root):
         assert w.job.take.done < n + 10
         bpy.ops.render.render()
         assert w.job.playbacks[0].shows >= n + 10 and apart(whole[n + 9], shown(obj, n + 10)) == 0
+        scene.render.use_motion_blur = True # the picture looks at the frame behind it, too
+        scene.frame_set(n + 14)
+        assert w.job.take.done < n + 14
+        bpy.ops.render.render()
+        assert w.job.playbacks[0].shows >= n + 15
         w.rendered = time.perf_counter() # the Esc that ends a render comes here, too
         assert w.event('ESC', 'PRESS') == 'PASS_THROUGH' and not w.job.stopping
         w.rendered = 0.
@@ -1472,6 +1716,178 @@ def reading(root):
     assert not any(o.hide_viewport for o in bpy.data.objects) and bpy.context.scene.frame_current == 4
     assert all(m.show_viewport for o in bpy.data.objects for m in o.modifiers)
     assert not bpy.data.collections.get('.Physika') and cloth.ASIDE not in bpy.context.scene
+
+
+def one_body(root):
+    """What we copy of a rigid body to read from is no second one in Blender's world: they would throw each other apart. The copy is where the body is, and in no file that is saved meanwhile."""
+    def world_with(kind, what):
+        """A box falls on a floor, both with a modifier behind Collision, so that we read copies that end before it. Source is Base, or Blender itself may go wrong."""
+        if what == 'sheet':
+            scene, o, _ = base.sheet(end=END, ball=False)
+        elif what == 'soft':
+            scene, o, _ = soft_cube(end=END, floor=False)
+        else:
+            scene, o, _ = hair(root, 'one', END)
+
+        def body(name, at, size, active, turn=(0, 0, 0), behind=True):
+            bpy.ops.mesh.primitive_cube_add(size=size, location=at, rotation=turn)
+            b = bpy.context.object
+            b.name = name
+            b.modifiers.new('Collision', 'COLLISION')
+            if behind:
+                b.modifiers.new('Bevel', 'BEVEL').width = .01
+            bpy.ops.rigidbody.object_add(type='ACTIVE' if active else 'PASSIVE')
+            b.rigid_body.mesh_source = 'BASE'
+            return b
+        box = body('Box', (2, 0, .45), .2, True, (.3, .2, 0))
+        ground = body('Ground', (2, 0, -.3), 1, False)
+        world = scene.rigidbody_world
+        world.point_cache.frame_end = END
+        if kind == 'scaled':
+            box.scale = 1, 1.5, .7
+        elif kind == 'parent':
+            bpy.ops.object.empty_add(location=(.3, 0, .1), rotation=(0, .2, .4))
+            box.parent = bpy.context.object
+            box.parent.scale = 1.2, 1.2, 1.2
+        elif kind == 'compound':
+            for i in 0, 1:
+                part = body(f'Part{i}', (2 + .2 * i, 0, .8), .2, True)
+                part.parent, part.matrix_parent_inverse = box, box.matrix_world.inverted()
+            box.rigid_body.collision_shape = 'COMPOUND'
+        elif kind == 'driven': # by keyframes, and the box lies on it
+            ground.rigid_body.kinematic = True
+            for f, z in (1, -.3), (END, 0):
+                ground.location.z = z
+                ground.keyframe_insert('location', frame=f)
+        elif kind == 'joined':
+            bpy.context.view_layer.objects.active = ground
+            bpy.ops.rigidbody.constraint_add(type='FIXED') # of a mesh that is a body, too
+            ground.rigid_body_constraint.object1, ground.rigid_body_constraint.object2 = box, body('Other', (2.5, 0, .6), .2, True)
+        elif kind == 'scenes':
+            other = bpy.data.scenes.new('Other')
+            bpy.context.window.scene = other
+            bpy.ops.rigidbody.world_add()
+            other.rigidbody_world.collection = world.collection
+            bpy.context.window.scene = scene
+        elif kind == 'skin': # hair on a body reads a copy of it always
+            o.animation_data_clear()
+            o.location = 0, 0, 1
+            bpy.context.view_layer.objects.active = o
+            bpy.ops.rigidbody.object_add(type='ACTIVE')
+            o.rigid_body.mesh_source = 'BASE'
+        elif kind == 'baked':
+            with bpy.context.temp_override(point_cache=world.point_cache):
+                bpy.ops.ptcache.bake(bake=True)
+        scene.frame_set(1)
+        return scene, o
+
+    members = lambda: [[k.name for g in (s.rigidbody_world.collection, s.rigidbody_world.constraints) if g for k in g.all_objects] for s in bpy.data.scenes if s.rigidbody_world]
+    points = cloth.Read.points
+    for kind, what in (*(('plain', k) for k in ('sheet', 'soft', 'hair')), *((k, 'sheet') for k in ('scaled', 'parent', 'compound', 'driven', 'joined', 'scenes', 'baked')), ('skin', 'hair')):
+        scene, o = world_with(kind, what)
+        path, name, was, all_were = save(root, f'one_{kind}_{what}'), o.name, members(), len(bpy.data.objects)
+        names = {k.name for k in scene.rigidbody_world.collection.all_objects}
+        place = lambda graph: {k: np.array(bpy.data.objects[k].evaluated_get(graph).matrix_world) for k in names}
+        want, got, off, inside = {}, {}, {k: {} for k in names}, []
+        for f in range(1, END + 1): # Blender alone
+            scene.frame_set(f)
+            want[f] = place(bpy.context.evaluated_depsgraph_get())
+        bpy.ops.wm.open_mainfile(filepath=path)
+
+        def seen(self, obj, graph, *args, **named):
+            now = got[self.scene.frame_current] = place(graph)
+            of = next((k for k in names if obj.name.startswith(k + '.')), None)
+            if of:
+                off[of][self.scene.frame_current] = float(abs(np.array(obj.evaluated_get(graph).matrix_world) - now[of]).max())
+            inside.append(members())
+            return points(self, obj, graph, *args, **named)
+        cloth.Read.points = seen
+        try:
+            (addon.bake_hair if what == 'hair' else addon.bake_cloth)(bpy.data.objects[name])
+        finally:
+            cloth.Read.points = points
+        far = max(float(abs(got[f][k] - want[f][k]).max()) for f in want for k in names)
+        print('  ', kind, what, 'bodies off by', far, 'copies off by', {k: max(v.values(), default=None) for k, v in off.items()})
+        assert all(sorted(v) == list(range(1, END + 1)) and not any(v.values()) for v in off.values()), (kind, what, off) # one of each body, at each frame
+        assert far == 0 and all(k == was for k in (*inside, members())) and len(bpy.data.objects) == all_were, (kind, what)
+        assert max(float(abs(want[1][k] - want[END][k]).max()) for k in names) > .1
+        # And saved in the middle of reading.
+        job = (strands.Job(bpy.context, bpy.data.objects[name], bpy.data.objects[name].modifiers[0]) if what == 'hair' else cloth.Job(bpy.context, bpy.data.objects[name]))
+        while job.next < job.first + 2:
+            job.look(1e-5)
+        bpy.ops.wm.save_as_mainfile(filepath=str(root / 'one_mid.blend'), copy=True)
+        cloth.stop()
+        bpy.ops.wm.open_mainfile(filepath=str(root / 'one_mid.blend'))
+        assert members() == was and len(bpy.data.objects) == all_were, (kind, what, members(), was)
+
+    # A linked body in a world of this file: Blender may give the copy the very name of the original.
+    export = importlib.import_module(f'{addon.__name__}.export')
+    bpy.ops.wm.read_homefile(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    box = bpy.context.object
+    box.name = 'Box'
+    bpy.ops.rigidbody.object_add(type='ACTIVE')
+    bpy.data.libraries.write(str(root / 'one_library.blend'), {box})
+    bpy.ops.wm.read_homefile(use_empty=True)
+    with bpy.data.libraries.load(str(root / 'one_library.blend'), link=True) as (_, new):
+        new.objects = ['Box']
+    box = new.objects[0]
+    scene = bpy.context.scene
+    bpy.ops.rigidbody.world_add()
+    group = scene.rigidbody_world.collection = bpy.data.collections.new('Bodies')
+    group.objects.link(box)
+    scene.collection.objects.link(box)
+    copy = export.copied(box, follows=True)
+    print('  ', 'a linked body', box.name, 'and its copy', copy.name, [k.library for k in group.objects])
+    assert box.library and list(group.objects) == [box] and not copy.users_collection and copy.constraints[0].target == box
+
+
+def emitter_body(root):
+    """The copy of an emitter that is a rigid body is where the body is, also between two frames, and is no second one in the world."""
+    particles = importlib.import_module(f'{addon.__name__}.particles')
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_end = END
+    bpy.ops.mesh.primitive_cube_add(size=.4, location=(0, 0, 3), rotation=(.3, .2, .1))
+    obj = bpy.context.object
+    obj.name = 'Emitter'
+    obj.modifiers.new('Collision', 'COLLISION')
+    bpy.ops.rigidbody.object_add(type='ACTIVE')
+    obj.rigid_body.mesh_source = 'BASE'
+    scene.rigidbody_world.point_cache.frame_end = END
+    with bpy.context.temp_override(point_cache=scene.rigidbody_world.point_cache): # or it stands still, as the bake goes from birth to birth
+        bpy.ops.ptcache.bake(bake=True)
+    system = obj.modifiers.new('Drops', 'PARTICLE_SYSTEM').particle_system
+    s = system.settings
+    s.count, s.frame_start, s.frame_end, s.lifetime, system.point_cache.frame_end = 30, 1, 8, 20, END
+    texture = bpy.data.textures.new('Where', 'CLOUDS')
+    slot = s.texture_slots.add()
+    slot.texture, slot.texture_coords, slot.use_map_time, slot.use_map_life = texture, 'GLOBAL', False, True
+    save(root, 'emitter')
+    want, off, times, many = {}, [], set(), set()
+    for f in (*range(1, END + 1), *range(1, END + 1)): # the first time after a bake Blender shows its second frame as the first
+        scene.frame_set(f)
+        want[f] = np.array(obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world)
+    set_time = particles.set_time
+
+    def looked(scene, time):
+        set_time(scene, time)
+        graph = bpy.context.evaluated_depsgraph_get()
+        for o in bpy.context.scene.objects:
+            if o.name.startswith('Emitter.'):
+                a, b = (np.array(k.evaluated_get(graph).matrix_world) for k in (o, obj))
+                off.append(float(abs(a - b).max()))
+                times.add(float(time))
+        many.add(len(bpy.context.scene.rigidbody_world.collection.all_objects))
+        if float(time).is_integer() and int(time) in want:
+            assert abs(np.array(obj.evaluated_get(graph).matrix_world) - want[int(time)]).max() == 0, time
+    particles.set_time = looked
+    try:
+        particles.bake(bpy.context, obj, addon.executable(), root)
+    finally:
+        particles.set_time = set_time
+    print('  ', 'the copy off by', max(off), 'at', len(times), 'times, between frames', sum(not t.is_integer() for t in times), 'bodies', many)
+    assert max(off) == 0 and any(not t.is_integer() for t in times) and many == {1} and abs(want[1] - want[END]).max() > .3
 
 
 # Who ends it
@@ -2187,7 +2603,7 @@ def from_nought(root):
     assert all(abs(a - b) < .4 * b + 1e-6 for a, b in zip(fell, want)), (fell[:4], want)
     scene.frame_set(6)
     assert addon.bake_cloth(obj, from_this_frame=True)['frames'] == END + 1
-    assert max(map(apart, x, [shown(obj, f) for f in range(0, END + 1)])) < (1e-6 if base.device == 'cpu' else .005)
+    assert again(x, [shown(obj, f) for f in range(0, END + 1)])
 
 
 # Hair
@@ -2871,9 +3287,9 @@ def smoke(root):
 
 
 TESTS = (nameless, copied_cut, nameless_halfway, nameless_range, nameless_hair, renamed, words, editing,
-         others_play, others_bake, met_as_baked, one_of_two, blenders_came, came_twice, second_cache, copy_left, own_mesh, blenders_beside, finer_live, live_between, hair_beside, stays_no_more, slots, calm, asked, without_us, stranger, undone, undone_during, redone, undone_live, render_while_read, unseen, marked, rests, closed, external, disk, halfway, together, saved, reading, ends, quits, as_if, changed, replayed, two_scenes,
+         others_play, others_bake, met_as_baked, one_of_two, blenders_came, came_twice, second_cache, copy_left, own_mesh, blenders_beside, finer_live, live_between, hair_beside, stays_no_more, slots, slots_drawn, odd_drawn, calm, asked, without_us, stranger, undone, undone_during, redone, undone_live, render_while_read, no_film, early, cleared, unseen, marked, rests, closed, external, disk, halfway, together, saved, reading, ends, quits, as_if, changed, replayed, two_scenes,
          alone, other_bodies, live_slots, copied, forgotten,
-         other_mesh, other_edges, large_faces, smoke, reopened, damaged, shorter, unlocked, live_says, live_fails, textures, counted, from_nought,
+         other_mesh, other_edges, large_faces, one_body, emitter_body, smoke, reopened, damaged, shorter, unlocked, live_says, live_fails, textures, counted, from_nought,
          hair_halfway, curves_halfway, curves_packed, cli)
 
 if __name__ == '__main__':

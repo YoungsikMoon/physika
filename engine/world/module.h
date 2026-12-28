@@ -131,6 +131,8 @@ class World {
   bool has_leases() const;
   void release(uint64_t lease, uint64_t wait);
   bool host_sampled() const;
+  bool between_frames() const; // only then can it be saved
+  bool can_go_on() const; // its device can give up, and a checkpoint helps
   std::map<std::string,double> metrics() const;
   std::string diagnostics() const;
   std::string save(const Write &) const;

@@ -1099,7 +1099,7 @@ std::string physika::cloth::solve(std::istream &file, const Path &raw, const Pat
   }
   CHECK(file.eof());
   auto key = hash({identity.data(), identity.size()});
-  gpu::BusyRetry retries;
+  gpu::Retries retries;
   gpu::Session recovery;
   int64_t published = -1;
   for (;;) {

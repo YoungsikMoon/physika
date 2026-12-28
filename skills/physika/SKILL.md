@@ -11,17 +11,18 @@ For campfire smoke put `scene.fire(wick, material="campfire", voxel=.05)`
 on a small exposed rigid origin. Check `take.inspect()["report"].get("gas_skipped")`
 before `take.export_vdb("volumes")`. Look beyond the initial empty frame.
 
-For Blender projects, install Physika once per Blender 4.5+ profile with `uvx physika install-blender`, then run
+For Blender projects, install Physika once per Blender 4.5+ profile with `uvx physika install-blender`
+(to update, `uvx physika@latest install-blender`: `physika bake` uses whatever add-on is in Blender), then run
 `uvx physika doctor --json` and fix anything it reports. Run scripts in that profile with
 `blender -b --disable-autoexec scene.blend --python-exit-code 1 -P script.py`. With a wheel built from source, install it
 with `uv tool install` and run `physika` in place of `uvx physika`.
 
 Export a standalone rigid bake for Godot with `physika export shot.vsim --gltf shot.glb` and play the `Physika` animation.
-For smoke, fire or dust keep the take's VDBs and run `physika export shot.vsim --flipbook atlas --grid 8x8 --size 2048 --json` with Blender and Cycles Metal or CUDA. Use a fresh path. Select ticks with `--start`, `--frames` and `--stride`. For a steady fire `--crossfade 8` needs eight extra samples. Read `flipbook.json` for fps and motion scale. Keep the linear RGBA premultiplied. See [playback](../../examples/flipbook).
+For smoke, fire or dust keep the take's VDBs and run `physika export shot.vsim --flipbook atlas --grid 8x8 --size 2048 --json` with Blender and Cycles Metal or CUDA. Use a fresh path. Select ticks with `--start`, `--frames` and `--stride`. For a steady fire `--crossfade 8` needs eight extra samples. Read `flipbook.json` for fps and motion scale. Keep the linear RGBA premultiplied. See [playback](https://github.com/voyager-so/physika/blob/main/examples/flipbook).
 For large destruction takes use `physika export shot.vsim --vat shot.vat`. For standalone cloth export the take directly with `--vat`. For Blender PC2 caches sample with `examples/vat/cloth.py` first.
 
-For a single short animated flag GLB, [sample cloth as morph targets](../../docs/game-engines.md#short-cloth-clips-in-one-glb).
-For a [Soft Body modifier](../../docs/soft-body.md), save the blend and run
+For a single short animated flag GLB, [sample cloth as morph targets](https://github.com/voyager-so/physika/blob/main/docs/game-engines.md#short-cloth-clips-in-one-glb).
+For a [Soft Body modifier](https://github.com/voyager-so/physika/blob/main/docs/soft-body.md), save the blend and run
 `v.bake_cloth(obj)`, which bakes soft bodies, too, and check that `unsolved` is 0.
 What has an inside is a solid, also with holes in the mesh. Sheets and wires
 are nets of springs, and `obj.physika_model = "springs"` makes a net of anything.
@@ -31,12 +32,14 @@ Leave Young’s modulus, Poisson’s ratio and density unset to derive the
 material from the modifier. For measured values set `physika_young` (Pa),
 `physika_poisson` and `physika_density` (kg/m³) on the object.
 
-For a Cloth modifier call `v.bake_cloth(obj)` in the saved file or run `physika bake scene.blend --cloth "Flag" --json`. The frames go into the modifier's own cache. Check that `unsolved` is 0. [Cloth](../../docs/cloth.md)
+For a Cloth modifier call `v.bake_cloth(obj)` in the saved file or run `physika bake scene.blend --cloth "Flag" --json`. The frames go into the modifier's own cache. Check that `unsolved` is 0. [Cloth](https://github.com/voyager-so/physika/blob/main/docs/cloth.md)
 For a new shot delete unwanted startup objects without resetting the Blender profile.
 
 Start with a saved scene containing a Wall mesh, a camera and frames 1–24.
 Use Object Mode in the active scene. Save before baking and save again to keep the cache.
-Use a fresh output path. Clear a previous bake with `v.clear()` before rebaking. Clear keeps declarations. It takes the bakes of what is selected, or the scene's rigid, gas and liquid bakes when nothing selected has one.
+Use a fresh output path. Clear a previous bake with `v.clear()` before rebaking. Clear keeps declarations.
+
+`v.clear()` deletes the scene's rigid, smoke, fire, debris, gas and liquid bakes, never the bake of a cloth, a soft body, hair or particles. Deselect everything before it: if something selected belongs to the rigid bake, or has a bake of its own other than hair, `v.clear()` deletes only what is selected of the rigid bake, gas and liquid. `v.clear(obj)` deletes the bake of one object: cloth, soft body, hair, particles, or a gas or liquid domain. `cleared` in the result lists what is gone. The **Clear** button in Scene Properties deletes the bakes of what is selected or, if nothing selected has one, the scene's rigid, smoke, fire, gas and liquid bakes. A cloth or soft body has one here if Physika has baked the cache that its modifier shows: with an empty cache shown, or a bake of Blender's own, it counts as having none.
 
 ```python
 import bpy, physika as v
@@ -71,13 +74,13 @@ Ask `v.help("smoke")` or `uvx physika help smoke --json` for parameters and pres
   Keep the outlet exposed. A small kinematic mesh works. Ask `v.help("fire")` for presets.
   Start and duration use seconds from the take start. Zero duration sustains the source.
   Baking needs Metal or Vulkan. Keep the VDB folder beside the blend. An explosion may leave bonds intact. Check the break count.
-- For the [fire script](../../docs/smoke-fire.md), check `physika help fire --json`,
+- For the [fire script](https://github.com/voyager-so/physika/blob/main/docs/smoke-fire.md), check `physika help fire --json`,
   then run `blender -b --disable-autoexec wick.blend --python-exit-code 1 -P fire.py`.
   Check `gas_skipped` and warnings even on success. For a standalone gas take,
   run `physika export-vdb live.vsim -o live --json` in a fresh destination.
-  [Pre-warm](../../docs/standalone.md#pre-warm-gpu-workers) before queueing jobs.
+  [Pre-warm](https://github.com/voyager-so/physika/blob/main/docs/standalone.md#pre-warm-gpu-workers) before queueing jobs.
 - For an existing Mantaflow gas or liquid domain use `v.help("mantaflow")`.
-  Make the domain active and call `bpy.ops.physika.bake_gas()` for either type. Use the [domain script](../../docs/bake-with-physika.md#run-headlessly)
+  Make the domain active and call `bpy.ops.physika.bake_gas()` for either type. Use the [domain script](https://github.com/voyager-so/physika/blob/main/docs/bake-with-physika.md#run-headlessly)
   and run `blender -b --disable-autoexec domain.blend --python-exit-code 1 -P bake-domain.py`.
   Read `translation.json` at the printed path and fix each `blockers` entry by object and property.
   The regular CLI bake does not invoke this importer.
@@ -133,7 +136,7 @@ for tick in take.ticks():
 ```
 
 Run `physika inspect shot.vsim --json`, then export with the commands above.
-For [resume, USD, Alembic and detailed cuts](../../docs/standalone.md), keep
+For [resume, USD, Alembic and detailed cuts](https://github.com/voyager-so/physika/blob/main/docs/standalone.md), keep
 the whole take. For Blender drag use `v.force(ball, "-inputs.k * p.velocity", inputs={"k": 2})`.
 Read `physika help force --json` before composing expressions. Sleep is automatic.
 Initially touching pairs stay silent until separation and recontact.
@@ -141,7 +144,7 @@ Initially touching pairs stay silent until separation and recontact.
 ## Engine-only joints and loads
 
 From a source checkout, put the built `physika_engine` on PATH. Use these
-packed fixtures as templates for [the engine columns](../../engine/README.md#joint-frames-limits-and-contact-rules).
+packed fixtures as templates for [the engine columns](https://github.com/voyager-so/physika/blob/main/engine/README.md#joint-frames-limits-and-contact-rules).
 For distance use type 10 with min/max lengths, for cone-twist type 11 with
 swing and twist limits, and for spring targets type 6. Supply both local
 frames when omitting world anchors. The loads fixture demonstrates force
@@ -164,7 +167,7 @@ Add static obstacles and call `scene.float_box(boat, density=500)` on an active
 box for two-way coupling. To mix geometry, inflows and outflows in one
 domain, pass `flows=[dict(source=tap, behavior="inflow", velocity=(0,0,-2)), ...]`.
 Use `take.liquid_points(k)` for takes with spray and foam. Inspect `pk.help("liquid")`. Export the
-[take](../../docs/standalone.md#bake-liquid) as USD or Alembic.
+[take](https://github.com/voyager-so/physika/blob/main/docs/standalone.md#bake-liquid) as USD or Alembic.
 
 When creating a noisy force field by script, set `field.seed` explicitly. Blender assigns a time-dependent seed to new fields, so rebuilding the scene can change the motion.
 
@@ -172,15 +175,15 @@ When creating a noisy force field by script, set `field.seed` explicitly. Blende
 
 Inspect the fastest motion and several seconds after landing. Inspect gaps between stacked sheets for compression and crossings. Silk heaps can jump and torn sheets can cross themselves. Shift the start slightly or refine the mesh and rescale vertex mass. Try Bending Stiffness 0.10 for Silk skirts only. 
 
-[Cloth weld and stitch loads](../../docs/constraints.md#cloth-loads) can spike when the solver adds steps. Where you can set a minimum step count, raise it and check whether the count stays steady through the fastest motion. The solver can still add steps. Then set strengths with a wide margin and check for early breaks. A break does not measure the load. For a timed release, lower the strength on the chosen frame and check that the link holds until then.
+[Cloth weld and stitch loads](https://github.com/voyager-so/physika/blob/main/docs/constraints.md#cloth-loads) can spike when the solver adds steps. Where you can set a minimum step count, raise it and check whether the count stays steady through the fastest motion. The solver can still add steps. Then set strengths with a wide margin and check for early breaks. A break does not measure the load. For a timed release, lower the strength on the chosen frame and check that the link holds until then.
 
-[Bake and verify a deformable shot](../../docs/deformable-agent-guide.md)
+[Bake and verify a deformable shot](https://github.com/voyager-so/physika/blob/main/docs/deformable-agent-guide.md)
 
-In [plain Python](../../docs/standalone.md#bake-cloth), call
+In [plain Python](https://github.com/voyager-so/physika/blob/main/docs/standalone.md#bake-cloth), call
 `scene.cloth(mesh, material="cotton", pins=[0, 1], wind=(5, 0, 0))`.
 Use zero-based vertex indices and world m/s. Inspect `pk.help("cloth")`.
-Start with [constraints in five examples](../../docs/constraints-in-five-examples.md) in plain Python. For breakable links, see [authored constraints](../../docs/constraints.md) and `pk.help("constraint")`.
+Start with [constraints in five examples](https://github.com/voyager-so/physika/blob/main/docs/constraints-in-five-examples.md) in plain Python. For breakable links, see [authored constraints](https://github.com/voyager-so/physika/blob/main/docs/constraints.md) and `pk.help("constraint")`.
 Bake once, then use `take.surfaces(tick)` or export .abc, .usdc or .vat.
 
-For [cloth VAT](../../python/README.md#vertex-animation-textures-for-game-engines)
+For [cloth VAT](https://github.com/voyager-so/physika/blob/main/python/README.md#vertex-animation-textures-for-game-engines)
 sample the evaluated mesh with fixed topology.

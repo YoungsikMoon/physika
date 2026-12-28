@@ -128,8 +128,7 @@ no emission band, and use the domain's collections to exclude unrelated
 flows. All sources feed the same pressure solve. The domain is hidden on
 success. The original Fluid modifier and cache remain available. Save the
 blend to retain the mesh sequence. Rebaking replaces that domain's sequence.
-Scene Properties → Clear restores the domain and clears other Physika
-playback too. See [liquid limits](liquid-study.md).
+[Clear](#clear) restores the domain. See [liquid limits](liquid-study.md).
 
 ## Gas
 
@@ -149,9 +148,11 @@ motion and density. Keep a copy of the original project for comparison.
    moving the project, make that path relative and save, or relink the
    sequence at the destination.
 
-**Clear** in Scene Properties restores the hidden domain and also clears
-rigid and debris playback. It deletes the scene's cloth bakes, too. To
-keep those, use **Delete Bake** where you want it.
+### Clear
+
+`v.clear()` deletes the scene's rigid, smoke, fire, debris, gas and liquid bakes, never the bake of a cloth, a soft body, hair or particles. Deselect everything before it: if something selected belongs to the rigid bake, or has a bake of its own other than hair, `v.clear()` deletes only what is selected of the rigid bake, gas and liquid. `v.clear(obj)` deletes the bake of one object: cloth, soft body, hair, particles, or a gas or liquid domain. `cleared` in the result lists what is gone. The **Clear** button in Scene Properties deletes the bakes of what is selected or, if nothing selected has one, the scene's rigid, smoke, fire, gas and liquid bakes. A cloth or soft body has one here if Physika has baked the cache that its modifier shows: with an empty cache shown, or a bake of Blender's own, it counts as having none.
+
+Clearing a domain shows it again. It is hidden while its bake is there, so select what plays in its place, or pass the domain itself.
 
 ## What transfers
 

@@ -17,6 +17,12 @@ struct Error : std::runtime_error {
         target(target), path(path), fix(fix), bytes(bytes) {}
   std::string code, module, target, path, fix;
   uint64_t bytes = 0;
+  std::string detail; // the driver's own words: for the report, not for the message
+  Error with(std::string message) const {
+    Error e(code, std::move(message), fix, path, target, bytes);
+    e.detail = detail;
+    return e;
+  }
 };
 struct Object {
   std::string key, name;

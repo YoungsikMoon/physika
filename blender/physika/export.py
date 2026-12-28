@@ -297,8 +297,25 @@ def own_cache(cache):
         cache.use_disk_cache = cache.use_external = False
 
 
-def before_modifier(o, index, sample, copies):
+def copied(o, follows=False):
+    """A copy of an object to read from. Blender puts that of a rigid body into every world that the body is in: two in one place, which throw each other apart. So it leaves them at once,
+    and is in no collection then: nobody but Blender has put it anywhere yet.
+
+    Blender moves only the body then. follows: the copy is where that is, or what looks at the place in the world, such as a modifier or a texture, reads elsewhere."""
     duplicate = o.copy()
+    try:
+        for group in duplicate.users_collection:
+            group.objects.unlink(duplicate)
+        if follows and o.rigid_body:
+            duplicate.constraints.new('COPY_TRANSFORMS').target = o # its name stays: Blender would rewrite the paths of an action that the copy shares with the user's objects
+    except BaseException:
+        bpy.data.objects.remove(duplicate)
+        raise
+    return duplicate
+
+
+def before_modifier(o, index, sample, copies):
+    duplicate = copied(o, follows=not isinstance(sample, bpy.types.Scene)) # in a scene of ours for sampling no body moves
     copies.append(duplicate)
     for tail in list(duplicate.modifiers)[index:]:
         duplicate.modifiers.remove(tail)
@@ -841,7 +858,7 @@ def export(sc, path, warn, rows=()):
                         and all(map(independent, sampled))):
                     isolated = bpy.data.scenes.new("Physika animation")
                     for obj in sampled:
-                        proxy = obj.copy()
+                        proxy = copied(obj)
                         copies.append(proxy)
                         proxies[obj] = proxy
                         isolated.collection.objects.link(proxy)

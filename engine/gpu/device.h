@@ -30,6 +30,7 @@ struct Limits {
   std::string identity; // backend and adapter identifiers for local checkpoints
   bool software = false;
   uint32_t vendor = 0; // PCI vendor ID when reported by the backend
+  bool gives_up = false; // the driver reports what Retries can go on from
 };
 struct Allocation {
   uint64_t bytes;
@@ -105,8 +106,10 @@ std::unique_ptr<Device> open(const vs_device *host = nullptr);
 // Serial CLI requests may share a device. Embedded worlds retain independent
 // ownership and never participate in the worker's allocation pool.
 class FrameStorage;
-struct BusyRetry {
-  unsigned attempts = 0;
+// How often one bake may open the device anew after the driver gave up on a
+// command. True once it may, after a pause for the driver.
+struct Retries {
+  unsigned others = 0, hangs = 0;
   bool wait(std::string_view code);
 };
 struct Session {

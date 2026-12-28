@@ -198,7 +198,7 @@ struct Solver::Self {
   int drawn = 0;             // body points as given
   std::vector<V3> shape;     // where they were last
   std::vector<V3> still;     // rest position of every point
-  std::vector<char> where;   // body points: 0 in view, 1 inside another part, 2 between
+  std::vector<char> where;   // body points: 0 in view, 1 inside another part, 2 between, 3 on no face any more (Shell::cut), nothing touches it
   std::vector<V3> origin;    // where what is at each point now started the step
   Tree bodyTree;             // of the drawn triangles
   std::vector<int> home; // winding number where this piece of cloth belongs
@@ -1021,16 +1021,18 @@ struct Solver::Self {
     edgeTree[side].build(mid(edge, side ? clothEdges : 0, side ? edge.size() : clothEdges));
   }
 
-  // Takes over the shell's triangles, with all that depends on them.
+  // Takes over the shell's triangles, with all that depends on them. What was known of the points hung on the old ones, also where nothing has
+  // moved and there are as many points as before. One that cutting made can be on no face any more: from here on that is known to everybody.
   void dress() {
-    n = c + shell.of.size();
+    n = c + shell.of.size(), settled = {};
     face.resize(clothFaces), edge.resize(clothEdges), edgeArea.resize(clothEdges);
     still.resize(n), point.resize(n);
     for (int i = c; i < n; i++)
       still[i] = shell.at(i - c, [&](int k) { return s.rest[c + k]; }), point[i] = 0;
+    std::vector<char> skin(n);
     for (auto f : shell.tri) {
       for (int &k : f)
-        k += c;
+        skin[k += c] = 1;
       face.push_back(f);
       double a = norm(cross(still[f[1]] - still[f[0]], still[f[2]] - still[f[0]])) / 6;
       for (int k : f)
@@ -1062,6 +1064,9 @@ struct Solver::Self {
       half[i] = shell.at(i - c, [&](int k) { return V3{s.layer[k], 0, 0}; }).x / 2;
     grad.resize(n), d.resize(n), lure.resize(n), strength.resize(n);
     firm.assign(n - c, {}), where.assign(n, 0);
+    for (int i = n - int(shell.born.size()); i < n; i++)
+      if (!skin[i]) // nor does it give way to anything any more
+        where[i] = 3, yield[i] = 0, held[i] = 1;
   }
 
   // A body may ask for much room around it. Between two sides that leave less than the cores of both, which are half of each reach and
@@ -1202,9 +1207,10 @@ struct Solver::Self {
         bodyTree.walk(b, [&](int g) { want[g] = close[g]; });
       }
     bool more = false;
+    std::vector<int> anew;
     for (size_t i = 0; i < want.size(); i++)
       if (want[i] && !shell.fine[i])
-        shell.fine[i] = 1, more = true;
+        shell.fine[i] = 1, more = true, anew.push_back(i);
     std::sort(poor.begin(), poor.end());
     poor.erase(std::unique(poor.begin(), poor.end()), poor.end());
     for (int t : poor)
@@ -1235,7 +1241,13 @@ struct Solver::Self {
         });
         return found;
       };
-      if (shell.cut(rest, o.fine * row, [&](const Tri &t, double long_) { return by(t, long_); }))
+      int asked = 0;
+      auto reaches = [&](const Tri &t, double long_) {
+        if (o.look && !(++asked & 1023)) // Esc is heard here, too
+          o.look();
+        return by(t, long_);
+      };
+      if (shell.cut(rest, o.fine * row, reaches, anew))
         dress(), more = true;
       seamed.swap(seam);
     }
@@ -1274,7 +1286,9 @@ struct Solver::Self {
   void settle(const std::vector<V3> &target) {
     std::vector<V3> normal(n);
     each(n - c, [&](int64_t i) { goal[c + i] = shell.at(i, [&](int k) { return target[k]; }); });
-    where.assign(n, 0), stuck.clear();
+    stuck.clear();
+    for (char &k : where) // dress() knows who is on no face
+      k = k == 3 ? 3 : 0;
     if (std::count(shell.fine.begin(), shell.fine.end(), 0) == int64_t(shell.fine.size()))
       return;
     if (int(settled.goal.size()) == n - c && std::equal(target.begin(), target.end(), settled.target.begin(), settled.target.end(), [](V3 a, V3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; })) {
@@ -1759,7 +1773,7 @@ struct Solver::Self {
       auto &out = found[job];
       if (job < jobs)
         for (int i = job * grain; i < std::min<int64_t>(n, (job + 1) * grain); i++)
-          for (int side = i < c && firm ? 0 : i < c; side < (i < c ? 2 : 1); side++)
+          for (int side = i < c && firm ? 0 : i < c; side < (i < c ? 2 : where[i] != 3); side++)
             (side ? faceTree[1] : i < c && !(inside.firm(i) > 0) ? hard[0] : faceTree[0]).walk(around(std::array{i}), [&](int f) {
               auto &t = face[f += side ? clothFaces : 0];
               const int bit = side || i >= c ? 2 : 1;
@@ -2400,7 +2414,7 @@ struct Solver::Self {
       auto &out = found[job];
       if (job < jobs)
         for (int i = job * grain; i < std::min<int64_t>(n, (job + 1) * grain); i++)
-          for (int side = 0; side < (i < c ? 2 : 1); side++)
+          for (int side = 0; side < (i < c ? 2 : where[i] != 3); side++)
             faceTree[side].walk(grown(wide[i], i >= c ? most : side ? extra(i) : 0), [&](int f) {
               f += side ? clothFaces : 0;
               auto &t = face[f];
@@ -5155,7 +5169,9 @@ void Solver::load(std::istream &in) {
   if (!in || e.shell.fine.size() != e.s.body.size() || int(e.x.size()) != e.c + int(e.shell.of.size()) || int(e.home.size()) != e.c)
     throw std::runtime_error("a saved state of another scene");
   e.hold();
-  e.settled = {};
+  // What was worked out for the surface that was there goes with it: in lies a new point would take the place of an old one, and an edge that is
+  // measured by that never gets short enough, however often it is halved.
+  e.shell.lies.clear(), e.poor.clear(), e.seamed.clear(), e.corners.clear();
   e.dress();
   e.begins = !same || !(e.clock > 0) || now.closer(was); // room is made then, as for what starts too close
   if (same)
@@ -5184,7 +5200,7 @@ void Solver::follow(Solver &from, const std::vector<int> &of, const std::vector<
   for (size_t i = 0; i < thread.size(); i++)
     e.seam[i] = [&, k = o.seam[thread[i]]]() mutable { return k.a = e.seam[i].a, k.b = e.seam[i].b, k; }();
   e.hold();
-  e.parting.clear(), e.pushing.clear(), e.settled = {};
+  e.parting.clear(), e.pushing.clear();
   e.dress(), e.sides();
 #ifdef CARD
   e.takeCard(o);

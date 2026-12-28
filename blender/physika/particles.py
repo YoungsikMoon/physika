@@ -16,6 +16,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 from .dynamics import frame_position
+from .export import copied
 from .field_data import PERMUTATION
 from .fields import active_weight, field_parameters, field_weight
 from .schema import Error
@@ -103,7 +104,7 @@ def births(context, obj, index, matrix=None, channel=None):
     # host's jitter pattern, vertex weights, distribution, sizes and seed.
     scene = bpy.data.scenes.new("Physika births")
     anchor = bpy.data.objects.new("Birth space", None)
-    clone = obj.copy()
+    clone = copied(obj)
     settings = obj.particle_systems[index].settings.copy()
     mesh = texture = None
     try:
@@ -283,7 +284,7 @@ def sample_births(context, obj, index, times, p, v, life, *, local=False, motion
     integrating them. Inherited velocity needs both outer meshes spanning
     Blender's simulation step, independently of birth placement.
     """
-    clone = obj.copy()
+    clone = copied(obj, follows=True)
     settings = obj.particle_systems[index].settings.copy()
     exists = np.ones(len(times), dtype=bool)
     try:
@@ -986,6 +987,14 @@ def installed_take(obj, cache, record):
     if "take_id" in record and not (directory / ("physika-" + record["take_id"] + ".owner")).is_file():
         return None
     return directory
+
+
+def baked_system(obj, record):
+    """The particle system whose bake this is, None if it was removed. Files from before the numbers have its name, which may be another by now."""
+    owner = record["system"]
+    if isinstance(owner, str):
+        return obj.particle_systems.get(owner) or obj.particle_systems.active
+    return next((s for s in obj.particle_systems if system_uid(obj, s) == owner), None)
 
 
 def clear_system(obj):

@@ -70,6 +70,11 @@ def _prepare(engine, command):
         child.stdin.flush()
 
 
+def going_on(line, first, tick=0):
+    """What the user reads when the graphics stopped and the engine solves again from RECOVERY's tick. first is the frame of tick."""
+    return f"The graphics stopped. Going on from frame {first + max(0, int(line.split()[1]) - tick)}."
+
+
 class Request:
     """END follows teardown. EOF, cancellation and incomplete exports retire the child."""
     reader = None

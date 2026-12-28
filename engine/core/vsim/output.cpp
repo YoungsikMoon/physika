@@ -233,6 +233,7 @@ string error_json(const Error &e) {
   out.put(r, "fix", e.fix);
   out.put(r, "path", e.path);
   out.put(r, "target", e.target);
+  if (!e.detail.empty()) out.put(r, "detail", e.detail);
   out.put(out.put(r, "estimate", out.obj()), "bytes", e.bytes);
   return out.dump(r);
 }

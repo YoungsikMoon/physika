@@ -492,8 +492,10 @@ with tempfile.TemporaryDirectory() as directory:
     worker = subprocess.run([sys.argv[2],"--worker-v1"], input=requests, capture_output=True)
     assert not worker.returncode and worker.stdout.splitlines().count(b"END")==2, worker
     for out in repeated:
-        for file in ("ticks/000003.json","packs/checkpoint-000003.pack","checkpoints/000003.json"):
+        for file in ("ticks/000003.json","packs/000003.pack"):
             assert (live/file).read_bytes()==(out/file).read_bytes(),file
+        # Blender deletes the take of its worker, so nobody could go on from its end.
+        assert not list(out.glob("*/checkpoint*")) and not json.loads((out/"report.json").read_text())["resumable"]
     aborted = subprocess.run([sys.argv[2],"export","liquid",Path(directory)/"aborted"],
                              input=b"",capture_output=True)
     assert aborted.returncode and b"cli.export" in aborted.stdout+aborted.stderr

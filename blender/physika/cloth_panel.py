@@ -465,8 +465,8 @@ def _rest(*_):
 
 
 @persistent
-def _moved(scene, *_):
-    cloth.moved(scene)
+def _moved(scene, graph=None):
+    cloth.moved(scene, graph)
 
 
 @persistent
@@ -482,12 +482,12 @@ def _came(imported, *_):
 
 @persistent
 def _render_starts(*_):
-    cloth.render(True)
+    cloth.render()
 
 
 @persistent
-def _render_ends(*_):
-    cloth.render(False)
+def _pictured(scene, *_):
+    cloth.pictured(scene)
 
 
 @persistent
@@ -504,7 +504,7 @@ def _handlers():
     yield from ((h.load_pre, _forget), (h.load_post, _opened), (h.save_pre, _before_save), (h.save_post, _after_save), (h.undo_pre, _undo), (h.redo_pre, _redo),
                 (h.undo_post, _undone), (h.redo_post, _undone), (h.blend_import_post, _came))
     yield from ((h.animation_playback_pre, _play), (h.animation_playback_post, _rest), (h.frame_change_post, _moved), (h.depsgraph_update_post, _edited),
-                (h.render_init, _render_starts), (h.render_pre, _comes), (h.frame_change_pre, _comes), (h.render_complete, _render_ends), (h.render_cancel, _render_ends))
+                (h.render_init, _render_starts), (h.render_pre, _pictured), (h.frame_change_pre, _comes))
     if hasattr(h, "save_post_fail"):
         yield h.save_post_fail, _not_saved
     if hasattr(h, "exit_pre"):

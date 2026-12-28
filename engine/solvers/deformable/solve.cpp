@@ -2969,8 +2969,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
       CHECK(world.advance(stop, callbacks));
     } catch (const Error &e) {
       if (source.progress) throw;
-      throw Error(e.code, "Frame " + std::to_string(saved + 2) + ". " + e.what(),
-                  e.fix, e.path, e.target, e.bytes);
+      throw e.with("Frame " + std::to_string(saved + 2) + ". " + e.what());
     }
     if (folder.empty())
       break;

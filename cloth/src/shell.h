@@ -6,6 +6,7 @@
 #include "near.h"
 #include <algorithm>
 #include <map>
+#include <stdexcept>
 
 namespace cloth {
 struct Shell {
@@ -48,37 +49,74 @@ struct Shell {
   // whether something lies closer to a triangle than so far. An edge may be as long as it is far away, so a floor
   // under a small thing stays what it is but for the place where that stands. Each mark beyond the first halves the size.
   // A neighbour that shares such an edge is cut along with it, so there are no gaps.
-  template <class F> bool cut(const std::vector<V3> &rest, double size, F near) {
-    for (bool any = false;; any = true) {
+  // `anew`: drawn triangles marked just now. Such a neighbour is by then a fan from one corner to all the points on that edge. Each of
+  // its slivers would be cut all along: 1,400 of 7 m in the side of a floor, that made two million. So they are whole again first, and
+  // are cut from the start, at the points that lie on their edges.
+  template <class F> bool cut(const std::vector<V3> &rest, double size, F near, const std::vector<int> &anew) {
+    std::vector<char> whole(drawn.size());
+    std::map<Side, int> mid; // of an edge that has been cut, the point in its middle
+    for (int t : anew)
+      whole[t] = 1;
+    if (size_t cut_ = std::count_if(from.begin(), from.end(), [&](int t) { return whole[t]; }); cut_ > anew.size()) {
+      const int points = int(of.size() - born.size());
+      for (size_t i = 0; i < born.size(); i++)
+        mid[std::minmax(born[i][0], born[i][1])] = points + int(i);
+      size_t to = 0;
+      for (size_t t = 0; t < tri.size(); t++)
+        if (!whole[from[t]])
+          tri[to] = tri[t], from[to++] = from[t];
+      tri.resize(to), from.resize(to);
+      for (int t : anew)
+        tri.push_back(drawn[t]), from.push_back(t);
+    }
+    std::vector<double> longest; // edge that was too long, round by round
+    for (bool any = !mid.empty();; any = true) {
       lay(rest);
       std::vector<Side> half;
+      longest.push_back(0);
+      if (!mid.empty())
+        for (size_t t = 0; t < tri.size(); t++)
+          for (int k = 0; k < 3 && whole[from[t]]; k++)
+            if (Side e = std::minmax(tri[t][k], tri[t][(k + 1) % 3]); mid.count(e))
+              half.push_back(e);
       for (size_t t = 0; t < tri.size(); t++)
         if (int often = fine[from[t]]) {
           double l[3], most = 0;
           for (int k = 0; k < 3; k++)
             l[k] = norm(lies[tri[t][k]] - lies[tri[t][(k + 1) % 3]]), most = std::max(most, l[k]);
           size = std::ldexp(size, 1 - often);
-          if (most > size && near(tri[t], most))
+          if (most > size && near(tri[t], most)) {
+            longest.back() = std::max(longest.back(), most);
             for (int k = 0; k < 3; k++)
               if (l[k] > std::max(size, most / 2))
                 half.push_back(std::minmax(tri[t][k], tri[t][(k + 1) % 3]));
+          }
           size = std::ldexp(size, often - 1);
         }
       if (half.empty())
         return any;
+      // Each round takes at least a quarter off the longest. If four take nothing, a place in `lies` is wrong, and this would go on for ever.
+      if (size_t n = longest.size(); n > 4 && longest[n - 1] > .9 * longest[n - 5] && longest[n - 5] > 0)
+        throw std::runtime_error("the surface of a body can't be cut finer here");
       std::sort(half.begin(), half.end());
       half.erase(std::unique(half.begin(), half.end()), half.end());
-      halve(rest, half);
+      halve(rest, half, mid);
     }
   }
 
-  // Puts a point in the middle of each of these edges, which come in order.
-  void halve(const std::vector<V3> &rest, const std::vector<Side> &half) {
+  // Puts a point in the middle of each of these edges, which come in order. mid: those that have one.
+  void halve(const std::vector<V3> &rest, const std::vector<Side> &half, const std::map<Side, int> &mid = {}) {
     lay(rest);
     const int first = of.size();
     std::vector<char> ends(first);
+    std::vector<int> middle;
     for (auto e : half) {
       ends[e.first] = ends[e.second] = 1;
+      if (auto has = mid.find(e); has != mid.end()) {
+        middle.push_back(has->second);
+        continue;
+      }
+      middle.push_back(of.size());
       std::map<int, double> mix;
       for (int i : {e.first, e.second})
         for (int k = 0; k < 3; k++)
@@ -102,7 +140,7 @@ struct Shell {
         m[k] = -1;
         if (ends[a] && ends[b])
           if (auto it = std::lower_bound(half.begin(), half.end(), Side(std::minmax(a, b))); it != half.end() && *it == Side(std::minmax(a, b)))
-            m[k] = first + int(it - half.begin());
+            m[k] = middle[it - half.begin()];
         count += m[k] >= 0;
       }
       auto add = [&](int a, int b, int c) { next.push_back({a, b, c}), whose.push_back(from[t]); };

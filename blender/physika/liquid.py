@@ -7,19 +7,22 @@ import numpy as np
 
 from .dynamics import frame_position
 from .schema import Error
+from .worker import going_on
 
 
-def liquid_progress(request):
-    """Drain the worker, preserving the solver's diagnosis through playback."""
+def liquid_progress(request, first=0, warnings=None):
+    """Drain the worker, preserving the solver's diagnosis through playback. warnings gets a line when the graphics stopped."""
     tail = ""
     failure = None
     for raw in request:
         line = raw.decode("utf8", errors="replace")
         if line.startswith("PROGRESS "):
             yield int(line.split()[1])-1
+        elif line.startswith("RECOVERY ") and warnings is not None:
+            warnings.append(going_on(line,first))
         elif line.startswith("ERROR {"):
             detail = json.loads(line[6:])
-            failure = Error.from_engine(detail, f'{detail["code"]} — {detail["message"]}. {detail["fix"]}')
+            failure = Error.from_engine(detail, f'{detail["code"]} — {detail["message"].rstrip(".")}. {detail["fix"]}')
         else:
             tail = (tail+line)[-1200:]
     if request.returncode:

@@ -447,6 +447,31 @@ class Job(cloth.Job):
         return Locks(self.reader)
 
 
+def baked(scene):
+    """Hair of this scene that plays our frames: the object, the name of its system, its first frame, the last that is done and the last that was wanted."""
+    from . import strands_curves
+    for obj in scene.objects:
+        for _, system in systems(obj):
+            if cloth.bake_of(c := system.point_cache):
+                yield obj, system.name, c.frame_start, min(cloth.reach(c), end(c)), end(c)
+        if obj.type == 'CURVES' and (mod := strands_curves.modifier(obj)):
+            b = mod.bakes[0]
+            yield obj, obj.name, b.frame_start, min(cloth.end_of(b.directory), b.frame_end), b.frame_end
+
+
+def free(obj):
+    """Deletes the frames that we have baked of its hair."""
+    if obj.type == 'CURVES':
+        from . import strands_curves
+        return strands_curves.free(obj)
+    for _, system in systems(obj):
+        if cloth.bake_of(c := system.point_cache):
+            known = cloth.note(c)
+            cloth.free(obj, c)
+            cloth.shorter(c, known)
+            obj.update_tag(refresh={'DATA'}) # or it keeps the part of the hair
+
+
 def bake(obj, mod=None):
     """Bake a hair system with dynamics, or Curves, and wait for it."""
     began = cloth.time.perf_counter()

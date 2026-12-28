@@ -32,7 +32,7 @@ The fabrics are measured ones, each with its source in [python/physika_fabrics.p
 What it holds to: cloth that starts free of crossings doesn't cross itself or the body it is given. Where a body presses
 cloth between two of its own parts harder than anything could hold, the skin gives way there and not the cloth. With
 `count` every step's crossings are counted, apart from all that solves. On the processor the result has the same bits for any number of
-threads on one machine, on a card two runs differ in the last digits. A step that it can't solve is an error with a reason, and the
+threads on one machine, and on a card two runs of the same have given the same bits in all our tests. A step that it can't solve is an error with a reason, and the
 cloth is then as it was before.
 
 MIT or Apache-2.0, as you like. No code of others is in it.

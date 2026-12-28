@@ -31,6 +31,30 @@ Inspection reads indexes without creating a world.
 
 The world saves a checkpoint at the final committed tick, including on a clean
 cancellation. Use `--checkpoint-every 120` to save intermediate ticks too.
+On a Mac, a bake that uses the graphics also keeps its latest state, to go on
+from when they stop, unless `--checkpoint-every` is given. It saves one a minute
+at most, and less often where that would take more than a twentieth of the time.
+A frame that needs the room on the disk gets it. Nothing else costs a checkpoint before the next one is in place, and
+nothing at all one that was asked for or that a host's fields need. One that
+can't be written is left out and the bake goes on,
+with a warning if it was asked for or is the last. Only the graphics can end a
+bake while it saves, as they can at any frame: not after the last one, when all
+frames are there. A cancel within a frame can't be saved. `resume_tick` in the
+report is the latest tick to resume from, if there is one.
+
+On a Mac the driver can give up on a command: the graphics hung (`gpu.hang`),
+another program's hang took this one along (`gpu.victim`) or the system wanted
+them for the screen (`gpu.busy`). The bake then opens the device anew, restores
+its latest checkpoint and solves up to the last published frame without
+publishing again. It prints `RECOVERY tick`, the first one that it solves again,
+and a warning. The frames are the same to the byte. It tries again once after
+a hang of its own, since each one stops every program on the card, and twice for
+the other two. Then it ends with an error and keeps its frames. `recoveries` in
+`report.json` lists each time, with the driver's text and the work under way in
+`detail`. This has been tried with planted errors only: `tests/recovery.py` and
+`physika_engine_fault`, a program for a Mac that nobody works on, which no
+default build makes and no package may hold.
+
 Choose a saved tick from `checkpoints/`. Resume copies the published prefix
 into a fresh directory, restores solver state and starts at the next tick.
 Keep the original take and scene blocks together. Checkpoints are native

@@ -15,7 +15,7 @@ without the extension.
 Blender 4.5 or later, and a [supported graphics card](#which-computer-it-needs).
 
 In Blender: **Edit → Preferences → Add-ons**, the arrow at the top right, **Install from Disk**, choose Physika's ZIP
-for your system. Or from a terminal: `uvx physika install-blender`.
+for your system. Or from a terminal: `uvx physika install-blender`, and `uvx physika@latest install-blender` to update. Restart Blender after an update.
 
 In the Cloth panel there is now a button **Bake with Physika**, under Speed Multiplier.
 
@@ -98,7 +98,7 @@ Modifiers after Cloth, such as Subdivision Surface or Solidify, work on the resu
 the thickness of a Solidify, and for how far a Subdivision Surface cuts a corner of the body.
 
 After a bake you may find a modifier named **Physika Triangulate** on the cloth. Blender cuts a bent face into triangles anew in every
-frame, and in a sharp fold otherwise than it was computed: the fold gets teeth, or shows the cloth going through something. The modifier keeps the cut. It goes away with **Delete Bake**.
+frame, and in a sharp fold otherwise than it was computed: the fold gets teeth, or shows the cloth going through something. The modifier keeps the cut. It goes away with **Delete Bake**, once no other cache of the object holds a bake.
 Modifiers behind it that build on edges, such as Wireframe or Skin, see triangles then: switch it off if that disturbs.
 
 When you have changed a setting that isn't used, the panel says so by name. Open **Physika** below that line to read what
@@ -149,7 +149,7 @@ limit or set it to 0, which is none.
 
 ### Where things start inside each other
 
-What starts partly inside a body or another cloth is moved apart before the first frame moves, to the side that most of it is
+What starts partly inside a body or another cloth is moved apart before the first frame moves, as a rule to the side that most of it is
 on. Nothing falls or blows meanwhile. Cloth wholly inside a closed body stays in it, as in a drum. Cloth deep in the edge of a
 [thin board](limits.md#cloth-that-looks-wrong-without-a-word) may stay caught there, which is slow: move the two apart yourself.
 
@@ -172,14 +172,14 @@ The last three are in the **Physika** panel, which is closed at first.
 ## Stop, go on, change
 
 While it reads the scene the timeline runs once and nothing can be changed. Then you can go on working; what you
-change in the scene now doesn't count for this bake. **Esc** stops. Undo stops it, too, and redo
+change in the scene now doesn't count for this bake. Save before a long bake: Blender makes no Auto Save while one runs. **Esc** stops. Undo stops it, too, and redo
 brings back what was done. A render started now waits for each frame until it is computed.
 
 <img src="images/guide/cloth-go-on.webp" width="800" alt="Left, during a bake the panel shows Frame 45 of 120, Esc stops. Right, after stopping there are two buttons, Bake with Physika and Go On from Frame 30, and the line Stopped at frame 63 of 120">
 
 * **Stopped in the middle:** the frames so far stay and play, and the panel says **Stopped at frame … of …**. After them the cloth
   stands still. If a bake was there before that goes further, that one stays instead.
-* **Go on:** put the timeline on the last good frame and click **Go On from Frame …**. What lies before it stays to the bit. The rest is
+* **Go on:** put the timeline on the last good frame and click **Go On from Frame …**. What lies before it stays to the bit. Rigid bodies in the scene [have to be baked](limits.md#rigid-bodies-can-stand-still-during-a-bake) for that. The rest is
   computed with the settings and bodies as they are now. Only another cloth that would have to be computed along needs a new bake;
   the panel then says **No Go On**. A bake that was started with another version of Physika can't go on either. Its frames stay.
 * **Change something first:** Blender's sliders look grey while there is a bake, but you can click into them and type. For our own, such as
@@ -249,10 +249,12 @@ print(result["frames"], result["unsolved"], result["device"])
 bpy.ops.wm.save_mainfile()
 ```
 
-`unsolved` counts all frames in which a step found no exact balance, also those that nobody can see. `v.bake_cloth(banner, from_this_frame=True)` goes on from the
-current frame. If something is refused, a `ValueError` says what.
+`v.cloth` with another material leaves the pins as they are; `pins=""` takes them off. `v.clear(banner)` deletes the bake of this one object.
 
-The same scene gives the same frames to the last bit on the same computer. On another kind of card, folds
+`unsolved` counts all frames in which a step found no exact balance, also those that nobody can see. `v.bake_cloth(banner, from_this_frame=True)` goes on from the
+current frame. If something is refused, `physika.Error` says what. It is a `RuntimeError`, and its `report` has the same as data.
+
+The same scene gives the same frames to the last bit on the same computer. Rigid bodies beside the cloth that aren't baked are the exception: Blender can move them [otherwise from bake to bake](limits.md#blender-can-crash-beside-rigid-bodies). On another kind of card, folds
 that could fall either way can fall the other way.
 
 ## Which computer it needs

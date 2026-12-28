@@ -9,7 +9,8 @@ Blender 4.5+. Extension GPL-3.0-or-later. Engine MIT OR Apache-2.0 with Jolt 5.7
 Most users [install from PyPI](../README.md#install). To build the extension yourself, use Python 3.10+ (install `tomli==2.2.1` on 3.10), CMake, Ninja and C++17. Set `BLENDER` if Blender is outside Applications on macOS or off PATH elsewhere.
 On macOS install Xcode's Metal Toolchain and verify `xcrun -f metal` and `xcrun -f metallib`.
 The build embeds each compiled library in the engine carried by both the extension and the wheel.
-On Windows use an x64 Visual Studio developer shell. Run `python3 blender/build.py` from the repository root.
+The cloth library needs a compiler with C++20 and CMake 3.21 or later.
+On Windows use an x64 Visual Studio developer shell, with `clang` and `clang++` of LLVM 19 or later on PATH: the cloth library is built with them. Run `python3 blender/build.py` from the repository root.
 It fetches dependencies and packages the host engine in `dist/physika-*.zip`.
 Select the ZIP in Preferences → Add-ons → menu → Install from Disk and enable Physika.
 
@@ -32,7 +33,9 @@ call `bpy.context.view_layer.update()` before `scene.frame_set(f)` and reading `
 Blender uses the authored start pose then cached integer frames. Prefer frame 1 or later because Blender
 uses zero as a missing-frame sentinel. An outdated label can clear after playing from the start.
 
-**Clear** frees the cache, including Blender bakes, and restores parents. To prevent dependency cycles,
+**Clear** in Scene Properties deletes the bakes of what is selected or, if nothing selected has one, the scene's rigid, smoke, fire,
+gas and liquid bakes, a rigid bake of Blender's own included. A cloth or soft body has one here if Physika has baked the
+cache that its modifier shows. Clear restores parents. To prevent dependency cycles,
 Physika uses an animated Empty per affected parent, preserving child animation and parent inverses.
 These children need editable object parenting in one scene. Blender’s Free Bake leaves helpers until Clear or rebake.
 Avoid toggling the unnamed cache from Python. Blender can crash.
@@ -159,7 +162,8 @@ Debris length is a half-length, width and thickness are relative to it, and laun
 Smoke area is optical cross section per break, fall is settling speed at 1 g, and life is the density decay time.
 
 `v.inspect()` reads intent, bake state and named outputs without simulation. Both inspection and bake
-return `outputs` with kind, record name and Blender object name. Debris records can share playback objects.
+return `outputs` with kind, record name and Blender object name.
+`v.clear()` deletes the scene's rigid, smoke, fire, debris, gas and liquid bakes, `v.clear(obj)` the bake of one object. If something selected belongs to the rigid bake, or has a bake of its own other than hair, `v.clear()` takes only what is selected of the rigid bake, gas and liquid. `cleared` lists what is gone. Debris records can share playback objects.
 A large record can also span several objects. Each PC2 file groups chips of one material with similar birth
 and settling times. Blender holds their last pose after the file ends. Keep the entire debris folder beside the project.
 Bake also reports counts in `modules`, timings and warnings. The rigid Blender bake reports `resumable=false`
@@ -208,9 +212,9 @@ controls leaves fuel, heat and the fireball settings alone.
 
 `v.fire(log, material="wood", voxel=.025)`
 
-Use rigid mesh origins as fuel outlets. Place the origin near an exposed surface.
+Use rigid mesh origins as fuel outlets. Place the origin near an exposed surface. Fire includes smoke density. Use smoke() for break dust.
 
-One native OpenVDB sequence with density, temperature and flame per record.
+One native OpenVDB sequence with density, temperature, flame and front per record.
 
 Presets include wood, gasoline, explosion, campfire, torch, house_fire, candle. The default is wood. Voxel width is the first target’s longest dimension divided by 16, clamped to the voxel range.
 
@@ -234,6 +238,8 @@ Presets include wood, gasoline, explosion, campfire, torch, house_fire, candle. 
 | voxel | m | 0.005–1 | size, size, size, size, size, size, size |
 | blast_strength | impulse scale per outlet | 0–1000000 | 0.0, 0.0, 16000.0, 0.0, 0.0, 0.0, 0.0 |
 | blast_speed | m/s | 0.01–10000 | 24.0, 24.0, 24.0, 24.0, 24.0, 24.0, 24.0 |
+| heat_rate | W/m³ | 0–3.4028234e+38 | 0, 0, 0, 0, 0, 0, 0 |
+| heat_rate_k_s | K/s | 0–3.4028234e+38 | 0, 0, 0, 0, 0, 0, 0 |
 | premixed | mass fraction | 0–1 | 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 |
 | turbulence | m/s | 0–10 | 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.02 |
 | ignition | K | 293–4000 | 650.0, 550.0, 650.0, 650.0, 650.0, 650.0, 650.0 |
@@ -270,7 +276,7 @@ Presets include concrete, wood, glass. First target’s fracture material, other
 
 Use a fractured source or rigid roots joined by enabled breakable Fixed constraints with a dynamic endpoint. Use the root for compound bodies.
 
-Without a usable Metal or Vulkan GPU, the bake skips smoke, dust and fire with a warning. Rigid bodies, fracture and debris still run. Each record produces a density grid for OpenVDB playback.
+Dust requires a usable Metal or Vulkan GPU. Without one, the bake skips gas and reports why. Each record produces a density grid for OpenVDB playback.
 
 Presets include concrete_dust, wood_dust, glass_dust, debris_dust, demolition_dust, steam. The default is concrete_dust. Voxel width is the first target’s longest dimension divided by 20, clamped to the voxel range.
 

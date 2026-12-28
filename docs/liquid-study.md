@@ -52,8 +52,9 @@ polygon volume. Isolated sub-sample drops use volume-equivalent octahedra.
 Thin sheets can still disappear or merge between samples.
 
 The separate `v.bake_liquid` study harness uses the same solver with explicit
-translating box tracks for controlled measurements. Its output collections
-are independent of the world bake and must be removed manually.
+translating box tracks for controlled measurements. Its frames lie in a collection
+of their own, but they aren't safe there: every `v.bake()` deletes them, and so do Clear
+and `v.clear()` if nothing that is selected has a bake. Keep a study in a scene or a file of its own.
 
 ## Whitewater
 

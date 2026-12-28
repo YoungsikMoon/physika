@@ -29,8 +29,10 @@ and keep its volume folders beside it after saving.
   so keep it exposed. An origin buried inside a solid can block emission.
   Try several small outlets for a broad source.
 
-Start with a free rigid cache. Before rebaking, call `v.clear()`. It deletes
-the scene's cloth bakes, too.
+Start with a free rigid cache. Before rebaking, call `v.clear()`.
+
+`v.clear()` deletes the scene's rigid, smoke, fire, debris, gas and liquid bakes, never the bake of a cloth, a soft body, hair or particles. Deselect everything before it: if something selected belongs to the rigid bake, or has a bake of its own other than hair, `v.clear()` deletes only what is selected of the rigid bake, gas and liquid. `v.clear(obj)` deletes the bake of one object: cloth, soft body, hair, particles, or a gas or liquid domain. `cleared` in the result lists what is gone. The **Clear** button in Scene Properties deletes the bakes of what is selected or, if nothing selected has one, the scene's rigid, smoke, fire, gas and liquid bakes. A cloth or soft body has one here if Physika has baked the cache that its modifier shows: with an empty cache shown, or a bake of Blender's own, it counts as having none.
+
 Save as `fire.py` and run `blender -b --disable-autoexec wick.blend --python-exit-code 1 -P fire.py`
 on a working copy. For the standalone API, see [Declare effects](standalone.md#declare-effects).
 

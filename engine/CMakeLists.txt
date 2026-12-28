@@ -48,6 +48,9 @@ include(cmake/Slang.cmake)
 set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
 set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
 set(USE_ASSERTS OFF CACHE BOOL "" FORCE)
+# With Microsoft's compiler Jolt would let a division by zero or an overflow
+# in its threads end the process. Elsewhere such a number goes on as infinity.
+set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
 # Match C++ exception type information with the host runtime. On Apple Clang,
 # -fno-rtti can emit private copies of standard exception types.
 set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
@@ -1280,6 +1283,29 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(metal_validation PROPERTIES RUN_SERIAL TRUE TIMEOUT 120)
   endif()
 endif()
+
+# The engine's own sources in a program for a test.
+get_target_property(engine_sources physika_engine SOURCES)
+get_target_property(engine_libraries physika_engine LINK_LIBRARIES)
+function(physika_engine_test target)
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" third_party "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(${target} PRIVATE ${engine_libraries})
+  target_compile_definitions(${target} PRIVATE $<TARGET_PROPERTY:physika_engine,COMPILE_DEFINITIONS>)
+  target_compile_options(${target} PRIVATE $<TARGET_PROPERTY:physika_engine,COMPILE_OPTIONS>)
+endfunction()
+if(APPLE)
+  # A driver that reports a hang when tests/recovery.py asks for it. Built and
+  # run by hand alone, on a Mac that nobody works on: see tests/fault.h.
+  add_executable(physika_engine_fault EXCLUDE_FROM_ALL ${engine_sources})
+  physika_engine_test(physika_engine_fault)
+  target_compile_definitions(physika_engine_fault PRIVATE PHYSIKA_TEST_FAULT)
+endif()
+list(REMOVE_ITEM engine_sources physika_engine.cpp)
+add_executable(test_checkpoints ${engine_sources} tests/checkpoints.cpp)
+physika_engine_test(test_checkpoints)
+add_test(NAME checkpoints COMMAND test_checkpoints "${CMAKE_CURRENT_SOURCE_DIR}/tests/fire.vsim"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/break.vsim" "${CMAKE_CURRENT_BINARY_DIR}/checkpoints.vsim")
+set_tests_properties(checkpoints PROPERTIES TIMEOUT 120)
 
 # The graph kernel's bounded walks, fed corrupt links and counts on the CPU.
 physika_kernel(graph_cpp kernels/pressure/graph.slang pressure_graph cpp)

@@ -10,6 +10,16 @@ namespace physika::gpu {
                               std::string code = "gpu.invalid") {
   throw core::Error(code, message, "Check device support, queue ownership and command ranges", path);
 }
+// The driver's text goes into the detail, for the report alone.
+inline core::Error stopped(std::string code, std::string detail) {
+  core::Error e(code, "The Mac's graphics stopped answering.",
+                "Close other programs that use them, then bake again.", "gpu.submit");
+  e.detail = std::move(detail);
+  return e;
+}
+// Null in everything that ships. tests/fault.h sets it, and returns the
+// driver's text for a command buffer that has to fail.
+inline const char* (*fault)() = nullptr;
 constexpr size_t in_flight = 2, batch_limit = 128, command_limit = 1024;
 struct Backend : Device, Executor {
   Limits caps{};
