@@ -40,6 +40,19 @@
   <a href="examples/tower-split">Run the comparison</a>.
 </p>
 
+<p align="center">
+  <a href="#new-in-04-everything-soft"><img src="docs/images/soft.webp" width="800" alt="A lion turns its head and its mane swings. Then a cannonball tears a ship's sail open."></a>
+</p>
+
+<p align="center">
+  New in 0.4: cloth, soft bodies, and a preview of hair and fur.
+</p>
+
+<table>
+<tr><td align="center" valign="top" width="33%"><img src="docs/images/soft/statue.webp" width="260" alt="Silk sliding off a marble statue"><br>Silk sliding off a marble statue</td><td align="center" valign="top" width="33%"><img src="docs/images/soft/satin.webp" width="260" alt="Satin dropped on steel spikes"><br>Satin dropped on steel spikes</td><td align="center" valign="top" width="33%"><img src="docs/images/soft/dancer.webp" width="260" alt="A skirt in a spin"><br>A skirt in a spin</td></tr>
+<tr><td align="center" valign="top" width="33%"><img src="docs/images/soft/hammer.webp" width="260" alt="Jelly under a hammer"><br>Jelly under a hammer</td><td align="center" valign="top" width="33%"><img src="docs/images/soft/press.webp" width="260" alt="A gummy bear in a press"><br>A gummy bear in a press</td><td align="center" valign="top" width="33%"><img src="docs/images/soft/cape.webp" width="260" alt="A cape in the rain"><br>A cape in the rain</td></tr>
+</table>
+
 <a id="ways-to-use-physika"></a>
 
 ## Three ways to use Physika
