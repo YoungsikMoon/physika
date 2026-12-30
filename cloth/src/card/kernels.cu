@@ -165,7 +165,7 @@ F float presses(float u, float force, float low) {
 struct Touch { f3 n, m, slip; float u0, rub, layer, force, low, soft, start; };
 F Touch touch(int i) {
   f4 n = g.tn[i], m = g.tm[i], l = g.tl[i], s = g.ts[i];
-  return {xyz(n), xyz(m), xyz(s), n.w, m.w, l.x, l.y, l.z, l.w, s.w};
+  return {xyz(n), xyz(m), xyz(s), n.w, m.w, l.x, l.y, l.z, l.w, l.x < 0 ? s.w : min(1.f, n.w)};
 }
 F void law(const HERE Touch &t, float s, HERE float &f, HERE float &k, bool tangent) {
   f = k = 0;
@@ -189,7 +189,12 @@ F f3 pulled(const HERE Touch &t, f3 z, HERE float &across, HERE float &along, HE
   if (length < 0) { across = t.n.x; return u * across + make_float3(t.n.y, t.n.z, t.start); }
   if (!(length > 0)) { across = t.n.x; return u * across; }
   across = 0;
-  if (!(l > 0)) return zero();
+  if (!(l > 0)) {
+    float before = norm(t.slip);
+    u = before > 0 ? t.slip * (1 / before) : make_float3(1, 0, 0);
+    along = t.n.y + t.start;
+    return u * (-length * t.n.y - before * t.start);
+  }
   float k = y > 0 ? t.n.x : t.n.y, f = k * y;
   if (f > t.n.z) f = t.n.z, k = f / y;
   if (t.start > 0) f += t.start * dot(z, u + t.slip) / (l + norm(t.slip)), k += t.start;
@@ -233,7 +238,7 @@ F void tense(const HERE Law &l, int a, float e, HERE float &f, HERE float &k) {
   if (e < 0) {
     float b = a ? l.buckle[1] : l.buckle[0], all = a ? l.all[1] : l.all[0];
     if (!(all > 0) || !(b > 0))
-      f = all * e, k = all;
+      f = k = 0;
     else {
       float t = expm1f(all * e / b);
       f = b * t, k = all * (1 + t);
@@ -247,6 +252,15 @@ F Law lawOf(int i) { const THERE int4 *q = (const THERE int4 *)(g.law + g.wove[i
 // ---- a step begins
 F f3 within(f3 a, float most) { float l = norm(a); return l > most ? a * (most / l) : a; }
 F float airOf(int i) { return 1 + g.kin[i].x * g.now->h; } // what drag adds to inertia
+F f3 outside(int i) {
+  f3 a = make_float3(g.grav[0], g.grav[1], g.grav[2]);
+  if (g.fields) a += g.field[i];
+  if (g.fields == 2) { // midpoint rotation, as in external()
+    f3 b = g.field[g.c + i], t = b * (.5f * g.now->h), v = g.v[i];
+    a += cross(v + cross(v, t), b) * (1.f / (1.f + dot(t, t)));
+  }
+  return a;
+}
 F void begin_(int i, float from, float part, int first) {
   if (i >= g.n) return;
   d3 x = g.x[i], goal = g.old[i] + (g.end[i] - g.old[i]) * double(part), was = g.old[i] + (g.end[i] - g.old[i]) * double(from);
@@ -287,8 +301,13 @@ F void begin_(int i, float from, float part, int first) {
       late = within((all + xyz(g.spill[g.plot[i]])) * each, g.carry);
       if (g.mass[i] > 0) late += within(xyz(g.res[i]) * (1 / g.mass[i]) - all, g.carry / (g.now->before * g.now->before)) * each;
     }
-    f3 fall = make_float3(g.grav[0], g.grav[1], g.grav[2]);
-    if (g.fields) fall += g.field[i];
+    f3 fall = outside(i);
+    // Predict a free turn exactly. Otherwise the fixed number of relaxation
+    // passes leaves part of the turn on the stiffer vertices each step.
+    if (g.fields == 2) {
+      f3 b = g.field[g.c + i];
+      if (dot(b, b) > 0) move = (v + fall * g.now->h) * g.now->h;
+    }
     g.yr[i] = (v + fall * g.now->h) * (g.now->h / airOf(i)) + late;
     // What a plot is late by it makes up together, as far as contacts can't hold it: squeezed it would only run into them. Evenly from plot to plot, a jump between two would be a strain.
     if (!first) {
@@ -303,9 +322,10 @@ F void begin_(int i, float from, float part, int first) {
 }
 KERNEL(begin, (float from, float part, int first), (i, from, part, first))
 // A push on the triangles, and the air they move through, before anything moves.
+F f3 flowAt(int i) { return g.streams ? g.stream[i] : make_float3(g.gust[0], g.gust[1], g.gust[2]); }
 F void blow_(int i, int) {
   if (i >= g.c) return;
-  f3 s = zero(), gust = make_float3(g.gust[0], g.gust[1], g.gust[2]);
+  f3 s = zero(), gust = flowAt(i);
   S3 b = {0, 0, 0, 0, 0, 0};
   for (int k = g.cs[i]; k < g.cs[i + 1]; k++) {
     int4 t = g.sheet[g.cc[k] >> 7];
@@ -314,7 +334,7 @@ F void blow_(int i, int) {
     if (!(l > 0)) continue;
     s += a * (dot(a, g.thrust[g.c + t.w]) / (6 * l));
     if (g.rho > 0) {
-      f3 n = a * (1 / l), u = gust - (g.v[t.x] + g.v[t.y] + g.v[t.z]) * (1 / 3.f);
+      f3 n = a * (1 / l), u = (g.streams ? (g.stream[t.x] + g.stream[t.y] + g.stream[t.z]) * (1 / 3.f) : gust) - (g.v[t.x] + g.v[t.y] + g.v[t.z]) * (1 / 3.f);
       float q = g.rho * l / 12 / g.now->h, across = 1.17f * fabsf(dot(u, n)), along = .02f * norm(u);
       add(b, q * along), add(b, n, q * (across - along));
     }
@@ -338,7 +358,7 @@ F void boxes_(int i, float steps, float margin) {
   d3 a = g.x0[i], b = a + wide(way) * double(steps);
   float own = g.half[i], r = .05f * norm(way) * steps + margin + (g.held[i] ? 0 : own + (i < g.c ? 0 : (firm(i) ? 1.5f * g.quick : 3 * g.pace) * g.now->h * steps)) + 2e-7f; // skin on its way back
   g.roomLo[i] = four(lower(a, b, r), 0), g.roomHi[i] = four(upper(a, b, r), 0);
-  r += own;
+  r += g.apart == 2 && i < g.c ? max(own, g.away[g.c + i].y) : own;
   g.boxLo[i] = four(lower(a, b, r), 0), g.boxHi[i] = four(upper(a, b, r), 0);
 }
 KERNEL(boxes, (float steps, float margin), (i, steps, margin))
@@ -483,10 +503,15 @@ F u64 name(int4 v, bool edges) {
 }
 F unsigned lower(u64 name) { unsigned k = unsigned(name); return k ? k : 1; } // 0 is a free place
 F bool meets(f4 lo, f4 hi, f4 a, f4 b) { return lo.x <= b.x && a.x <= hi.x && lo.y <= b.y && a.y <= hi.y && lo.z <= b.z && a.z <= hi.z; }
-// What goes through a point or an edge or triangle of the cloth, see Scene::ghost: 1 its own fabric, 2 bodies, 4 other fabrics.
+// What goes through a point or an edge or triangle of the cloth, see Scene::ghost: 1 its own sheet, 2 bodies, 4 other sheets.
 F int openPoint(int i) { return g.ghosts && i < g.c ? __float_as_int(g.kin[i].w) : 0; }
 F int openPart(int k) { return g.ghosts ? g.open[k] : 0; } // triangles, then edges
 F bool lifted(int i) { return g.lured && i < g.c && g.astray[i] & 2; } // it comes out of a body and doesn't feel any
+F bool sameSheet(int i, int j) {
+  if (g.apart != 2) return false;
+  float sheet = g.away[g.c + i].x;
+  return sheet > 0 && sheet == g.away[g.c + j].x;
+}
 // Whether two things go through each other: what goes through either, and a point of each. Only asked if g.ghosts or g.strict.
 F bool passing(int bits, int i, int j, bool body) {
   if (body) return bits & 2;
@@ -494,12 +519,16 @@ F bool passing(int bits, int i, int j, bool body) {
   if (g.kinds) {
     int a = __float_as_int(g.kin[i].z), b = __float_as_int(g.kin[j].z);
     if (g.rubs[a * g.kinds + b] < 0) return true;
-    if (a != b) bit = 4;
+    if (a != b && !sameSheet(i, j)) bit = 4;
   }
   return bits & bit;
 }
 // How close two points come, the second a body's if one is.
-F float reaches(int i, int j, bool body) { return body && g.apart ? g.away[i].x + g.away[i].y * g.half[j] : g.half[i] + g.half[j]; }
+F float reaches(int i, int j, bool body) {
+  if (body && g.apart) return g.away[i].x + g.away[i].y * g.half[j];
+  if (!body && sameSheet(i, j)) return g.away[g.c + i].y + g.away[g.c + j].y;
+  return g.half[i] + g.half[j];
+}
 // False: far more than there is room for, and who hears that looks no further. So the count ends at four times the room and one for each
 // who looks, whatever there is to find: it can't run over, and a crowd takes no longer than a few full lists. Up to there it is right.
 F bool found(int4 v, bool edges, bool body, float reach, float area, float blunt) {
@@ -526,11 +555,17 @@ F bool found(int4 v, bool edges, bool body, float reach, float area, float blunt
       if (!(reach > 0)) return true;
     }
     if (g.ajar > 0 && r.w <= .001f * reach) { // two sides of a cut: no wider than they have come apart
-      int m = edges ? 2 : 1; bool one = false;
-      for (int i = 0; i < m; i++) for (int j = m; j < 4; j++) one |= g.twin[at(v, i)] == g.twin[at(v, j)];
+      int m = edges ? 2 : 1; bool one = false, closed = false;
+      for (int i = 0; i < m; i++) for (int j = m; j < 4; j++)
+        if (g.twin[at(v, i)] == g.twin[at(v, j)]) {
+          one = true;
+          closed |= g.twin[at(v, i)] < 0;
+        }
       if (one) {
         for (int j = 0; j < 4; j++) q[j] = thin(g.x[at(v, j)] - g.x[v.x]);
-        reach *= max(g.ajar, min(1.f, .8f * nearest(q, edges, w).w / reach));
+        float gap = nearest(q, edges, w).w;
+        if (closed && gap <= .001f * reach) return true;
+        reach *= max(g.ajar, min(1.f, .8f * gap / reach));
       }
     }
   }
@@ -697,7 +732,7 @@ F float friction(int4 v, f4 w, bool edges, bool body) {
   for (int j = 0; j < 4; j++) if (at(v, j) >= g.c) { float a = fabsf(at(w, j)); mu += a * g.kin[at(v, j)].y, all += a; }
   return one.y * mu / all;
 }
-// Seams close in the time that things fall, by a parabola up and one down, and hold from then on.
+// Seams draw in over their allotted time, by a parabola up and one down, and hold from then on.
 F void ties_(int i, int from, float part) {
   if (i >= g.ties) return;
   int2 v = g.tieV[i];
@@ -826,14 +861,13 @@ F void owners_(int i, int touches) { if (i < touches) atomicAdd(&g.cnt[g.pv[g.pi
 KERNEL(owners, (int touches), (i, touches))
 F void ownersFill_(int i, int touches) { if (i < touches) g.order[atomicAdd(&g.cnt[g.pv[g.pick[i]].x], 1)] = g.pick[i]; }
 KERNEL(ownersFill, (int touches), (i, touches))
-F bool sooner(int4 a, float ka, int4 b, float kb) { return a.y != b.y ? a.y < b.y : a.z != b.z ? a.z < b.z : a.w != b.w ? a.w < b.w : ka < kb; }
 F void touchUp_(int e, int touches) {
   if (e >= touches) return;
   int i = g.order[e];
   int4 v = g.pv[i];
   bool edges = int(g.pr[i].w) & 2, body = int(g.pr[i].w) & 1;
   int k = g.from[v.x];
-  for (int o = g.from[v.x], end = g.from[v.x + 1]; o < end; o++) if (o != e && sooner(g.pv[g.order[o]], g.pr[g.order[o]].w, v, g.pr[i].w)) k++;
+  for (int o = g.from[v.x], end = g.from[v.x + 1]; o < end; o++) if (o != e && sooner(g.pv[g.order[o]], g.pr[g.order[o]].w, o, v, g.pr[i].w, e)) k++;
   d3 o = g.x0[v.x];
   f3 q[4]; float w[4];
   for (int j = 0; j < 4; j++) q[j] = thin(g.x0[at(v, j)] - o);
@@ -844,32 +878,46 @@ F void touchUp_(int e, int touches) {
   float soft = 2 * sqrtf(g.laden[one] / (body ? 1 : 2) * layer / g.push) / g.now->h;
   f3 slip = zero();
   for (int j = 0; j < 4; j++) slip += thin(g.x0[at(v, j)] - g.origin[at(v, j)]) * w[j];
+  float stuck = 0; // uninterrupted part of this frame below the limit of static friction
   u64 own = g.tkey[k] = name(v, edges);
   for (unsigned s = unsigned(own) % g.stuckSize; g.stuckKey[2 * s]; s = (s + 1) % g.stuckSize)
-    if (g.stuckKey[2 * s] == lower(own) && g.stuckKey[2 * s + 1] == unsigned(own >> 32)) { slip += xyz(g.stuckAt[s]) * g.now->eps; break; }
+    if (g.stuckKey[2 * s] == lower(own) && g.stuckKey[2 * s + 1] == unsigned(own >> 32)) { stuck = g.stuckAt[s].w; slip += xyz(g.stuckAt[s]) * g.now->eps; break; }
   g.tv[k] = v, g.tw[k] = make_float4(w[0], w[1], w[2], w[3]);
   g.tn[k] = make_float4(n.x, n.y, n.z, u), g.tm[k] = make_float4(n.x, n.y, n.z, friction(v, g.tw[k], edges, body));
   g.tz[k] = make_float4(0, 0, 0, 0);
-  g.tl[k] = make_float4(layer, force, max(min(.3f * u, .1f), .003f), soft), g.ts[k] = four(slip, min(1.f, u));
+  g.tl[k] = make_float4(layer, force, max(min(.3f * u, .1f), .003f), soft), g.ts[k] = four(slip, stuck);
 }
 KERNEL(touchUp, (int touches), (i, touches))
 // Friction is a spring before it slides. One that began anew in each step would give a little in each, and cloth that
 // hangs on friction, or is pressed out of a closing fold, would creep for ever. So a pair hands on how far it has given.
+F void keepSlip(int i, f4 u) {
+  u64 k = g.tkey[i];
+  // No two touches have one name, so a place is free or another's, also where half of the name is the same.
+  for (unsigned s = unsigned(k) % g.stuckSize;; s = (s + 1) % g.stuckSize)
+    if (!atomicCAS(&g.stuckKey[2 * s], 0u, lower(k))) { g.stuckKey[2 * s + 1] = unsigned(k >> 32), g.stuckAt[s] = u; TAKEN(i, s); return; }
+}
+F void remember_(int i, int count) {
+  if (i < count) keepSlip(i, g.tm[i]);
+}
+KERNEL(remember, (int count), (i, count))
 F void stick_(int i, int touches) {
   if (i >= touches) return;
   TAKEN(i, -1);
   Touch t = touch(i);
-  if (t.layer < 0 || !(t.rub > 0)) return;
+  if (t.layer < 0 || !(t.rub > 0)) {
+    g.tm[i].w = -1; // absent, distinct from a sliding contact with zero age
+    return;
+  }
   int4 v = g.tv[i]; f4 w = g.tw[i];
   f3 gone = zero(); // really: moves may have been cut
   for (int j = 0; j < 4; j++) if (at(w, j) != 0) gone += thin(g.x[at(v, j)] - g.x0[at(v, j)]) * at(w, j);
   f3 u = gone + t.slip;
   u -= t.m * dot(u, t.m);
-  u = u * (1 / max(norm(u), g.now->eps));
-  u64 k = g.tkey[i];
-  // No two touches have one name, so a place is free or another's, also where half of the name is the same.
-  for (unsigned s = unsigned(k) % g.stuckSize;; s = (s + 1) % g.stuckSize)
-    if (!atomicCAS(&g.stuckKey[2 * s], 0u, lower(k))) { g.stuckKey[2 * s + 1] = unsigned(k >> 32), g.stuckAt[s] = four(u, 0); TAKEN(i, s); return; }
+  float length = norm(u);
+  u = u * (1 / max(length, g.now->eps));
+  // On the last step tm and tkey become the compact list to take home, in touch order.
+  g.tm[i] = four(u, length < g.now->eps ? g.ts[i].w + g.now->size : 0.f);
+  keepSlip(i, g.tm[i]);
 }
 KERNEL(stick, (int touches), (i, touches))
 // From points to their touches.
@@ -1198,14 +1246,13 @@ F void pour(THERE u64 *to, double v) { atomicAdd(to, (u64)(i64)(v * FINE)); }
 F double poured(const THERE u64 *from) { return double((i64)*from) / FINE; }
 // What pushes a point from outside in this step, m/s.
 F f3 pushed(int i) {
-  f3 a = make_float3(g.grav[0], g.grav[1], g.grav[2]), s = zero();
-  if (g.fields) a += g.field[i];
+  f3 a = outside(i), s = zero();
   if (i < g.worn && g.mass[i] > 0) {
     if (g.thrusts) s += g.thrust[i];
     if (g.breezes) {
       f3 p = g.breeze0[i], q = g.breeze1[i];
       S3 wind = {p.x, p.y, p.z, q.x, q.y, q.z};
-      s += mul(wind, make_float3(g.gust[0], g.gust[1], g.gust[2]) - g.v[i]) * g.now->h;
+      s += mul(wind, flowAt(i) - g.v[i]) * g.now->h;
     }
     a += s * (1 / g.mass[i]);
   }
@@ -1213,8 +1260,8 @@ F f3 pushed(int i) {
 }
 // From `was` to `to`, but no faster than that push has made it, or the scene that carries it. What is too much is taken off on the way
 // back to how it would go by the push alone.
-F f3 urged(f3 was, f3 push, f3 to) {
-  const float most = max(norm(was), g.brisk) + norm(push);
+F f3 urged(f3 was, f3 push, f3 to, float carried) {
+  const float most = max(norm(was), carried) + norm(push);
   if (!(norm(to) > most)) return to;
   f3 alone = was + push, off = to - alone;
   float all = dot(off, off), half = dot(alone, off), room = max(0.f, most * most - dot(alone, alone));
@@ -1222,7 +1269,20 @@ F f3 urged(f3 was, f3 push, f3 to) {
 }
 // Where a rest shape has jumped: how its whole piece goes, before this step, by the push and after it.
 F void flocks_(int i, int) {
-  if (i >= g.c || g.flock[i] < 0 || g.held[i]) return;
+  if (i >= g.c || g.flock[i] < 0) return;
+  float speed = norm(thin(g.goal[i] - g.was[i])) / g.now->h;
+  for (int e = g.from[i]; e < g.from[i + 1]; e++) {
+    int t = load(g.in + e).t;
+    if (!(g.tforce[t].w > 0)) continue; // only contacts pressing now carry the piece
+    int4 v = g.tv[t];
+    for (int k = 0; k < 4; k++) {
+      int j = at(v, k);
+      if (g.held[j] && at(g.tw[t], k) != 0)
+        speed = max(speed, norm(xyz(g.d[j])) * allowed(j) / g.now->h);
+    }
+  }
+  if (speed > 0) atomicMax(&g.carried[g.flock[i]], __float_as_int(speed));
+  if (g.held[i]) return;
   f3 a[3] = {g.v[i], pushed(i), xyz(g.d[i]) * (allowed(i) / g.now->h)};
   for (int k = 0; k < 3; k++) {
     THERE u64 *to = g.herd + 9 * g.flock[i] + 3 * k;
@@ -1244,8 +1304,9 @@ F void finish_(int i, int last) {
   // Nor does it to make room for each other where the scene begins closer than that.
   if (calm && !g.held[i]) {
     f3 was = herdOf(i, 0), push = herdOf(i, 1), all = herdOf(i, 2);
-    v = urged(was, push, all) + urged(g.v[i] - was, pushed(i) - push, v - all);
-  } else if (i < g.c && (last & 2 || g.newly && g.cram[i] > 0)) v = urged(g.v[i], pushed(i), v);
+    float speed = __int_as_float(g.carried[g.flock[i]]);
+    v = urged(was, push, all, speed) + urged(g.v[i] - was, pushed(i) - push, v - all, speed);
+  } else if (i < g.c && (last & 2 || g.newly && g.cram[i] > 0)) v = urged(g.v[i], pushed(i), v, g.brisk);
   g.v[i] = v;
   if (t < 1) atomicAdd(&g.count[5], 1);
   // What a step leaves undone the next one does. What a plot has left at the end of a frame goes along as speed.
@@ -1261,6 +1322,18 @@ F void finish_(int i, int last) {
   }
 }
 KERNEL(finish, (int last), (i, last))
+
+// A strut can pass its limit and return in a single frame. Compare at the
+// precision of the positions, especially for a small change of a long link.
+F void testLinks_(int i, int) {
+  if (i >= g.limits) return;
+  int2 ends = g.tieV[g.limited[i]];
+  d3 d = g.x[ends.x] - g.x[ends.y], bounds = g.bounds[i];
+  double length = sqrt(dot(d, d));
+  g.broken[i] = length < bounds.x || length > bounds.y;
+  if (g.broken[i]) atomicAdd(&g.count[11], 1);
+}
+KERNEL(testLinks, (int), (i, 0))
 
 // ---- elastic forces around x0 + d
 F float lengthen(f3 w) { return sqrtf(dot(w, w) + 9e-4f); }
@@ -1360,12 +1433,37 @@ F void tensions_(int i, int) { // of the triangles, and where they were drawn cu
   g.vturn[3 * i] = four(e1, -t2 / la - t1 * s1 / hc), g.vturn[3 * i + 1] = four(e2, tn / la), g.vturn[3 * i + 2] = four(nn, t1 / hc);
 }
 KERNEL(tensions, (int), (i, 0))
+F double wedge(d3 a, d3 b, d3 c) {
+  return a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x);
+}
+// As in fasten on the host, use the first accepted shape with all knots tied and a positive inside.
+// Each panel belongs to just one closure. Only the step that closes it needs to visit its faces.
+F void fasten_(int i, int) {
+  if (i >= g.closures) return;
+  Closure j = g.closure[i];
+  if (g.bagOf[g.rim[j.faces]] == j.bag) return;
+  for (int k = j.first; k < j.faces; k++)
+    if (!g.knot[g.rim[k]]) return;
+  d3 o = g.x[g.sheet[g.rim[j.faces]].x];
+  double v = 0;
+  for (int k = j.faces; k < j.end; k++) {
+    int4 t = k < j.sides ? g.sheet[g.rim[k]] : g.hem[g.rim[k]];
+    v = v + wedge(g.x[t.x] - o, g.x[t.y] - o, g.x[t.z] - o);
+  }
+  if (!(v * g.bag[j.bag].x > 0)) return;
+  for (int k = j.faces; k < j.sides; k++) {
+    int f = g.rim[k];
+    int4 t = g.sheet[f];
+    g.bagOf[f] = g.bagAt[t.x] = g.bagAt[t.y] = g.bagAt[t.z] = j.bag;
+  }
+}
+KERNEL(fasten, (int), (i, 0))
 F void volumes_(int i, int) {
   if (i >= g.tris + g.hems) return;
   int4 t = i < g.tris ? g.sheet[i] : g.hem[i - g.tris];
   d3 a = wide(xyz(g.near[t.x])), b = wide(xyz(g.near[t.y])), c = wide(xyz(g.near[t.z]));
   int k = i < g.tris ? g.bagOf[i] : t.w;
-  pour(&g.volume[k], g.bag[k].x * (a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)) / 6);
+  pour(&g.volume[k], g.bag[k].x * wedge(a, b, c) / 6);
 }
 KERNEL(volumes, (int), (i, 0))
 // Volume per move of this point, and how the pressure answers to it.
@@ -1388,7 +1486,8 @@ F f3 swelling(int i) {
   s = s * (g.bag[b].x / 6);
   float press = g.bag[b].z, outside = g.bag[b].w, firm = 0;
   if (g.bag[b].y > 0) { // what fills it keeps its temperature
-    double v = poured(&g.volume[b]), all = (double(outside) + press) * g.bag[b].y / v;
+    double v = max(poured(&g.volume[b]), double(1. / FINE)); // at least one unit of the volume sum
+    double all = (double(outside) + press) * g.bag[b].y / v;
     press = float(all - outside), firm = float(all / v);
   }
   g.swell[i] = four(s, firm);
@@ -1644,7 +1743,7 @@ F void forces_(int i, int sub, int) {
     f3 p = g.breeze0[i], q = g.breeze1[i];
     S3 wind = {p.x, p.y, p.z, q.x, q.y, q.z};
     m.xx += p.x, m.xy += p.y, m.xz += p.z, m.yy += q.x, m.yz += q.y, m.zz += q.z;
-    s += mul(wind, xyz(g.d[i]) - make_float3(g.gust[0], g.gust[1], g.gust[2]) * g.now->h);
+    s += mul(wind, xyz(g.d[i]) - flowAt(i) * g.now->h);
   }
   if (sub) s = zero(), m = {0, 0, 0, 0, 0, 0};
   if (g.cells) s += gathered(i, sub, TEAM);

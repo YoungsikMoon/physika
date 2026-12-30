@@ -16,6 +16,7 @@ struct Forces {
 // or mutable field state need to be reconstructed on retry or resume.
 struct FluidFields : Forces {
   float maxGuideSpeed = 0, maxAcceleration = 0;
+  float stirringSpeed = 0; // m/s for replenishing turbulent mesh inlets
 };
 inline constexpr uint32_t fluidPayloadLimit = 16u << 20;
 struct FluidFieldCapacity {

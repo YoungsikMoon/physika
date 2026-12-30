@@ -132,6 +132,8 @@
         if (name == "stick")
           stuck = items;
       }
+      if (name == "remember")
+        stuck = {G.remembered, G.remembered};
       if (name == "search")
         since = 0;
     };

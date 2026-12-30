@@ -14,58 +14,8 @@ typedef metal::int2 int2;
 typedef metal::int3 int3;
 typedef metal::int4 int4;
 
-// A double as the sum of two floats, the second below the last digit of the first: 48 bits. Sums and products after Dekker and Knuth.
-#pragma METAL fp math_mode(safe)
-#pragma METAL fp contract(off)
+#include "real.h"
 #define D static inline
-struct real {
-  float h, l;
-  real() thread = default;
-  real(float a) thread : h(a), l(0) {}
-  real(int a) thread : h(float(a)), l(float(a - int(h))) {}
-  real(float a, float b) thread : h(a), l(b) {}
-  explicit real(long a) thread : h(float(a)), l(float(a - long(h))) {}
-  explicit operator float() const thread { return h + l; }
-  explicit operator float() const device { return h + l; }
-  explicit operator long() const thread { return long(h) + long(l); }
-};
-D real quick(float a, float b) { float s = a + b; return real(s, b - (s - a)); } // a is the larger
-D real two(float a, float b) { float s = a + b, z = s - a; return real(s, (a - (s - z)) + (b - z)); }
-D real operator+(real a, real b) {
-  real s = two(a.h, b.h), t = two(a.l, b.l);
-  s = quick(s.h, s.l + t.h);
-  return quick(s.h, s.l + t.l);
-}
-D real operator-(real a) { return real(-a.h, -a.l); }
-D real operator-(real a, real b) { return a + -b; }
-D real operator*(real a, real b) {
-  float p = a.h * b.h, e = metal::fma(a.h, b.h, -p);
-  e = metal::fma(a.h, b.l, e), e = metal::fma(a.l, b.h, e);
-  return quick(p, e);
-}
-D real operator/(real a, real b) {
-  float q = a.h / b.h;
-  real r = a - b * real(q);
-  float p = r.h / b.h;
-  r = r - b * real(p);
-  return quick(q, p) + real(r.h / b.h);
-}
-#define BOTH(op) D real operator op(real a, float b) { return a op real(b); } D real operator op(float a, real b) { return real(a) op b; } D real operator op(real a, int b) { return a op real(b); }
-BOTH(+) BOTH(-) BOTH(*) BOTH(/)
-#undef BOTH
-D bool operator<(real a, real b) { return a.h < b.h || (a.h == b.h && a.l < b.l); }
-D bool operator>(real a, real b) { return b < a; }
-D bool operator<=(real a, real b) { return a.h < b.h || (a.h == b.h && a.l <= b.l); }
-D bool operator>=(real a, real b) { return b <= a; }
-D bool operator==(real a, real b) { return a.h == b.h && a.l == b.l; }
-#define SIDES(op) D bool operator op(real a, float b) { return a op real(b); } D bool operator op(float a, real b) { return real(a) op b; } D bool operator op(real a, int b) { return a op real(b); }
-SIDES(<) SIDES(>) SIDES(<=) SIDES(>=) SIDES(==)
-#undef SIDES
-D real root(real a) {
-  if (!(a.h > 0)) return real(0.f);
-  float s = metal::sqrt(a.h);
-  return quick(s, (a - real(s) * real(s)).h / (2 * s));
-}
 D float expm1_(float x) { // near 0 its series, to the last digit but one
   float s = x * (1 + x * (1 / 2.f + x * (1 / 6.f + x * (1 / 24.f + x * (1 / 120.f + x * (1 / 720.f + x / 5040.f))))));
   return metal::fabs(x) < .5f ? s : metal::fast::exp(x) - 1;

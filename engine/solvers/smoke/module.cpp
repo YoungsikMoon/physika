@@ -735,6 +735,7 @@ struct Smoke final : Module {
       io.match(f.piece);
       io.match(f.thickness); io.match(f.volume); io.match(f.inherit); io.match(f.normal);
       for (auto v : f.sample) io.match(v);
+      if (f.sample[14]!=0) io.match(f.event);
       io.match(f.heatRate); io.match(f.heatRateKs);
       if (record.sootColor) for (float x:f.color) io.match(x);
       io.match(f.absolute); io.match(f.velocity);
@@ -1446,19 +1447,18 @@ struct Smoke final : Module {
     float contrast = std::max(p.flameLow, p.heat-293.f);
     if (fire() && !sources.empty() && record.parameters.at("amount")>0)
       contrast = std::max(contrast, 900.f);
-    auto overlaps = [](const MeshFlow& f, float begin, float end) {
-      if (f.sample[14]==1) return begin<=f.sample[7] && f.sample[7]<end;
-      return std::max(begin,f.sample[7]) < std::min(end,f.sample[8]);
+    auto overlaps = [](const MeshFlow& f, double begin, double end) {
+      if (f.sample[14]==1) return begin<=f.event[0] && f.event[0]<end;
+      if (f.sample[14]==2) return std::max(begin,f.event[0]) < std::min(end,f.event[1]);
+      // Rate samples integrate the overlap in shader precision.
+      return std::max(float(begin),f.sample[7]) < std::min(float(end),f.sample[8]);
     };
-    float tickStart=float(elapsed);
     double stop=ctx.next.tick.boundary(ctx.intent.clock.start(),1,1);
-    float tickEnd=float(stop);
-    auto activeDrain=[&](const MeshFlow& f) {
-      return std::max(double(f.sample[7]),elapsed)<std::min(double(f.sample[8]),stop);
-    };
     // Match smoke_samples at unit shape. Only additive particles use
     // their distribution weight. Cold inlets are clamped at 1 K.
+    bool stirredInlet = false;
     double inletSteps = 0;
+    double burning = 0; // m, the greatest height of a mesh from which an imported domain takes fuel
     // A scalar sweep cannot refill a jet. Bound travel across the band
     // using only samples whose swept support intersects the gas grid.
     auto jet = [&](const MeshFlow& f, const auto& sample, float radius, float normal) {
@@ -1467,13 +1467,17 @@ struct Smoke final : Module {
       inletSteps = std::max(inletSteps, speed*motion.seconds/std::max(double(p.h),2.*radius));
     };
     auto inlet = [&](const MeshFlow& f, float weight) {
-      float target = (f.sample[11]-293.f) * (f.sample[13]*weight);
+      // Only a prescribed temperature bypasses the inlet mask in smoke_samples.
+      float share = f.sample[13]*weight;
+      if (p.flameLow>0 && f.absolute && f.sample[10]==0 && share>0)
+        share=std::max(1.f,share);
+      float target = (f.sample[11]-293.f) * share;
       contrast = std::max(contrast, std::abs(std::max(-292.f,target)));
     };
     uint64_t references=0;
     for (auto &f:record.flows) {
       if (!f.tick || f.tick!=ctx.next.tick.k || f.particles.empty()) continue;
-      if (f.sample[14]==2 ? !activeDrain(f) : !overlaps(f,tickStart,tickEnd)) continue;
+      if (!overlaps(f,elapsed,stop)) continue;
       float weight = 0;
       auto &batch=batches[&f];
       for (auto &a:f.particles) {
@@ -1586,7 +1590,7 @@ struct Smoke final : Module {
       std::multimap<Id,const MeshFlow*> inlets;
       for (auto flow:flows) {
         if (flow->tick || flow->sample[14]==2) continue; // Particles binned above. Sinks add no gas.
-        if (overlaps(*flow,tickStart,tickEnd)) inlets.emplace(flow->piece,flow);
+        if (overlaps(*flow,elapsed,stop)) inlets.emplace(flow->piece,flow);
       }
       for (auto [id, bounds] : device.sweep->emitters) {
         auto [first,last]=inlets.equal_range(id);
@@ -1603,6 +1607,13 @@ struct Smoke final : Module {
           if (f.absolute && f.velocity && f.sample[14]==0 && f.sample[10]>0 && f.sample[13]>0) {
             double flux=std::abs(double(f.sample[4]))+std::abs(double(f.sample[5]))+std::abs(double(f.sample[6]));
             inletSteps=std::max(inletSteps,flux*motion.seconds/p.h);
+          }
+          if (p.flameLow>0 && f.absolute && f.sample[14]==0 && f.sample[9]>0) stirredInlet=true;
+          if (p.flameLow>0 && f.sample[10]>0) {
+            double height=0;
+            for (int k=0;k<3;++k) height+=std::abs(double(p.gravity[k]))*(double(bounds->hi[k])-bounds->lo[k]+1)*ctx.info.collider_h;
+            double pull=std::hypot(double(p.gravity[0]),p.gravity[1],p.gravity[2]);
+            if (pull>0) burning=std::max(burning,height/pull);
           }
           if (f.thickness>widest) {
             range=band;
@@ -1679,6 +1690,7 @@ struct Smoke final : Module {
     grid.rebuild();
     directory(s,dir,grid);
     p.obstacles = device.sweep->obstacles;
+    auto external=fluid_fields(ctx.inputs,ctx.intent.assets,ctx.next.tick.k);
     auto steps = ctx.subdivisions;
     // Resolve the first cell of travel before freezing the carrier for
     // scalar sweeps. A stationary burner can have no wall motion at all.
@@ -1690,6 +1702,11 @@ struct Smoke final : Module {
       double lift = std::hypot(double(p.gravity[0]), p.gravity[1], p.gravity[2]) *
                     std::abs(p.heatLift) * contrast / 293.;
       required = std::max(inletSteps, motion.seconds * std::sqrt(lift / p.h));
+      // Buoyancy lifts gas through a burning mesh of this height to v^2 = 2 a s, 2.97 m/s where Blender's reaches 2.88. The source is a
+      // shell a cell or two thick. Gas that crosses more than a cell between two refills leaves it half burnt, and the flame is too short.
+      required = std::max(required, motion.seconds * std::sqrt(2 * lift * burning) / p.h);
+      if (stirredInlet)
+        required = std::max(required, double(motion.seconds) * external.stirringSpeed / p.h);
     } else {
       // A rupture injects its entire impulse at birth.
       for (const auto& src : sources) {
@@ -1708,24 +1725,19 @@ struct Smoke final : Module {
 
     // An absorbing boundary cannot straddle an on/off transition. Split
     // at authored instants, retaining the original wall and inlet cuts.
-    // Absolute float timestamps may repeat within a long-running tick.
-    // Only the input windows use them. Wall and CFL cuts stay relative.
+    // Keep switch times in seconds until after differencing. Distinct
+    // timestamps can round to the same fraction of a tick.
     std::vector<double> cuts;
     for (auto flow:flows) {
-      if (flow->sample[14]!=2 || (flow->tick && flow->tick!=ctx.next.tick.k) || !activeDrain(*flow)) continue;
-      for (auto t:{flow->sample[7],flow->sample[8]}) {
-        if (t<=elapsed || t>=stop) continue;
-        double phase=(t-elapsed)/(stop-elapsed);
-        // Only an exact clock boundary can replace an authored switch.
-        auto nearest=uint32_t(std::round(phase*steps));
-        if (t!=ctx.next.tick.boundary(ctx.intent.clock.start(),nearest,steps))
-          cuts.push_back(phase);
-      }
+      if (flow->sample[14]!=2 || (flow->tick && flow->tick!=ctx.next.tick.k) || !overlaps(*flow,elapsed,stop)) continue;
+      for (double t:flow->event)
+        if (elapsed<t && t<stop) cuts.push_back(t);
     }
     if (!cuts.empty()) {
-      for (uint32_t i=0;i<steps;++i)
-        cuts.push_back(double(i)/steps);
-      cuts.push_back(1.);
+      cuts.push_back(elapsed);
+      for (uint32_t i=1;i<steps;++i)
+        cuts.push_back(ctx.next.tick.boundary(ctx.intent.clock.start(),i,steps));
+      cuts.push_back(stop);
       std::sort(cuts.begin(),cuts.end());
       cuts.erase(std::unique(cuts.begin(),cuts.end()),cuts.end());
       check(cuts.size()-1<=UINT32_MAX,name);
@@ -1763,7 +1775,6 @@ struct Smoke final : Module {
         }
       s.upload(view("candidates"), {bins.data(), 4ull * bins.size()});
     }
-    auto external=fluid_fields(ctx.inputs,ctx.intent.assets,ctx.next.tick.k);
     p.fieldCount=external.count;
     if (p.fieldCount) {
       s.upload(view("fields"),{external.records.data(),external.records.size()});
@@ -1833,15 +1844,26 @@ struct Smoke final : Module {
       live.assign(active+1,0);
       s.upload(view("count"), {live.data(),4ull*(active+1)});
       const View *current = &view("scalars"), *scratch = &view("corrected");
+      double end=elapsed;
       for (uint32_t step = 0; step < steps; ++step) {
-        double start=cuts.empty() ? double(step)/steps : cuts[step];
-        double finish=cuts.empty() ? double(step+1)/steps : cuts[step+1];
+        double start=double(step)/steps, finish=double(step+1)/steps;
+        double fraction=finish-start;
+        if (!cuts.empty()) {
+          start=(cuts[step]-elapsed)/(stop-elapsed);
+          finish=(cuts[step+1]-elapsed)/(stop-elapsed);
+          fraction=(cuts[step+1]-cuts[step])/(stop-elapsed);
+        }
         p.begin=float(start);
         p.end=float(finish);
-        p.dt=float(motion.seconds*(finish-start));
+        p.dt=float(motion.seconds*fraction);
+        check(p.dt>0,name);
         p.time=float(elapsed+.5*(start+finish)*motion.seconds);
-        float begin=float(elapsed+start*(stop-elapsed));
-        float end=float(elapsed+finish*(stop-elapsed));
+        // Interpolating rounded frame endpoints can put a pulse exactly
+        // on an interior clock boundary into the preceding slice.
+        double begin=end;
+        if (step+1==steps) end=stop;
+        else if (!cuts.empty()) end=cuts[step+1];
+        else end=ctx.next.tick.boundary(ctx.intent.clock.start(),step+1,steps);
         // A moving chip can span several CFL subdivisions. Instantaneous
         // events interleaved with it are clipped again inside the kernel.
         while (p.first_source < sources.size()) {
@@ -1862,14 +1884,11 @@ struct Smoke final : Module {
           // The appended wood surfaces emit unmixed vapour, even when
           // ignited by a cloud that already contains its own oxidizer.
           float sourceMix=index<record.flows.size() ? p.premixed : 0.f;
-          // A drain is either active for this entire interval or absent.
-          // Test its midpoint before rounding the window to shader floats.
-          bool drain=f.sample[14]==2;
-          if (drain) {
-            double mid=elapsed+.5*(start+finish)*(stop-elapsed);
-            if (mid<f.sample[7] || mid>=f.sample[8]) continue;
-          } else if (!overlaps(f,begin,end)) continue;
-          Window window{p.h,drain ? f.sample[7] : begin,drain ? f.sample[8] : end,active,uint32_t(!f.tick),f.absolute,f.velocity,sourceMix,f.heatRate,f.heatRateKs};
+          // An event belongs to this entire slice or none of it. Use the
+          // original cuts even when both endpoints round to one float.
+          if (!overlaps(f,begin,end)) continue;
+          bool event=f.sample[14]!=0;
+          Window window{p.h,event ? 0.f : float(begin),event ? 1.f : float(end),active,uint32_t(!f.tick),f.absolute,f.velocity,sourceMix,f.heatRate,f.heatRateKs};
           window.colored=p.colored;
           window.flameLow=p.flameLow;
           std::copy_n(f.color.data(),3,window.tint);

@@ -31,6 +31,12 @@ std::vector<std::pair<int, std::string>> cards() {
   return {};
 }
 
+size_t capacity(int) {
+  auto d = theDevice();
+  size_t bytes = d.recommendedMaxWorkingSetSize;
+  return bytes - std::min<size_t>(bytes, d.currentAllocatedSize);
+}
+
 struct Card::Inside {
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
@@ -78,6 +84,8 @@ struct Card::Inside {
   void begin() {
     if (pass)
       return;
+    if (!queue || !turn)
+      line();
     if (@available(macOS 15, *))
       if (changed && set)
         [(id<MTLResidencySet>)set commit], changed = false;
@@ -168,7 +176,7 @@ void *Card::at(Ptr p) const {
     throw std::runtime_error("no such place on the card");
   return (char *)k->second.contents + (p - k->first);
 }
-void Card::launch(const char *name, int groups, const Word *a, size_t count) {
+void Card::dispatch(const char *name, int groups, const void *a, size_t bytes) {
   if (groups <= 0) {
     together = false;
     return;
@@ -177,8 +185,8 @@ void Card::launch(const char *name, int groups, const Word *a, size_t count) {
     auto p = in->kernel(name);
     in->begin();
     [in->pass setComputePipelineState:p];
-    if (count)
-      [in->pass setBytes:a length:count * sizeof(Word) atIndex:1];
+    if (bytes)
+      [in->pass setBytes:a length:bytes atIndex:1];
     if (!together && in->collected)
       [in->pass memoryBarrierWithScope:MTLBarrierScopeBuffers];
     together = cleared = false, in->collected++;
@@ -228,6 +236,7 @@ void Card::wait(long until) {
         in->sent.clear();
         throw Ended(std::string("macOS ended the work on the card: ") + (b.error ? b.error.localizedDescription.UTF8String : "no reason given"));
       }
+      longest_ms = std::max(longest_ms, 1000 * (b.GPUEndTime - b.GPUStartTime));
     }
   }
 }
@@ -235,7 +244,9 @@ void Card::again() {
   if (in->pass)
     [in->pass endEncoding];
   in->pass = nil, in->open = nil, in->collected = 0, together = cleared = false;
-  in->line(); // the old one may be shut for good
+  // The old queue may be shut for good. Ask for the next one when there is work again:
+  // failure to get it should not replace an error or cancellation we are reporting now.
+  in->queue = nil, in->turn = nil;
   piece = 1;
 }
 void Card::up(Ptr to, const void *from, size_t bytes) {

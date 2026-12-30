@@ -39,8 +39,15 @@ A [Soft Body](soft-body.md) can't tear, neither a solid nor a net.
 
 ## Plain Python
 
-This part is about another, older solver, that of `physika.Scene`. It has nothing to do with the button in Blender's Cloth panel, and its cloth moves
-differently. It needs a Metal or Vulkan GPU, even for a single triangle, and doesn't run on the CPU.
+Elastic cloth seams and nonplastic spring cages with finite `seam_stiffness`
+use the cloth library.
+Hard welds, plastic cages, growing cracks and permanent folds still use the earlier solver.
+Ordinary sheets use the same library as the [Blender modifier](cloth.md).
+
+For hard welds on the processor, keep the whole bake within 2,048 vertices and
+4,096 triangles, with no static or prescribed rigid colliders or force fields.
+Count both copies of each vertex where Physika splits the seam. A bake that
+exceeds either limit needs a usable Metal or Vulkan GPU.
 
 In standalone Python, pass the intact triangle mesh and candidate interior edges to the
 tearable surface constructor. Pins use original vertex IDs. Each selected edge must
@@ -95,11 +102,15 @@ the input often enough to capture authored load peaks.
 
 ### Growing a crack without a prescribed path
 
-Use `physika.tearing.propagate` in standalone Python. Supply one notch or
-a list of disjoint notches. Each is a list of original vertex IDs ordered
-from a free boundary to an interior tip. For example, the two-notch
-fixture in `python/test_tearing.py` starts at `[[22, 23, 24], [66, 67, 68]]`. For example,
-with the grip motion in `python/test_tearing.py`:
+Use `physika.tearing.propagate` in standalone Python. For a processor bake,
+use at most 682 triangles and leave out colliders. Physika reserves space for
+three vertices per triangle so the mesh can come apart. Use a coarser mesh
+or a usable Metal or Vulkan GPU for a larger tear.
+
+Supply one notch or a list of separate notches. List each notch's original
+vertex IDs in order from a free boundary to an interior tip. With the grip
+motion in `python/test_tearing.py`, the two notches start at
+`[[22, 23, 24], [66, 67, 68]]`:
 
 ```python
 from physika.tearing import propagate

@@ -190,7 +190,6 @@ int main(int argc, char **argv) try {
     Report a;
     a.gap = 1;
     int solved = 0, parts = 0;
-    solver.anew();
     for (int j = 1; j <= steps; j++) {
       auto x = path[k];
       for (int i = 0; i < n; i++)
@@ -217,6 +216,7 @@ int main(int argc, char **argv) try {
         return 1;
       }
     }
+    solver.finish(1. / g[0]);
     double v = 0;
     for (int i = 0; i < s.cloth; i++)
       v = std::max(v, norm(solver.velocity()[i]));

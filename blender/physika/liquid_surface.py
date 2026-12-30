@@ -1,22 +1,49 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Shared world-space liquid reconstruction without Blender dependencies."""
 import ctypes
+from functools import cache
 import warnings
 import numpy as np
 from .physika_vsim import _native
 
 
+# CDLL attributes share mutable argument converters across frame workers.
+# Indexing creates a private function even if two workers race to fill the cache.
+@cache
+def _kernels():
+    lib = _native()
+    array = np.ctypeslib.ndpointer
+    grid = array(dtype="<f4", ndim=3, flags="C_CONTIGUOUS")
+    points = array(dtype="<f8", ndim=2, flags="C_CONTIGUOUS")
+    weights = array(dtype="<f8", ndim=1, flags="C_CONTIGUOUS")
+    doubles = array(dtype="<f8", flags="C_CONTIGUOUS")
+    integers = array(dtype="<i4", ndim=1, flags="C_CONTIGUOUS")
+    faces = array(dtype="<i4", ndim=2, flags="C_CONTIGUOUS")
+    flags = array(dtype=np.bool_, ndim=1, flags="C_CONTIGUOUS")
+    integer, real = ctypes.c_int, ctypes.c_double
+    volume = ctypes.POINTER(real)
+
+    def bind(name, result, *arguments):
+        fn = lib["physika_liquid_" + name]
+        fn.argtypes = arguments
+        fn.restype = result
+        return fn
+
+    return dict(
+        drops=bind("drops", ctypes.c_bool, points, weights, flags, integer, integers, integer, integers, integers),
+        contour=bind("contour", ctypes.c_void_p, grid, integer, integer, integer, ctypes.c_float, volume),
+        fit=bind("fit", ctypes.c_bool, doubles, integer, faces, integer, real, doubles, doubles,
+                 integer, doubles, integer, integer, real, volume),
+        components=bind("components", ctypes.c_bool, points, integer, real, weights, integers),
+        density=bind("density", ctypes.c_bool, grid, integer, integer, integer, points, weights, integer),
+        smooth=bind("smooth", integer, grid, integer, integer, integer, integer),
+    )
+
+
 def _drop_components(centers,radii,micro,groups):
     roots = np.fromiter(groups,dtype=np.int32,count=len(groups))
     order, ends = np.empty_like(roots), np.empty_like(roots)
-    fn = _native().physika_liquid_drops
-    array = np.ctypeslib.ndpointer
-    integers = array(dtype=np.int32,ndim=1,flags="C_CONTIGUOUS")
-    fn.argtypes = [array(dtype=np.float64,ndim=2,flags="C_CONTIGUOUS"),
-                   array(dtype=np.float64,ndim=1,flags="C_CONTIGUOUS"),
-                   array(dtype=np.bool_,ndim=1,flags="C_CONTIGUOUS"),
-                   ctypes.c_int,integers,ctypes.c_int,integers,integers]
-    fn.restype = ctypes.c_bool
+    fn = _kernels()["drops"]
     if not fn(centers,np.ascontiguousarray(radii,dtype=np.float64),micro,len(micro),
               roots,len(roots),order,ends):
         raise ValueError("Cannot index unresolved liquid drops.")
@@ -60,10 +87,7 @@ def particle_radii(weight, voxel):
 
 def _contour(grid, level):
     native = _native()
-    fn = native.physika_liquid_contour
-    fn.restype = ctypes.c_void_p
-    fn.argtypes = [np.ctypeslib.ndpointer(dtype="<f4", ndim=3, flags="C_CONTIGUOUS"),
-                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.POINTER(ctypes.c_double)]
+    fn = _kernels()["contour"]
     volume = ctypes.c_double()
     ptr = fn(grid, *grid.shape, level, ctypes.byref(volume))
     if not ptr:
@@ -158,13 +182,7 @@ def _polygons(grid,target,peak,bounds,solids):
     if bounds is not None or len(solids) or best[0]>.003*target:
         domain = np.asarray(bounds if bounds is not None else [[-np.inf]*3,[np.inf]*3],dtype="<f8")
         free = _free_slabs(domain,solids,0.)
-        fit = _native().physika_liquid_fit
-        doubles = np.ctypeslib.ndpointer(dtype="<f8",flags="C_CONTIGUOUS")
-        integer = ctypes.c_int
-        fit.argtypes = [doubles,integer,np.ctypeslib.ndpointer(dtype="<i4",ndim=2,flags="C_CONTIGUOUS"),
-                        integer,ctypes.c_double,doubles,doubles,integer,doubles,integer,integer,
-                        ctypes.c_double,ctypes.POINTER(ctypes.c_double)]
-        fit.restype = ctypes.c_bool
+        fit = _kernels()["fit"]
         volume = ctypes.c_double()
         limit = int(np.ceil(4*np.linalg.norm(grid.shape)))
         if not fit(vertices,len(vertices),quads,len(quads),target,np.ascontiguousarray(domain),
@@ -199,12 +217,7 @@ def surface(points, voxel, smoothing=4, samples=3, bounds=None, solids=()):
     if not np.isfinite(weight).all() or (weight<=0).any():
         raise ValueError("Expected positive finite water weights.")
     labels = np.empty(len(points),"<i4")
-    fn = _native().physika_liquid_components
-    array = np.ctypeslib.ndpointer
-    fn.argtypes = [array(dtype="<f8",ndim=2,flags="C_CONTIGUOUS"),ctypes.c_int,ctypes.c_double,
-                   array(dtype="<f8",ndim=1,flags="C_CONTIGUOUS"),
-                   array(dtype="<i4",ndim=1,flags="C_CONTIGUOUS")]
-    fn.restype = ctypes.c_bool
+    fn = _kernels()["components"]
     pitch = float(np.float32(voxel))
     radii = .5*np.cbrt(.75*weight.astype(float))
     if not fn(xyz,len(points),pitch,radii,labels):
@@ -312,20 +325,12 @@ def _component(points, voxel, smoothing, samples, bounds, solids):
     density = np.zeros(shape, dtype=np.float32)
     index = np.ravel_multi_index(tuple(lo.T),shape)
     amount = np.ascontiguousarray(weight*(~micro)*scale**3,dtype="<f8")
-    deposit = _native().physika_liquid_density
-    array = np.ctypeslib.ndpointer
-    deposit.argtypes = [array(dtype="<f4",ndim=3,flags="C_CONTIGUOUS"),
-                        ctypes.c_int,ctypes.c_int,ctypes.c_int,
-                        array(dtype="<f8",ndim=2,flags="C_CONTIGUOUS"),
-                        array(dtype="<f8",ndim=1,flags="C_CONTIGUOUS"),ctypes.c_int]
-    deposit.restype = ctypes.c_bool
+    deposit = _kernels()["density"]
     if not deposit(density,*shape,np.ascontiguousarray(q),amount,len(q)):
         raise ValueError("Cannot rasterize liquid density.")
     # Smooth across a marker spacing before contouring the bulk.
     if smoothing:
-        smooth = _native().physika_liquid_smooth
-        smooth.argtypes = [np.ctypeslib.ndpointer(dtype="<f4", ndim=3, flags="C_CONTIGUOUS"),
-                           ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        smooth = _kernels()["smooth"]
         if not smooth(density, *shape, smoothing):
             raise ValueError("Cannot allocate liquid density filter")
     # The filtered bulk field erases isolated drops and one-marker rims.

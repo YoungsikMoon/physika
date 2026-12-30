@@ -120,7 +120,7 @@ inline bool through(const V3 *x, int a, int b, const Tri &t, Cut &c) {
   if (k == 0) // cut by that hair only: anywhere on it will do, and it pulls nowhere
     k = 1e-300, n = {};
   double s = std::clamp(-dot(n, o) / k, 0., 1.);
-  V3 q = cross(o, u);
+  V3 q = cross(u, o);
   double v = std::clamp(dot(f, q) / k, 0., 1.);
   double w = std::clamp(-dot(e, q) / k, 0., 1. - v);
   c = {{a, b, t[0], t[1], t[2]}, {1 - s, s, 1 - v - w, v, w}, p + u * s, u, n * (1 / k)};

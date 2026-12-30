@@ -4,9 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "physika"
-version = "0.4.2"
-description = "Bake rigid bodies in plain Python or Blender and export simulation takes"
-license = "(MIT OR Apache-2.0) AND GPL-3.0-or-later AND MIT AND Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause"
+version = "0.5.0"
+description = "Bake rigid bodies, cloth, soft bodies, hair, smoke, fire and liquids in Python and Blender"
+license = "(MIT OR Apache-2.0) AND GPL-3.0-or-later AND MIT AND Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause AND BSL-1.0"
+license-files = ["NOTICE"]
 requires-python = ">=3.10"
 readme = "README.md"
 dependencies = ["numpy>=1.23"]
@@ -23,6 +24,6 @@ Issues = "https://github.com/voyager-so/physika/issues"
 physika = "physika_cli:main"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["physika_cli/__init__.py", "physika_cli/bridge.py", "physika/__init__.py", "physika/scene.py", "physika/fabric.py", "physika/constraints.py", "physika/tearing.py", "physika/take.py", "physika/formats.py", "physika/gltf.py", "physika/vat.py", "physika/publish.py", "physika/flipbook.py", "physika/alembic/CMakeLists.txt", "physika/alembic/main.cpp", "physika/alembic/NOTICE"]
+only-include = ["physika_cli/__init__.py", "physika_cli/bridge.py", "physika/__init__.py", "physika/scene.py", "physika/fabric.py", "physika/deform.py", "physika/surface_fields.py", "physika/constraints.py", "physika/tearing.py", "physika/take.py", "physika/formats.py", "physika/gltf.py", "physika/vat.py", "physika/publish.py", "physika/flipbook.py", "physika/alembic/CMakeLists.txt", "physika/alembic/main.cpp", "physika/alembic/NOTICE"]
 
 [tool.hatch.build.hooks.custom]

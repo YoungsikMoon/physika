@@ -69,6 +69,8 @@ static void run(const char *name, const char *device, double down, int moved, in
 static void anew(void) { points = turns = 0; }
 int main(int n, char **word) {
   const char *all[] = {"cpu", strncmp(cloth_devices(), "cuda", 4) ? strncmp(cloth_devices(), "metal", 5) ? NULL : "metal" : "cuda"};
+  if (n > 1 && strcmp(word[1], "cpu") && (!all[1] || strcmp(word[1], all[1])))
+    return printf("SKIP no %s card here\n", word[1]), 77;
   for (int d = 0; d < 2; d++) {
     const char *device = all[d];
     if (!device || n > 1 && strcmp(word[1], device)) continue;

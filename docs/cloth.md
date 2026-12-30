@@ -131,8 +131,13 @@ in slow motion, at 60 fps nearly twice too fast. Ours falls as fast as things fa
 
 ### Distance
 
-Layers lie as close to each other and to a body as the fabric is thick, .3 mm for cotton. Blender's default
+Layers at rest leave about the thickness of the fabric between them, .3 mm for cotton. Blender's default
 leaves about 3.5 cm to the body. If your scene counts on that gap, turn on **Blender's Distances**.
+
+Under pressure the gap can shrink. In a stack of seven sheets set to 6 mm apart, we measured 5.95 mm
+near the centre. How much the sheets give depends on the load. For layers that start far enough apart,
+the solver resists compression more strongly as the gap closes and limits motion to keep roughly half
+the rest distance. Layers that start closer together can stay closer while they work their way apart.
 
 ### Pressure
 
@@ -143,9 +148,12 @@ in Blender. Finer Cloth doesn't change what it needs.
 
 ### Sewing
 
-Without a limit a stitch holds as much as a real seam. In Blender Max Sewing Force also slows the thread down, here
-it is only the pull at which the thread gives. With a small limit a seam that stays closed in Blender can fall open here: raise the
-limit or set it to 0, which is none.
+A stitch pulls the edges together and stretches under load. **Max Sewing Force** limits the pull while
+the stitch draws closed. If the edges stay apart, raise the limit or set it to 0 to remove that extra limit.
+
+Check the distance between pins, too. If you pin two 1 m panels 2.18 m apart, closing the seam takes
+about 9% stretch across the panels. A single pin at each corner can stretch the cloth much more just
+beside the pin. Give the panels more material or move the pins closer before increasing the sewing force.
 
 ### Where things start inside each other
 
@@ -164,7 +172,7 @@ it gives way, and comes back once the way is free.
 | --- | --- |
 | **Finer Cloth** | Cuts every edge in half, once for each step, with a Subdivision modifier that it puts in front of Cloth. The weight, wind, pressure and pins stay what they are |
 | **Compute while Playing** | Computes the cloth as the timeline plays, without a bake. Play from the first frame of the cache, with Playback set to Play Every Frame. After a change it goes on from there |
-| **Blender's Distances** | Keeps layers and bodies as far apart as the Distance sliders and the body's Thickness Outer say |
+| **Blender's Distances** | Uses the Distance sliders and the body's Thickness Outer for the [rest gap](#distance) |
 | **Tear Strength** | Lets the cloth [tear](tearing.md) along edges that are marked as sharp |
 
 The last three are in the **Physika** panel, which is closed at first.
@@ -175,13 +183,19 @@ While it reads the scene the timeline runs once and nothing can be changed. Then
 change in the scene now doesn't count for this bake. Save before a long bake: Blender makes no Auto Save while one runs. **Esc** stops. Undo stops it, too, and redo
 brings back what was done. A render started now waits for each frame until it is computed.
 
+Before the first save, keep space on the temporary drive for the current caches and up to one old bake per
+**Undo Step** for each object's cache slot. With four steps and two flags of 100 MB each, that can take 1 GB.
+Blender doesn't tell Physika which files Undo needs. With unlimited steps all the old bakes can stay until you
+open another file or quit.
+
 <img src="images/guide/cloth-go-on.webp" width="800" alt="Left, during a bake the panel shows Frame 45 of 120, Esc stops. Right, after stopping there are two buttons, Bake with Physika and Go On from Frame 30, and the line Stopped at frame 63 of 120">
 
 * **Stopped in the middle:** the frames so far stay and play, and the panel says **Stopped at frame … of …**. After them the cloth
   stands still. If a bake was there before that goes further, that one stays instead.
-* **Go on:** put the timeline on the last good frame and click **Go On from Frame …**. What lies before it stays to the bit. Rigid bodies in the scene [have to be baked](limits.md#rigid-bodies-can-stand-still-during-a-bake) for that. The rest is
-  computed with the settings and bodies as they are now. Only another cloth that would have to be computed along needs a new bake;
-  the panel then says **No Go On**. A bake that was started with another version of Physika can't go on either. Its frames stay.
+* **Go on:** put the timeline on the last good frame and click **Go On from Frame …**. What lies before it stays to the bit. The rest is
+  computed with the settings and bodies as they are now. If another cloth has to be computed along with it, the panel says **No Go On**.
+  A stopped cloth bake from 0.4.2 can continue in 0.5 with its original diagonals. If Physika can't read an older bake's saved state,
+  its frames still play. Bake from the start to change it.
 * **Change something first:** Blender's sliders look grey while there is a bake, but you can click into them and type. For our own, such as
   Finer Cloth, use **Delete Bake** under Cache. Go On is still there afterwards, as long as you haven't closed the file or
   changed the mesh.

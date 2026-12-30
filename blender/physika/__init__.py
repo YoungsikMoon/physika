@@ -113,11 +113,10 @@ def executable(binary=None):
 def shared_collections(scene, owner=None):
     local = {scene.collection, *scene.collection.children_recursive}
     shared = set()
-    for other in bpy.data.scenes:
-        if other != scene:
-            shared.update(other.collection.children_recursive)
 
     def external_user(user):
+        if isinstance(user, bpy.types.Scene):
+            return user != scene  # e.g. its rigid world can use a collection outside its tree
         if isinstance(user, bpy.types.NodeTree):
             return True
         if not isinstance(user, bpy.types.Object) or user == owner:
@@ -160,22 +159,9 @@ def _check_scene(scene):
 def inspect():
     """Describe saved declarations and current playback without running a solver."""
     scene = bpy.context.scene
-    outputs = _outputs(scene)
-    for obj in manta_import.playback(scene):
-        outputs.append(dict(kind="gas", name=getattr(obj.get("physika_domain"), "name", None), object=obj.name))
+    outputs = _bakes(scene)
     return dict(ok=True, intent=intent(), baked=baked(scene) or bool(outputs),
                 resumable=False, take=None, outputs=outputs, warnings=old_notes())
-
-
-def _outputs(scene):
-    return [
-            dict(kind="liquid", name=o["physika_liquid"], object=o.name)
-            for o in liquid_objects(scene) if o.get("physika_first")] + [dict(kind="cloth", name=o.name, object=o.name)
-            for o in sheets.baked(scene)] + [
-            dict(kind=o.get("physika_kind", "smoke"), name=o.get("physika_record"), object=o.name)
-            for o in dust.generated(scene)] + [
-            dict(kind="debris", name=name, object=o.name)
-            for o in chips.generated(scene) for name in json.loads(o.get("physika_records", "[]"))]
 
 
 @public("hair", "Pass a mesh whose hair has Hair Dynamics on, or a Curves object.")
@@ -252,6 +238,8 @@ class _Bake:
         self.wm = context.window_manager
         if not bpy.data.filepath:
             raise RuntimeError("Save the .blend file before baking")
+        if self.scene.get(impact.CACHE):
+            raise RuntimeError("Use Physika Clear to remove the previous impact playback before baking again.")
         engine = executable()
         # Budget the tile stream and VDBs together on the project drive.
         rows = intent()
@@ -268,7 +256,6 @@ class _Bake:
             # Fire can sample wooden pieces discovered during body export.
             surfaces = any(r["kind"] == "fire" for r in self.dust)
             self.launch(engine, "export", "flows" if surfaces else "gas")
-        impact.clear(self.scene)
         cache.clear_sync(self.scene)
         cache.restore_parents(self.scene)
         # Stationary liquid boxes are read from matrix_world before rigid
@@ -342,6 +329,18 @@ class _Bake:
             if self.error:
                 if self.error.startswith("ERROR {"):
                     detail = json.loads(self.error[6:])
+                    # Vulkan uses the same error code during the solve. The engine
+                    # publishes the manifest after admission, before solving any frame.
+                    if (detail["code"] == "gpu.driver" and detail.get("path") == "gpu.vulkan"
+                            and not (self.output / "manifest.json").exists()):
+                        detail.update(
+                            detail=detail["message"],
+                            message="The graphics driver couldn't start. Smoke, fire, dust and liquids can't bake. "
+                                    "No bake was applied to the scene.",
+                            fix="Update the graphics driver and restart the computer. On Windows server cards in "
+                                "compute-only (TCC) mode, Vulkan is unavailable. To bake only rigid bodies, use "
+                                "physika.remove(kind, name) to remove the smoke, fire, liquid and debris records listed "
+                                "by physika.intent(), then run physika.bake().")
                     # Stable piece and link IDs are independent of solver order.
                     target = detail.get("target")
                     if detail["code"] == "rigid.invalid" and target and target != "0":
@@ -433,7 +432,7 @@ class _Bake:
                                    fire=dict(records=sum(r["kind"] == "fire" for r in self.dust)), debris=dict(records=len(self.debris), count=sum(emitted)))
                     if self.liquids:
                         modules["liquid"] = dict(records=len(self.liquids))
-                    report = dict(ok=True, modules=modules, gas_skipped=skipped, outputs=_outputs(self.scene),
+                    report = dict(ok=True, modules=modules, gas_skipped=skipped, outputs=_bakes(self.scene),
                                   resumable=False, take=None, peak_bytes=summary.get("peak_bytes"),
                                   bodies=len(self.objects), frames=self.last - self.first + 1,
                                   breaks=breaks, warnings=self.warnings, timings=timings)
@@ -644,7 +643,7 @@ def _clear(context, sc, emitters, cloths, hair, gas, liquids, rigid=False):
         sheets.free(obj)
     for obj in hair:
         strands.free(obj)
-    sheets.restack()
+    sheets.restack(cloths)
     with dust.detached(gas_links), dust.detached(water):
         if rigid:
             _clear_rigid(context, sc, links, chip_links)
@@ -755,6 +754,10 @@ def _draw_fire_preview(layout, scene, domain=None):
     fire, burst = _fire_preview(scene, domain)
     if fire:
         layout.label(text="Fire · Preview", icon='INFO')
+        if scene.render.engine.startswith("BLENDER_EEVEE"):
+            # The volume grid is shared by the scene, including unrelated
+            # materials. Let the artist decide the memory/detail tradeoff.
+            layout.prop(scene.eevee, "volumetric_tile_size", text="Scene Volume Resolution")
     if burst:
         layout.label(text="Fireballs may split or fade early.", icon='ERROR')
 

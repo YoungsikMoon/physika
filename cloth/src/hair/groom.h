@@ -45,7 +45,7 @@ inline void rest(const D3 *x, const Q4<double> *q, const double *length, const d
     double ei = j > 1 ? .5 * (EI[j - 1] + EI[j]) : EI[j], gj = j > 1 ? .5 * (GJ[j - 1] + GJ[j]) : GJ[j];
     D3 k = curl(q[j - 1], q[j]), t = k * .5, m = back(frame(q[j - 1]), M);
     // J^T K (k - k0) / span = m
-    M3<double> JT = {{1 + t.x * t.x, t.x * t.y - t.z, t.y + t.x * t.z}, {t.z + t.x * t.y, 1 + t.y * t.y, t.y * t.z - t.x}, {t.x * t.z - t.y, t.x + t.y * t.z, 1 + t.z * t.z}};
+    M3<double> JT = flip(curlGradient(t));
     D3 a = JT.a, b = JT.b, c = JT.c;
     double det = dot(a, cross(b, c));
     D3 s = (cross(b, c) * m.x + cross(c, a) * m.y + cross(a, b) * m.z) * (1 / det);

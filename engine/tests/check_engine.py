@@ -1658,14 +1658,30 @@ def fracture_load_checks(engine):
     assert run([anchor, *chain, bond("Link0", "G", 1e6, z=-99.5)], frames=2, gravity=-10)[0] == 0
 
 
-def engine_checks(root):
+def engine_shapes(root):
     from rigid_cases import check as rigid_cases
     from mesh_contacts import check as mesh_contacts
     run = Engine(root)
-    for test in (rigid_cases, mesh_contacts, coincident_boxes, tilted_column, resting_hull, host_fields, publication_limits, changing_shapes,
-                 mesh_inertia, sidecars,
-                 motors_and_tracks, crossings, collision_shapes, invalid_inputs, timing, breaking,
+    for test in (rigid_cases, mesh_contacts, coincident_boxes, tilted_column, resting_hull,
+                 host_fields, publication_limits, changing_shapes, mesh_inertia):
+        test(run)
+
+
+def engine_emissions(root):
+    sidecars(Engine(root))
+
+
+def engine_constraints(root):
+    run = Engine(root)
+    for test in (motors_and_tracks, crossings, collision_shapes, invalid_inputs, timing, breaking,
                  structures, sleep, collision_filters, fracture_load_checks):
         test(run)
-    resume_benchmarks(root)
+
+
+ENGINE_GROUPS = (engine_shapes, engine_emissions, engine_constraints, resume_benchmarks)
+
+
+def engine_checks(root):
+    for group in ENGINE_GROUPS:
+        group(root)
     print("PASS engine validation, timing and constraints", flush=True)

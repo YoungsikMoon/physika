@@ -68,8 +68,10 @@ def coupon(root, make, output=None):
         static = Scene()
         make(static, "bind", points, FACES, [(2, 3)], strength=LOAD/WIDTH)
         bind = static.bake(root/"bind.vsim", frames=2)
+        assert "cloth_device" not in bind.manifest  # hard weld, even before it carries a load
         np.testing.assert_array_equal(bind.cloth_surface(0)[1], FACES)
     take, repeat = [scene.bake(root/f"{make.__name__}{i}.vsim", frames=len(targets)) for i in range(2)]
+    assert "cloth_device" not in take.manifest and "cloth_device" not in repeat.manifest
     events = take.constraint_events(40)
     print(make.__name__, events)
     assert len(events) == 2 and all(e["cause"] == "force" for e in events)

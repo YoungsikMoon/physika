@@ -74,7 +74,7 @@ class Material:
 
 
 def vector(value, n=3):
-    a = np.asarray(value, dtype=float)
+    a = np.array(value, dtype=float)
     if a.shape != (n,) or not np.isfinite(a).all():
         raise ValueError(f"Expected {n} finite coordinates")
     return a
@@ -241,12 +241,11 @@ class Scene:
             spec["export"] = 'take.export("water.abc") or take.export("water.usdc") with the usd extra.'
         if module == "cloth":
             spec["blender_mass"] = (
-                "Blender Cloth Mass is kg per vertex. Subdividing without reducing Mass makes cloth heavier "
-                "in both solvers. Set Mass = density (kg/m²) × rest area (m²) / vertex count. "
-                "A typical flag uses 0.1–0.2 kg/m²."
-            )
+                "Vertex Mass helps select the fabric together with tension, shear and bending. "
+                "Keep the preset when remeshing. Cotton uses 0.3 in Blender and has a measured "
+                "density of 0.081 kg/m². In Python use material='cotton' or set density in an SI profile.")
             spec.update(output="Take with world positions and velocities, USD, Alembic and VAT.",
-                        targets="One triangle mesh per sheet. Bake separately with only static colliders.",
+                        targets="One triangle mesh per sheet. Use scene.collider for moving obstacles.",
                         export='take.export("flag.vat") writes mesh.glb, EXRs and vat.json. '
                                'Use a VAT shader for animation in Godot. Direct GLB tracks are rigid only.',
                         example='scene.cloth(mesh, material="cotton", pins=[0, 1], wind=(5, 0, 0))')
@@ -255,7 +254,7 @@ class Scene:
             from .fabric import OPTIONS
             spec["parameters"].update(deepcopy(OPTIONS))
             spec["parameters"]["pressure"]["description"] = (
-                "Constant normal load in Pa. Volume feedback is available through Blender Cloth import.")
+                "Constant normal load in Pa. Add scene.rest_volume for volume feedback on a closed shell.")
             for preset in spec["presets"].values():
                 preset["pins"] = []
         return spec
@@ -284,6 +283,7 @@ class Scene:
         self.bodies, self.joints, self.records = [], [], []
         self._cloth = {}
         self._winds = {}
+        self._colliders = {}
         self._links = []
         self._volumes = {}
         self._shapes = {}
@@ -411,7 +411,7 @@ class Scene:
 
     @public("mesh", "Pass local XYZ vertices and zero-based triangle indices.")
     def mesh(self, name, vertices, triangles, *, convex=True, **kw):
-        p, t = np.asarray(vertices, float), np.asarray(triangles)
+        p, t = np.array(vertices, float), np.array(triangles)
         if (
             p.ndim != 2
             or p.shape[1] != 3
@@ -677,20 +677,41 @@ class Scene:
         point(self, (mesh, 0))
         self._volumes[mesh] = channel(volume, "volume", positive=True), number(pressure_scale, "pressure_scale", True)
 
-    @public("cloth", "Use outward boundary faces, positive tetrahedra and SI material values.")
-    def volumetric(self, mesh, tetrahedra, *, pins=(), young=30000, poisson=.45,
-                   density=1000, thickness=.001, friction=0, steps=24):
-        """Fill a boundary mesh using tetrahedra indexed into its vertex array."""
+    @public("cloth", "Use a static mesh and world positions for all its vertices.")
+    def collider(self, mesh, positions):
+        """Prescribe a collision mesh's world coordinates by frame or function of seconds."""
+        from .constraints import channel
+        if mesh not in self.bodies or not mesh.static:
+            raise ValueError("Choose a collider with static=True for prescribed motion.")
+        self._colliders[mesh] = channel(positions, "collider", shape=mesh.vertices.shape)
+
+    @public("cloth", "Use outward boundary faces and SI material values.")
+    def volumetric(self, mesh, tetrahedra=None, *, pins=(), young=30000, poisson=.45,
+                   density=1000, thickness=.001, friction=0, steps=24, pin_targets=None,
+                   pin_springs=None, damping=0, air_drag=0, self_friction=None, cell_size=0):
+        """Fill a solid skin with cells in metres (zero sizes them automatically).
+        Optional indexed tetrahedra must describe the same boundary."""
         from .constraints import number
-        cells = np.asarray(tetrahedra)
-        if (mesh not in self.bodies or cells.ndim != 2 or cells.shape[1] != 4
-                or cells.dtype.kind not in "iu" or not 0 < len(cells) <= 1000000
-                or cells.min() < 0 or cells.max() >= len(mesh.vertices)
-                or not -1 < poisson < .5 or type(steps) is not int or not 1 <= steps <= 512):
-            raise ValueError("Use four in-range indices per tet, -1 < Poisson ratio < .5 and 1–512 steps")
-        data = dict(element="solid", cells=cells.tolist(), young=number(young, "young", True),
-                    poisson=float(poisson), density=number(density, "density", True), steps=steps)
-        row = self.cloth(mesh, pins=pins, friction=friction, thickness=number(thickness, "thickness", True))
+        if (mesh not in self.bodies or not -1 < poisson < .5
+                or type(steps) is not int or not 1 <= steps <= 512):
+            raise ValueError("Use a scene mesh, -1 < Poisson ratio < .5 and 1–512 steps")
+        data = dict(element="solid", young=number(young, "young", True),
+                    poisson=float(poisson), density=number(density, "density", True), steps=steps,
+                    viscosity=number(damping, "damping"))
+        if width := number(cell_size, "cell_size"):
+            data["cell_size"] = width
+        if tetrahedra is not None:
+            from .deform import boundary
+            data["cells"] = boundary(mesh, tetrahedra)
+        options = {}
+        if self_friction is not None:
+            options["self_friction"] = self_friction
+        if pin_targets is not None:
+            options["pin_targets"] = pin_targets
+        if pin_springs is not None:
+            options["pin_springs"] = pin_springs
+        row = self.cloth(mesh, pins=pins, friction=friction, thickness=number(thickness, "thickness", True),
+                         air_drag=air_drag, **options)
         self._cloth[row["name"]].update(data)
         return dict(row, **data)
 
@@ -746,6 +767,19 @@ class Scene:
                 overrides["wind_" + axis] = float(value)
         from .fabric import controls
         options = controls(len(mesh.vertices), indices, overrides)
+        if isinstance(material, dict):
+            from .physika_fabrics import FABRICS
+            from .constraints import number
+            if set(material) != set(FABRICS["cotton"]):
+                raise ValueError("Supply every SI property shown by help('cloth')['presets']['cotton']['profile'].")
+            options.update(profile={k: number(v, k, k not in ("friction", "bend_warp", "bend_weft", "shear"))
+                                    for k, v in material.items()}, material="custom")
+            material = None
+        if material == "sail":
+            options["material"] = material
+            material = None
+        if material == "rubber_sheet":
+            material = "rubber"
         row = self._declare("cloth", mesh, name, material, overrides)
         self._cloth[row["name"]] = options
         if drive:
@@ -807,20 +841,20 @@ class Scene:
             raise ValueError("Use at least two frames")
         emitters = {o for o in self.bodies if o.get("physika_impact")}
         for j in self.joints:
-            if j.kind == "FIXED" and math.isfinite(j.settings[0]):
+            if j.kind == "FIXED" and (math.isfinite(j.settings[0]) or j.break_torque is not None and math.isfinite(j.break_torque)):
                 emitters.update(j.ends)
 
         def target_keys(objects):
             return {item.key for o in objects for item in (o, o.parent) if item}
 
         kinds = {row["kind"] for row in self.records}
-        if (self._links or self._volumes or self._shapes) and "cloth" not in kinds:
-            raise ValueError("Restore the cloth declarations for authored constraints")
+        if (self._links or self._volumes or self._shapes or self._colliders) and "cloth" not in kinds:
+            raise ValueError("Restore the cloth declarations for authored constraints or scene.collider")
         if "cloth" in kinds:
             from .fabric import bake
-            if kinds != {"cloth"} or checkpoint_every is not None or emitters:
-                raise ValueError("Bake cloth separately without fracture or checkpoints")
-            return bake(self, path, frames)
+            if kinds != {"cloth"} or emitters:
+                raise ValueError("Bake cloth separately without fracture")
+            return bake(self, path, frames, threads, checkpoint_every)
         sources = self._sources()
         if sources:
             if not sources <= {o.key for o in self.bodies} or any(
@@ -890,5 +924,8 @@ class Scene:
         for i, o in enumerate(bodies):
             writer.emit(o, i)
         for i, j in enumerate(joints):
-            writer.joint(j, i, j.kind, *j.ends, j.anchor, j.settings, j.get("physika_bond_area", 0.))
+            # Select material failure per bond, even when a different joint
+            # requires the optional torque column (explicit infinity included).
+            kind = "GLUE" if j.kind == "FIXED" and j.break_torque is None else j.kind
+            writer.joint(j, i, kind, *j.ends, j.anchor, j.settings, j.get("physika_bond_area", 0.))
         writer.write(source, None)

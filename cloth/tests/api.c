@@ -2,7 +2,9 @@
  * The interface as a C program sees it: a sheet held at two corners falls, is stopped,
  * saved, changed on the way and goes on; nonsense comes back as words. */
 #include "../include/physika_cloth.h"
+#include <locale.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +20,26 @@ static double apart(const double *a, const double *b) {
   for (int i = 0; i < 3 * P; i++) m = fmax(m, fabs(a[i] - b[i]));
   return m;
 }
+
+static void cell_size(void) {
+  const double cube[] = {0,0,0, 0,0,1, 0,1,0, 0,1,1, 1,0,0, 1,0,1, 1,1,0, 1,1,1};
+  const int faces[] = {0,1,3, 0,3,2, 4,6,7, 4,7,5, 0,4,5, 0,5,1, 2,3,7, 2,7,6, 0,2,6, 0,6,4, 1,5,7, 1,7,3};
+  const int material[12] = {0};
+  const cloth_solid jelly = {.density = 1000, .young = 10000, .thickness = .001, .size = .003};
+  const cloth_scene scene = {.size = sizeof scene, .points = 8, .triangles = 12, .rest = cube,
+                             .triangle = faces, .solids = 1, .solid = &jelly, .solid_of = material};
+  const cloth_options options = {.size = sizeof options, .device = "cpu", .threads = 1};
+  setlocale(LC_NUMERIC, "");
+  cloth_solver *solver = cloth_new(&scene, &options);
+  check(!solver && strstr(cloth_error(), "Cell Size 0.003 m exceeds the grid budget."),
+        "refuse a manual grid with a decimal point in Cell Size");
+  if (solver)
+    cloth_free(solver);
+  setlocale(LC_NUMERIC, "C");
+}
+
 int main(void) {
+  cell_size();
   for (int i = 0; i <= N; i++)
     for (int j = 0; j <= N; j++) {
       double *p = rest + 3 * (i * (N + 1) + j);
@@ -54,6 +75,15 @@ int main(void) {
   check(cloth_load(b, state, size) == CLOTH_OK && cloth_step(b, &m, &r) == CLOTH_OK, "loaded into another");
   cloth_read(b, y, NULL);
   check(apart(x, y) == 0, "goes on bit for bit");
+  /* No contacts here. Layout 8 ended before the two empty friction lists. */
+  int64_t layout, old = INT64_C(0x68746f6c63000008);
+  memcpy(&layout, state, sizeof layout);
+  check(cloth_load(b, state, size - 16) != CLOTH_OK, "a truncated current save is refused");
+  memcpy(state, &old, sizeof old);
+  check(cloth_load(b, state, size - 16) == CLOTH_OK && cloth_step(b, &m, &r) == CLOTH_OK, "resume a 0.4.2 save");
+  cloth_read(b, y, NULL);
+  check(apart(x, y) == 0, "an old save continues without friction history");
+  memcpy(state, &layout, sizeof layout);
   cloth_free(b);
   /* let go of one corner and make it stiffer */
   hold[N] = 0, f.bend_warp = f.bend_weft = 4e-5;
@@ -246,6 +276,30 @@ int main(void) {
     cloth_read(b, end8, NULL), cloth_free(b), f.drag = 1;
     printf("     %.4g and %.4g mm above bodies of 2 and 40 mm\n", 1e3 * end8[2], 1e3 * end8[14]);
     check(end8[2] < .0013 && end8[2] > .0008 && end8[14] < .0205 && end8[14] > .017, "each body has its own thickness");
+  }
+  /* A separate strut snaps on the third of four steps. Rebuilding without
+     it must not release the friction holding a sheet on the floor. */
+  {
+    double start[] = {0,0,.001, .02,0,.001, 0,.02,.001, 1,0,1, 1,0,2}, goal[15], speed[2][15];
+    double floor[] = {-.04,-.04,0, .12,-.04,0, -.04,.12,0}, grip[] = {.4,.4,.4};
+    double pins[] = {0,0,0,-1,-1}, k = 100, strength;
+    int face[] = {0,1,2}, bar[] = {3,4};
+    cloth_fabric mat = f;
+    mat.thickness = .001;
+    cloth_scene sheet = {.size = sizeof sheet, .points = 5, .triangles = 1, .fabrics = 1, .rest = start, .triangle = face,
+                         .fabric = &mat, .hold = pins, .body = floor, .body_points = 3, .body_triangles = 1, .body_triangle = face,
+                         .body_thickness = .001, .body_friction = grip, .struts = 1, .strut = bar, .strut_pull = &k, .strut_break = &strength};
+    cloth_options four = {.size = sizeof four, .device = "cpu", .steps = 4};
+    memcpy(goal, start, sizeof start), goal[14] = 3;
+    cloth_motion slide = {.size = sizeof slide, .seconds = 4. / 384, .gravity = {2,0,-9.81}, .target = goal};
+    for (int i = 0; i < 2; i++) {
+      strength = i ? 70 : 200;
+      cloth_solver *q = cloth_new(&sheet, &four);
+      if (!q || cloth_step(q, &slide, &r) != CLOTH_OK) { puts(cloth_error()); return 1; }
+      check(r.parted == i && r.steps == 4 && !r.unsolved, "only the weaker strut broke");
+      cloth_read(q, NULL, speed[i]), cloth_free(q);
+    }
+    check(!memcmp(speed[0], speed[1], 9 * sizeof(double)), "an unrelated break preserves friction");
   }
   /* glue and struts: a square hangs by a spring at each corner, or by a strut, of a known limit */
   {

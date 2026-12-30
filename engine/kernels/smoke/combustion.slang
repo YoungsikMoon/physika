@@ -73,10 +73,11 @@ float combust(Params c,uint i,float4 q,float4 dv,float ready) {
     float div=0, activity=0, added=0;
     float before=expansionRate[i];
     if(c.flameLow>0) {
-        // Blender's reaction curve prescribes heat directly. Its carrier
-        // is incompressible and retains heat and smoke until dissolution.
-        // Blender runs processBurn (including its density clamp) only
-        // in fuel domains. Noise scales smoke-only inlets above one.
+        // Imported fuel burns as in Mantaflow's fire plugin, source/plugin/fire.cpp,
+        // Copyright 2016 Sebastian Barschkis, Nils Thuerey, Apache License 2.0
+        // (see engine/NOTICE), rewritten and changed. The reaction prescribes heat
+        // directly. The carrier is incompressible and keeps heat and smoke until
+        // they dissolve. Only domains with fuel limit the density to one.
         // A direct mesh record can supply fuel without a reaction grid.
         if(c.premixed>0 || q.y>0) {
             float charge=q.y/c.premix;

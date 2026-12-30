@@ -39,7 +39,7 @@ struct WIDE(8) Part { int t; float w; };                  // a touch of a point 
 struct WIDE(16) Pace { float h, inert, eps, enough, before, size; }; // of a step: seconds, 1 / seconds^2, share of the frame, and seconds of the step before
 // Where a launch of the crew has left off, in the middle of a frame: between two rounds of iterations. All else lies on the card.
 struct Kept { int off, at, size, held, lost, again, pairs, near_, touches, both, slot, its, span, round; float ahead, believed, next; };
-struct WIDE(16) Told { int looks, pairs, rounds, touches, its, unfinished, wholes, cut, crowded, error; int parts, halved; float left, jump, worst; Kept kept; }; // how a frame went. jump: how much more was left in a step that gave up than it had believed
+struct WIDE(16) Told { int looks, pairs, rounds, touches, its, unfinished, wholes, cut, crowded, error; int parts, halved, failed; float left, jump, worst; Kept kept; }; // how a frame went. jump: how much more was left in a step that gave up than it had believed
 // Metal, where the host runs ahead of the card, see apple.inc. How the iterations stand; asked: 1, the plots are to say whether that is the end, 2: it was.
 // halt: the host had guessed wrong, nothing goes on. And what it is told each time that it reads: the counters, whether the iterations are over, how many in this round.
 struct WIDE(16) Loop { float sum[2][3], scale, next, go, left, lost, believed; int slot, its, asked, round, halt; };
@@ -60,6 +60,8 @@ struct WIDE(16) Seen { int count[13]; float left, believed; int its, over, turns
 #define EASE_WIDE ((EASE_MOST - EASE_LEAST) / 2)
 #define SOFT 4096.f // cellF is counted in shares of the stiffness
 #define MANY 4096 // cubes, for which one thread each is better than eight
+// A bag sewn from open panels. In rim[] its stitches come first, then its triangles, then the sides between the rims.
+struct Closure { int bag, first, faces, sides, end; };
 struct Device {
   // cloth, once
   PTR(int4, sheet) PTR(float4, bb) PTR(float4, stuff) // of a triangle: weights of the first two corners in warp and weft; own warp and weft, area, shear
@@ -80,13 +82,15 @@ struct Device {
   PTR(float4, kin) PTR(float, rubs) // of a point: air drag, 1/s, friction on bodies (of a body: of itself there), fabric (without a table: friction on cloth), what goes through it. Friction of two fabrics, if the scene has a table of it, below 0: they go through each other
   PTR(char, open) PTR(float2, away) // what goes through each triangle of the cloth, then through each edge. How far each point stays from bodies, and how much of half their thickness on top of it
   PTR(int2, tieV) PTR(float4, tieK) PTR(float2, tieT) PTR(int, knot) // springs between two points or to the goal: stiffness pulled and pushed, most force, length. Seams: seconds to close, length then, and whether they have; others: damping, 0
+  PTR(int, limited) PTR(double3, bounds) PTR(int, broken) // index among springs, range of length, first failed trial
   PTR(int3, face) PTR(int, fs) PTR(int, fc) PTR(int2, edge) PTR(float, edgeArea)
   PTR(int4, node) PTR(int, up) PTR(float4, lo) PTR(float4, hi) PTR(int, met) PTR(int, leaf) // node: skip, item, right, kind
   // points, every frame
   PTR(double3, old) PTR(double3, end) PTR(double3, slide) PTR(float, full)
   // state
   PTR(double3, x) PTR(double3, x0) PTR(double3, goal) PTR(double3, was) PTR(double3, origin) PTR(float3, v) PTR(float, soft)
-  PTR(float3, thrust) PTR(float3, field)
+  PTR(float3, thrust) PTR(float3, field) PTR(float3, stream)
+  PTR(int, carried) // fastest support touching each settling piece, positive float bits
   PTR(int, flock) PTR(float, share) PTR(u64, herd) // which piece it is of if the rest shape of that has jumped, else -1, and what share of its mass it has
   // a step
   PTR(float3, yr) PTR(float4, d0) PTR(float4, d) PTR(float4, ad) PTR(float4, alone) PTR(float4, toward) PTR(float4, ownA) PTR(float2, ownB) PTR(float, heft) PTR(int4, packs) PTR(float4, tf) PTR(float4, res) PTR(float4, tk0) PTR(float4, tk1) PTR(float4, ap) PTR(float3, plain)
@@ -108,10 +112,11 @@ struct Device {
   PTR(float3, breeze0) PTR(float3, breeze1)
   PTR(float4, lure) PTR(int, astray) // while cloth comes out of something: where each point is pulled, from `centre`, and how hard; 1: passes others of that kind, 2: passes bodies, then 14 bits: which solid it is of, 14: which one it is in and passes, and 1: passes bodies that have that, too
   PTR(int, bagOf) PTR(int, bagAt) PTR(float4, bag) PTR(float4, swell) PTR(u64, volume) PTR(u64, lean) // a bag: sign, room at rest if it holds its air, pressure, and that outside, by a unit of volume of its own
+  PTR(Closure, closure) PTR(int, rim)
   PTR(int4, hem) PTR(int, hemFrom) PTR(int, hemAt) // sides of sewn bags, between the rims: three points and the bag; by point which of them and which corner. They only hold what is in the bag
   PTR(int, plot) PTR(int, ps) PTR(int, pl) PTR(float4, smooth) PTR(float4, spill) // plots, pieces of cloth some centimetres wide: of a point, their points, and what is left undone all over one
   PTR(int, count) // pairs, touches, bad, changed, out of the room, overflow
-  int n, c, tris, faces, clothFaces, edges, clothEdges, nodes, leaves, curved, treeAt[4], treeEnd[4], hashSize, maxPairs, maxTouch, maxIn, filled, plots, kinds, ties, ghosts, strict, apart, fields, cells, hangs, worn, stuckSize, exact; // exact: see Scene; worn: points before the first corner of a cube, c if there is none. filled: there won't be more room for pairs and touches
+  int n, c, tris, faces, clothFaces, edges, clothEdges, nodes, leaves, curved, treeAt[4], treeEnd[4], hashSize, maxPairs, maxTouch, maxIn, filled, plots, kinds, ties, ghosts, strict, apart, fields, cells, hangs, worn, stuckSize, remembered, exact; // exact: see Scene; worn: points before the first corner of a cube, c if there is none. filled: there won't be more room for pairs and touches
   float widest; // the furthest that a cloth stays from bodies
   float ajar; // least reach between the sides of a tear, share of the whole. 0: no tears
   float centre[3];
@@ -119,14 +124,14 @@ struct Device {
   int flocks; // so many pieces whose rest shape has jumped
   int newly; // cloth or a body has just begun, and what they push away gets no speed from it
   float gust[3], rho;
-  int lured, breezes; // is anything pulled, is there that or air
-  int homes[8], homesCount, wnodes, bags, hems;
+  int lured, breezes, streams; // pulling, air or both, spatial wind
+  int homes[8], homesCount, wnodes, bags, hems, closures;
   PTR(Told, told) PTR(int, meeting) PTR(Pace, now)
 #ifdef ASKED
   PTR(int, asked) // by line of kernels.cu how often something there was no number, and after 3000 by list how often somebody read outside of it
 #endif
   PTR(int, rung) PTR(int, awake) PTR(int, taken) PTR(int, needy) PTR(Loop, loop) PTR(Seen, seen) // Metal: nodes of the trees by their height; what of the body is not held in this step, so many are in count[12]; where stick put each touch; pairs that go far enough to meet
-  int longest, finest, easy, last, chunk, slack; float losing, brisk, strong; // brisk: how fast the scene moves what it holds. strong: J/kg, what cloth is pulled with when it slips freely. slack: some held cloth gives way.
+  int limits, longest, finest, easy, last, chunk, slack; float losing, brisk, strong; // brisk: how fast the scene moves what it holds. strong: J/kg, what cloth is pulled with when it slips freely. slack: some held cloth gives way.
   // steps in 1024ths of the frame, iterations until one is halved, until it may double, and until the finest gives up
 };
 #undef PTR
@@ -134,4 +139,9 @@ struct Device {
 WITHIN Pace paceFor(int size, float before, float frame, float slip, float weight) {
   float h = frame * size / FRAME;
   return {h, 1 / (h * h), slip * h, weight / (h * h), before > 0 ? before : h, float(size) / FRAME};
+}
+// Within a row all contacts start at the same point. Exact duplicates (a repeated face)
+// are interchangeable, but still need distinct slots in the row.
+template <class T> WITHIN bool sooner(T a, float ka, int i, T b, float kb, int j) {
+  return a.y != b.y ? a.y < b.y : a.z != b.z ? a.z < b.z : a.w != b.w ? a.w < b.w : ka != kb ? ka < kb : i < j;
 }

@@ -70,17 +70,32 @@ template <class T> HAIR_FN Q4<T> turn(V3<T> t) { return unit(Q4<T>{t.x * (T{} + 
 template <class T> HAIR_FN V3<T> along(Q4<T> q) { // the third axis of a frame: where its segment points
   return {(q.x * q.z + q.w * q.y) * (T{} + 2), (q.y * q.z - q.w * q.x) * (T{} + 2), T{} + 1 - (q.x * q.x + q.y * q.y) * (T{} + 2)};
 }
+// R d - d directly from the turn. Subtracting two rounded directions
+// can give even a stationary free strand an impulse.
+template <class T> HAIR_FN V3<T> swung(Q4<T> rotation, V3<T> d) {
+  V3<T> v = {rotation.x, rotation.y, rotation.z};
+  return cross(v, cross(v, d) + d * rotation.w) * (T{} + 2);
+}
 template <class T> HAIR_FN M3<T> frame(Q4<T> q) { // rows of the matrix from the frame into the world
   T two = T{} + 2, one = T{} + 1;
   return {{one - two * (q.y * q.y + q.z * q.z), two * (q.x * q.y - q.w * q.z), two * (q.x * q.z + q.w * q.y)},
           {two * (q.x * q.y + q.w * q.z), one - two * (q.x * q.x + q.z * q.z), two * (q.y * q.z - q.w * q.x)},
           {two * (q.x * q.z - q.w * q.y), two * (q.y * q.z + q.w * q.x), one - two * (q.x * q.x + q.y * q.y)}};
 }
-// Curvature of a joint times its length: 2 tan(half the turn) about its axis, seen from either frame.
+// Scaled modified Rodrigues parameters. The small-angle limit is the turn
+// itself. Unlike 2 tan(angle/2), this stays finite in a fold against a wall.
 template <class T> HAIR_FN V3<T> curl(Q4<T> a, Q4<T> b) {
   Q4<T> r = conj(a) * b;
-  T s = (T{} + 2) / pick(r.w < 0, least(r.w, T{} - 1e-3f), most(r.w, T{} + 1e-3f));
+  T s = (T{} + 4) / pick(r.w < 0, r.w - (T{} + 1), r.w + (T{} + 1));
   return {r.x * s, r.y * s, r.z * s};
+}
+
+// Derivative of curl for a small relative rotation in the first frame, t = curl/2.
+template <class T> HAIR_FN M3<T> curlGradient(V3<T> t) {
+  T f = T{} + 1 - dot(t, t) * .25f, half = T{} + .5f;
+  return {{f + half * t.x * t.x, t.z + half * t.x * t.y, half * t.x * t.z - t.y},
+          {half * t.x * t.y - t.z, f + half * t.y * t.y, t.x + half * t.y * t.z},
+          {t.y + half * t.x * t.z, half * t.y * t.z - t.x, f + half * t.z * t.z}};
 }
 
 // Rows of a hair, i = 0 at the root: element c of row i at p[(i * C + c) * stride].
@@ -106,6 +121,7 @@ enum { WORK = 43 }; // numbers a row that a sweep keeps between tip and root, th
 
 // All that a sweep reads and writes. Row i holds point i and the segment that ends there; row 0 the root and the frame of the skin.
 template <class T> struct Strand {
+  int rootCondition = 0;
   int rows;          // of the longest hair in the bundle
   T count;           // rows of each hair, as a number
   Rows<T> length;    // of the segment, m
@@ -113,16 +129,25 @@ template <class T> struct Strand {
   Rows<T> bend;      // 2 a row: EI and GJ of the segment, N m2
   Rows<T> rest;      // 3 a row: curl at rest of the joint after row i
   Rows<T> x, q, pull; // 3, 4 and 3: place, frame, force in the segment
-  Rows<T> target;    // 3: where the point would go if nothing held it
+  Rows<T> target;    // 3: inertial target, relative to the iterate for a free rod
   Rows<T> force;     // 3: of all that the hair meets, at x
   Rows<T> firm;      // 6: how much that grows against a move
   Rows<T> was;       // 3: curl of the joint a step ago
   Rows<T> work;      // WORK
+  // Each thread has its own Strand. Keep the updated tip between rounds:
+  // on Metal reloading x outside the descending loop can give the first value.
+  mutable V3<T> tip{};
+  HAIR_FN V3<T> tipAt(int last, T part) const {
+#ifdef __METAL_VERSION__
+    if (part > T{}) return tip;
+#endif
+    return x.v3(last);
+  }
 };
 
 // One round of Newton: the forces at x are given, the hair goes to where they balance to first order. Returns the largest move.
 // h: seconds of the step. loss: seconds, viscosity over stiffness. part: how much of its step the hair took in the last round, 0 before the first.
-template <class T> HAIR_FN T sweep(HERE const Strand<T> &s, T h, T loss, HERE T &part) {
+template <class T> HAIR_FN T sweep(HERE const Strand<T> &s, T h, T loss, HERE T &part, T active = T{} + 1) {
   const T one = T{} + 1, none = T{}, half = T{} + .5f;
   const T per = one / (h * h), slow = loss / h;
   // From the tip to the root. The 6 x 6 block of segment j: [S B; B^T -Y], its inverse [P Q; Q^T -N].
@@ -136,19 +161,24 @@ template <class T> HAIR_FN T sweep(HERE const Strand<T> &s, T h, T loss, HERE T 
     T there = pick(s.count > T{} + (float)last, one, none);
     S3<T> A = same(s.mass.one(last) * per) + s.firm.s3(last);
     Wnext = inverse(A * there + same(one - there)) * there;
-    move = Wnext * ((s.target.v3(last) - s.x.v3(last)) * (s.mass.one(last) * per) + s.force.v3(last));
+    V3<T> gap = s.target.v3(last);
+    if (s.rootCondition != 1) gap = gap - s.tipAt(last, part);
+    move = Wnext * (gap * (s.mass.one(last) * per) + s.force.v3(last));
   }
   T alive = none; // whether segment j + 1 is there
-  for (int j = last; j > 0; j--) {
+  const int first = s.rootCondition == 3 ? 2 : 1;
+  for (int j = last; j >= first; j--) {
     T here = pick(s.count > T{} + (float)j, one, none), before = pick(s.count > T{} + (float)(j - 1), one, none); // segment j; point j - 1, the tip may be there without the segment
     // Point j - 1; the root goes where the skin goes.
     S3<T> W = same(none);
     V3<T> r = {none, none, none};
-    if (j > 1) {
+    if (j > first || s.rootCondition == 1) {
       T m = s.mass.one(j - 1) * per;
       S3<T> A = same(m) + s.firm.s3(j - 1);
       W = inverse(A * before + same(one - before)) * before;
-      r = W * ((s.target.v3(j - 1) - s.x.v3(j - 1)) * m + s.force.v3(j - 1));
+      V3<T> gap = s.target.v3(j - 1);
+      if (s.rootCondition != 1) gap = gap - s.x.v3(j - 1);
+      r = W * (gap * m + s.force.v3(j - 1));
     }
     // Joint j - 1 between the frames of j - 1 and j. The first one is clamped in the skin, half a segment away.
     Q4<T> qa = s.q.q4(j - 1), qb = s.q.q4(j);
@@ -157,45 +187,59 @@ template <class T> HAIR_FN T sweep(HERE const Strand<T> &s, T h, T loss, HERE T 
     T ea = j > 1 ? s.bend.at(j - 1, 2, 0) : s.bend.at(j, 2, 0), eb = s.bend.at(j, 2, 0);
     T ga = j > 1 ? s.bend.at(j - 1, 2, 1) : s.bend.at(j, 2, 1), gb = s.bend.at(j, 2, 1);
     T EI = (ea + eb) * half / span * here, GJ = (ga + gb) * half / span * here;
-    V3<T> k = curl(qa, qb), k0 = s.rest.v3(j - 1), k1 = s.was.v3(j - 1), t = k * half;
+    V3<T> k = j == 1 && s.rootCondition != 0 ? V3<T>{none, none, none} : curl(qa, qb), k0 = s.rest.v3(j - 1), k1 = s.was.v3(j - 1), t = k * half;
     V3<T> m = (k - k0) + (k - k1) * slow;
     m = {m.x * EI, m.y * EI, m.z * GJ};
-    m = m + cross(t, m) + t * dot(t, m); // J^T m
-    // J = 1 - [t] + t t^T, in the world. H = R J^T K J R^T
-    M3<T> J = {{one + t.x * t.x, t.z + t.x * t.y, t.x * t.z - t.y}, {t.x * t.y - t.z, one + t.y * t.y, t.x + t.y * t.z}, {t.y + t.x * t.z, t.y * t.z - t.x, one + t.z * t.z}};
-    M3<T> R = frame(qa), JT = flip(J);
+    M3<T> R = frame(qa), JT = flip(curlGradient(t));
+    m = JT * m;
     T firmer = one + slow;
     S3<T> K = {EI * firmer, none, none, EI * firmer, none, GJ * firmer};
-    // To second order a turn u changes k by J u (1 + t.u / 2): that adds (t m^T + m t^T) / 2. Without it a joint bent by a right angle is taken
-    // for half as stiff as it is, and the rounds jump to and fro for ever. Of its two parts the one that holds is kept.
+    // The change in J contributes (t m^T + m t^T) / 4 and an isotropic term.
+    // Keep the positive part of the former so the stiffness stays definite.
     T tl = root(dot(t, t) + 1e-30f), ml = root(dot(m, m) + 1e-37f);
-    S3<T> H = around(R, around(JT, K) + outer(t * ml + m * tl, here * .25f / (tl * ml)));
+    S3<T> H = around(R, around(JT, K) + outer(t * ml + m * tl, here * .125f / (tl * ml)));
     V3<T> M = R * m;
     // The block.
-    V3<T> e = along(qb) * lb;
     T tight = most(dot(s.pull.v3(j), along(qb)), none) * lb; // a pulled segment resists turning
     V3<T> d = along(qb);
-    S3<T> Y = H + Hhere + (same(one) - outer(d, one)) * tight;
+    if (j == 1 && s.rootCondition != 0) {
+      // No external moment at a hinge. Fix only the arbitrary axial spin
+      // of the first frame, which does not change the segment direction.
+      H = outer(d, GJ), M = {none, none, none};
+    }
+    S3<T> Y = H + Hhere;
     S3<T> S = W + Wnext;
-    M3<T> B = {{none, e.z, -e.y}, {-e.z, none, e.x}, {e.y, -e.x, none}}; // minus [e]
     V3<T> bT = move - r, bF = M - Mhere;
     // What the segments further out do to it.
     S3<T> Wo = Wnext * alive, Ho = Hhere;
     M3<T> WQ = Wo * Q;
     M3<T> Ws = {{Wo.xx, Wo.xy, Wo.xz}, {Wo.xy, Wo.yy, Wo.yz}, {Wo.xz, Wo.yz, Wo.zz}}, Hs = {{Ho.xx, Ho.xy, Ho.xz}, {Ho.xy, Ho.yy, Ho.yz}, {Ho.xz, Ho.yz, Ho.zz}};
     S = S - around(Ws, P);
-    B = B + WQ * Ho;
     Y = Y - around(Hs, N);
     bT = bT + Wo * yT;
     bF = bF - Ho * yF;
     S = S * here + same(one - here);
     Y = Y * here + same(one - here);
-    // Its inverse.
+    // Put the angular block in the segment frame. Translation and tension
+    // resist bending, never axial spin. On long segments the former can
+    // exceed twist stiffness by 10^8, losing the latter in world axes.
+    M3<T> axes = flip(frame(qb)), tail = WQ * Ho;
+    M3<T> B = flip(M3<T>{tail * axes.a - axes.b * lb, tail * axes.b + axes.a * lb, tail * axes.c});
+    Y = around(axes, Y);
+    Y.xx = Y.xx + tight, Y.yy = Y.yy + tight;
     S3<T> Si = inverse(S);
     M3<T> SB = Si * B;
-    N = inverse(Y + even(flip(B), SB));
+    // The reciprocal determinant can overflow for fine fibres even
+    // when the inverse fits. Scale small angular blocks by an exact
+    // power of two (96 extra exponent bits in the determinant).
+    S3<T> angular = Y + even(flip(B), SB);
+    T scale = pick(angular.xx + angular.yy + angular.zz < one, one * 0x1p32f, one);
+    N = inverse(angular * scale) * scale;
     Q = SB * N;
     P = Si - even(Q, flip(SB));
+    // Return the inverse blocks to the common frame for the next joint.
+    N = around(flip(axes), N);
+    Q = {back(axes, Q.a), back(axes, Q.b), back(axes, Q.c)};
     yT = (P * bT + Q * bF) * here;
     yF = (back(Q, bT) - N * bF) * here;
     s.work.s3(j, P, WORK, 0), s.work.s3(j, N, WORK, 6), s.work.v3(j, Q.a, WORK, 12), s.work.v3(j, Q.b, WORK, 15), s.work.v3(j, Q.c, WORK, 18);
@@ -208,13 +252,16 @@ template <class T> HAIR_FN T sweep(HERE const Strand<T> &s, T h, T loss, HERE T 
   V3<T> uT = {none, none, none}, uF = uT;
   S3<T> Wo = same(none), Ho = same(none);
   T far = none, all = none, turned = none, change = none;
-  for (int j = 1; j <= last; j++) {
+  for (int j = first; j <= last; j++) {
     S3<T> P = s.work.s3(j, WORK, 0), N = s.work.s3(j, WORK, 6);
     M3<T> Q = {s.work.v3(j, WORK, 12), s.work.v3(j, WORK, 15), s.work.v3(j, WORK, 18)};
     T here = s.work.at(j, WORK, 39);
     V3<T> a = Wo * uT, b = Ho * uF; // the row above, O = [-W 0; 0 H]
     V3<T> T_ = s.work.v3(j, WORK, 21) + (P * a - Q * b) * here, F = s.work.v3(j, WORK, 24) + (back(Q, a) + N * b) * here;
-    s.pull.v3(j, T_);
+    // A completed lane keeps its last accepted state while longer
+    // solves in the same bundle still use the scratch rows.
+    V3<T> old = s.pull.v3(j);
+    s.pull.v3(j, {pick(active > none, T_.x, old.x), pick(active > none, T_.y, old.y), pick(active > none, T_.z, old.z)});
     // No segment turns by more than a radian in a round.
     T big = root(dot(F, F) + 1e-30f);
     V3<T> f = F * least(one, one / big), f0 = s.work.v3(j, WORK, 40), d = f - f0;
@@ -225,17 +272,39 @@ template <class T> HAIR_FN T sweep(HERE const Strand<T> &s, T h, T loss, HERE T 
   // The stiffness leaves out how turns of neighbours work on each other: a hair that is bent and twisted far would jump to and fro for ever.
   // How the step changed since the last round says how much of it to take (Aitken).
   part = pick(part > none, least(one, most(part * turned / (change + 1e-30f), T{} + .1f)), one);
-  V3<T> x = s.x.v3(0);
-  for (int j = 1; j <= last; j++) {
+  V3<T> x = s.x.v3(first - 1), delta = {none, none, none};
+  if (s.rootCondition == 1) {
+    // Recover the eliminated root displacement from the first tension.
+    delta = (move + Wnext * s.pull.v3(1)) * part;
+    // A converged free guide also keeps its root motion and inertial residual.
+    delta = {pick(active > none, delta.x, none), pick(active > none, delta.y, none), pick(active > none, delta.z, none)};
+    s.target.v3(0, s.target.v3(0) - delta);
+    far = all = dot(delta, delta);
+    x = x + delta;
+    s.x.v3(0, x);
+  }
+  for (int j = first; j <= last; j++) {
     T here = s.work.at(j, WORK, 39);
-    Q4<T> q = unit(turn(s.work.v3(j, WORK, 40) * part) * s.q.q4(j));
+    Q4<T> old = s.q.q4(j), rotation = turn(s.work.v3(j, WORK, 40) * part), q = unit(rotation * old);
+    q = {pick(active > none, q.x, old.x), pick(active > none, q.y, old.y), pick(active > none, q.z, old.z), pick(active > none, q.w, old.w)};
     s.q.q4(j, q);
     x = x + along(q) * s.length.one(j);
     V3<T> gone = x - s.x.v3(j);
+    if (s.rootCondition == 1) {
+      // Carry the translation through the length constraint before adding
+      // it to world positions. It may be smaller than one ulp at the tip.
+      delta = delta + swung(rotation, along(old)) * s.length.one(j);
+      delta = {pick(active > none, delta.x, none), pick(active > none, delta.y, none), pick(active > none, delta.z, none)};
+      s.target.v3(j, s.target.v3(j) - delta);
+      gone = delta;
+    }
     T way = dot(gone, gone) * here;
     far = most(far, way), all = all + way;
     s.x.v3(j, x);
   }
+#ifdef __METAL_VERSION__
+  s.tip = x;
+#endif
   return pick(all < 1e30f, root(far), T{} + 1e15f); // the larger of two numbers forgets one that is none, their sum doesn't
 }
 

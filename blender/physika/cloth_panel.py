@@ -26,6 +26,7 @@ class PhysikaBake(bpy.types.PropertyGroup):
     against: bpy.props.StringProperty(options={'HIDDEN'}) # the bakes of others that it met as they were
     inexact: bpy.props.StringProperty(options={'HIDDEN'}) # from which frame to which, how far it is pulled there, how many, see cloth.doubted
     caught: bpy.props.StringProperty(options={'HIDDEN'}) # what went through something from the first frame to the last, in words
+    loose: bpy.props.StringProperty(options={'HIDDEN'}) # thin connections missed by the grid
     goes_on: bpy.props.StringProperty(options={'HIDDEN'}) # if it was stopped: how many objects, the frame, the metres in a unit
     kept: bpy.props.StringProperty(options={'HIDDEN'}) # what it can go on from, see cloth.Take.packed
     wish: bpy.props.StringProperty(options={'HIDDEN'}) # name and number that the user has given the cache while it waits, see cloth.wishes
@@ -64,12 +65,14 @@ class PhysikaCloth(bpy.types.PropertyGroup):
                     "It changes nothing in the cloth and can take longer than the bake itself")
 
 
-def told(frames, seconds, device, why, crossed=None, doubts=None, still=(), stay=()):
+def told(frames, seconds, device, why, crossed=None, doubts=None, still=(), stay=(), caught=None, loose=()):
     counted = "" if crossed is None else f", {crossed or 'none'} with crossings"
     return f"{frames} {'frame' if frames == 1 else 'frames'} in {seconds:.1f} s" + (f" on {device}" if device else "") + counted + (f". {why[0].upper()}{why[1:]}" if why else "") + (
         f". {' and '.join(stay)} kept the earlier bake and did not feel this one" if stay else "") + (
         f". {cloth.inexact(doubts).partition('. ')[0]}{'' if still else '. The panel says where to look'}" if doubts else "") + (
-        f". {cloth.stuck(still)}: move them apart there" if still else "")
+        f". {cloth.stuck(still)}: move them apart there" if still else "") + (
+        f". {cloth.loose_grid(loose)}" if loose else "") + (
+        f". Hair caught in {len(caught)} {'frame' if len(caught) == 1 else 'frames'}. Check frame {max(caught, key=lambda f: caught[f][0])} for clipping" if caught else "")
 
 
 def can(operator):
@@ -103,7 +106,7 @@ class Baking:
         except (ValueError, RuntimeError, OSError) as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-        self.report({'WARNING' if got['why'] or got['doubts'] or got.get('still') or got.get('stay') else 'INFO'}, told(got['frames'], got['seconds'], got['device'], got['why'], got.get('crossed'), got['doubts'], got.get('still', ()), got.get('stay', ())))
+        self.report({'WARNING' if got['why'] or got['doubts'] or got.get('still') or got.get('stay') or got.get('loose') else 'INFO'}, told(got['frames'], got['seconds'], got['device'], got['why'], got.get('crossed'), got['doubts'], got.get('still', ()), got.get('stay', ()), got.get('caught'), got.get('loose')))
         return {'FINISHED'}
 
     def invoke(self, context, event):
@@ -185,7 +188,7 @@ class Baking:
             self.report({'WARNING'}, f"{say}{cloth.STILL}. Delete it first to keep a part of a new one")
         elif take:
             device, why = take.device()
-            self.report({'WARNING' if why or take.doubts() or take.still or self.job.stay else 'INFO'}, say + told(take.done - take.first + 1, take.seconds, device, why, take.crossed, take.doubts(), take.still, self.job.stay))
+            self.report({'WARNING' if why or take.doubts() or take.still or self.job.stay or take.loose else 'INFO'}, say + told(take.done - take.first + 1, take.seconds, device, why, take.crossed, take.doubts(), take.still, self.job.stay, take.caught, take.loose))
         return self.end(context, {'FINISHED'} if self.job.new else {'CANCELLED'})
 
     def cancel(self, context):
@@ -427,6 +430,7 @@ def _redo(*_):
 
 @persistent
 def _undone(*_):
+    cloth.prune()
     cloth.maybe.update(cloth.MARKS)
     cloth.all_sprung() if bpy.app.background else cloth.sprung_soon()
 

@@ -12,10 +12,13 @@
 namespace cloth {
 struct Parting {
   const Scene &full;                    // as the caller has it
-  std::vector<double> seam, hold, strut; // N/m, N and N that each can take. None or 0: everything
+  std::vector<double> seam, hold, strut, crush; // N/m, N and N that each can take. None or 0: everything
+  std::vector<char> lip;                // coincident welds active at an earlier key
   std::vector<char> gone;               // edges of tears, then seams, holds and struts that may break
   std::vector<int> frail;               // of each strut which of those it is, -1: none
   std::vector<int> of, one;             // the solver's number of a point of the caller, and the first of the other way
+  struct Spring { int point; double share; };
+  std::vector<Spring> springs; // contributions to the target of a shared point
   std::vector<int> face;                // the solver's number of a triangle of the caller
   std::vector<int> rank;                // `of` of a state that was loaded: its points keep their places. None: see nearby()
   std::vector<int> thread, bar;         // seams and struts of the solver: which they are of the caller's
@@ -53,7 +56,7 @@ struct Parting {
     int may = 0;
     frail.assign(full.struts.size(), -1);
     for (size_t i = 0; i < strut.size(); i++)
-      if (strut[i] > 0)
+      if (strut[i] > 0 || (!crush.empty() && crush[i] > 0))
         frail[i] = may++;
     gone.assign(edge.size() + full.seams.size() + full.cloth + may, 0);
   }
@@ -62,40 +65,76 @@ struct Parting {
   char &barred(int i) { return gone[edge.size() + full.seams.size() + full.cloth + frail[i]]; }
   bool any() const { return !edge.empty() || !seam.empty() || !hold.empty() || !strut.empty(); }
 
-  // The scene for the solver, and the numbers.
-  Scene scene() {
-    const int c = full.cloth;
-    std::vector<int> root(c);
-    std::iota(root.begin(), root.end(), 0);
-    auto find = [&](int i) {
+  bool canOpen(int i) const {
+    return !seam.empty() && seam[edge[i].seam[0]] > 0 && seam[edge[i].seam[1]] > 0;
+  }
+
+  // Both the card budget and the solver count a welded or sewn point once.
+  struct Joined {
+    std::vector<int> root;
+    int find(int i) {
       while (root[i] != i)
         i = root[i] = root[root[i]];
       return i;
-    };
+    }
+    int count() const {
+      int n = 0;
+      for (int i = 0; i < int(root.size()); i++)
+        n += root[i] == i;
+      return n;
+    }
+  };
+  void join(Joined &points, bool all) const {
+    for (size_t i = 0; i < edge.size(); i++)
+      if (auto &e = edge[i]; all || !gone[i])
+        for (auto [a, b] : {std::pair{e.a[0], e.a[1]}, std::pair{e.b[0], e.b[1]}})
+          a = points.find(a), b = points.find(b), points.root[std::max(a, b)] = std::min(a, b);
+  }
+  Joined joined() const {
+    Joined points;
+    points.root.resize(full.cloth);
+    std::iota(points.root.begin(), points.root.end(), 0);
     for (int i = 0; i < int(full.weld.size()); i++)
-      root[find(i)] = find(full.weld[i]);
-    auto join = [&](bool all) {
-      for (size_t i = 0; i < edge.size(); i++)
-        if (auto &e = edge[i]; all || !gone[i])
-          for (auto [a, b] : {std::pair{e.a[0], e.a[1]}, std::pair{e.b[0], e.b[1]}})
-            a = find(a), b = find(b), root[std::max(a, b)] = std::min(a, b);
-    };
-    join(false);
+      points.root[points.find(i)] = points.find(full.weld[i]);
+    join(points, false);
+    return points;
+  }
+
+  // The scene for the solver, and the numbers.
+  Scene scene() {
+    const int c = full.cloth;
+    auto points = joined();
     of.assign(c, -1), one.clear();
     for (int i = 0; i < c; i++)
-      if (find(i) == i)
+      if (points.find(i) == i)
         one.push_back(i);
     // What lies side by side in the cloth lies side by side in memory: a mesh that was cut finer has its new points at the end.
     nearby(one);
     for (int k = 0; k < int(one.size()); k++)
       of[one[k]] = k;
     for (int i = 0; i < c; i++)
-      of[i] = of[find(i)];
-    join(true);
+      of[i] = of[points.find(i)];
+    join(points, true);
     std::vector<int> twin;
-    if (!edge.empty())
-      for (int i : one)
-        twin.push_back(find(i));
+    // Even after release, elastic seam lips may start the replay exactly
+    // together. Distinguish them from hard cuts which start slightly ajar.
+    std::vector<int> elastic;
+    for (size_t i = 0; i < full.struts.size(); i++) {
+      auto &k = full.struts[i];
+      if (((k.pull > 0 && k.length == 0) || (!lip.empty() && lip[i])) && norm(full.rest[k.a] - full.rest[k.b]) < 1e-7) {
+        points.root[points.find(k.a)] = points.find(k.b);
+        elastic.push_back(k.a);
+      }
+    }
+    if (!edge.empty() || !elastic.empty()) {
+      std::vector<char> closed(c);
+      for (int i : elastic)
+        closed[points.find(i)] = 1;
+      for (int i : one) {
+        int j = points.find(i);
+        twin.push_back(closed[j] ? ~j : j);
+      }
+    }
     if (!full.pinned.empty())
       for (int i = 0; i < c; i++) // who is held says where to
         if (full.pinned[i] && !full.pinned[one[of[i]]])
@@ -109,17 +148,30 @@ struct Parting {
       for (size_t i = 0; i < to.size(); i++)
         to[i] = from[i < one.size() ? one[i] : i - one.size() + c];
     };
-    pick(s.rest, full.rest), pick(s.start, full.start), pick(s.pinned, full.pinned), pick(s.tie, full.tie);
-    pick(s.mass, full.mass), pick(s.drag, full.drag), pick(s.calm, full.calm);
+    pick(s.rest, full.rest), pick(s.start, full.start), pick(s.pinned, full.pinned);
+    pick(s.mass, full.mass), pick(s.drag, full.drag);
     if (!s.mass.empty()) { // points that are one weigh as much as all of them
       std::fill(s.mass.begin(), s.mass.end(), 0);
       for (int i = 0; i < c; i++)
         s.mass[of[i]] += full.mass[i];
     }
-    for (int i = 0; i < c; i++)
-      if (!full.tie.empty())
-        if (double k = held(i) ? 0 : full.tie[i]; one[of[i]] == i)
-          s.tie[of[i]] = k;
+    // Springs in parallel pull towards the stiffness-weighted mean of their targets.
+    springs.clear();
+    if (!s.calm.empty())
+      s.calm.assign(one.size(), 0);
+    if (!s.tie.empty()) {
+      s.tie.assign(one.size(), 0);
+      for (int i = 0; i < c; i++)
+        if (int k = of[i]; full.tie[i] > 0 && !held(i) && (s.pinned.empty() || !s.pinned[k])) {
+          s.tie[k] += full.tie[i];
+          if (!s.calm.empty())
+            s.calm[k] += full.calm[i];
+          if (one[k] != i)
+            springs.push_back({i, 0});
+        }
+      for (auto &q : springs)
+        q.share = full.tie[q.point] / s.tie[of[q.point]];
+    }
     for (auto &t : s.sheet)
       for (int &k : t)
         k = of[k];
@@ -135,7 +187,7 @@ struct Parting {
       for (size_t k = 0; k < had.size(); k++)
         all[k] = had[order[k]];
     };
-    sorted(s.sheet), sorted(s.grain), sorted(s.shrink), sorted(s.times), sorted(s.fabric), sorted(s.blown), sorted(s.ghost);
+    sorted(s.sheet), sorted(s.massArea), sorted(s.grain), sorted(s.shrink), sorted(s.times), sorted(s.fabric), sorted(s.blown), sorted(s.ghost);
     for (auto &t : s.body)
       for (int &k : t)
         k += s.cloth - c;
@@ -158,6 +210,11 @@ struct Parting {
       auto k = full.struts[i];
       if (frail[i] >= 0 && barred(i) || of[k.a] == of[k.b])
         continue;
+      if (frail[i] >= 0) {
+        double lo = !crush.empty() && crush[i] > 0 && k.push > 0 ? k.length - crush[i] / k.push : 0;
+        double hi = strut[i] > 0 && k.pull > 0 ? k.length + strut[i] / k.pull : 1e300;
+        s.limits.push_back({int(s.struts.size()), lo, hi});
+      }
       k.a = of[k.a], k.b = of[k.b], s.struts.push_back(k), bar.push_back(i);
     }
     return s;
@@ -198,7 +255,7 @@ struct Parting {
       std::vector<int> id;
       std::vector<std::array<int, 2>> side;
       for (int i = 0; i < int(edge.size()); i++)
-        if (!gone[i] && seam[edge[i].seam[0]] > 0 && seam[edge[i].seam[1]] > 0)
+        if (!gone[i] && canOpen(i))
           id.push_back(i), side.push_back({face[edge[i].side[0][0]], edge[i].side[0][1]}), side.push_back({face[edge[i].side[1][0]], edge[i].side[1][1]});
       auto load = q.across(side);
       std::vector<double> share(id.size());
@@ -261,16 +318,9 @@ struct Parting {
         much(load[i], seam[thread[i]], sewn(thread[i]));
     }
     if (!hold.empty() && !full.tie.empty())
-      for (size_t i = 0; i < one.size(); i++)
-        if (auto &g = held(one[i]); !g)
-          much(full.tie[one[i]] * norm(q.position()[i] - goal[one[i]]), hold[one[i]], g);
-    if (!strut.empty())
-      for (int i : bar) {
-        if (frail[i] < 0)
-          continue;
-        auto &k = full.struts[i];
-        much(k.pull * (norm(q.position()[of[k.a]] - q.position()[of[k.b]]) - k.length), strut[i], barred(i));
-      }
+      for (int i = 0; i < full.cloth; i++)
+        if (auto &g = held(i); !g)
+          much(full.tie[i] * norm(q.position()[of[i]] - goal[i]), hold[i], g);
     return some;
   }
 
@@ -279,6 +329,14 @@ struct Parting {
     std::vector<V3> y(full.cloth);
     for (int i = 0; i < full.cloth; i++)
       y[i] = x[of[i]];
+    return y;
+  }
+  std::vector<V3> targets(const std::vector<V3> &x) const {
+    auto y = pick(x);
+    for (auto [i, share] : springs) {
+      int k = of[i];
+      y[k] += (x[i] - x[one[k]]) * share;
+    }
     return y;
   }
   std::vector<V3> pick(const std::vector<V3> &x) const {

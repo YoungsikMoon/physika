@@ -49,9 +49,9 @@ from mathutils import Matrix
 from mathutils.bvhtree import BVHTree
 import numpy as np
 
-from . import cloth_fields, supported
+from . import cloth_fields, diagonals, supported
 from .cloth_springs import internal_springs
-from .dynamics import frame_position, go_to
+from .dynamics import frame_position, go_to, sample_frame
 from .export import animated, before_modifier, own_cache
 
 BREAK = 'physika_tear_strength' # attribute of an edge that is sharp or sewn, N/m. The others are those of Soft Body
@@ -61,9 +61,8 @@ EVERY = 10              # frames between saved states
 FLAT = .03 # height of a triangle over its longest side, below which it is made anew, see mended()
 NEAR = 3e-4 # m, as thick as cotton: two points that are further apart, or a tenth of the other sides there, are never made one
 
-# Mass, tension, shear, bending and tension damping of Blender's presets, and of ours in presets/cloth.
-PRESETS = {'cotton': (.3, 15, 15, .5, 5), 'denim': (1, 40, 40, 10, 25), 'leather': (.4, 80, 80, 150, 25),
-           'rubber': (3, 15, 15, 25, 25), 'silk': (.15, 5, 5, .05, 0), 'jersey': (.45, 14, 10, .1, 5)}
+from .physika_fabrics import PRESETS, SLIDER as SLIDER, grain as warp_direction, stretch, from_controls, effective_area, contact, chamber, resized as jumped
+from .physika_fabrics import carry_grain, settling, material_area
 
 
 def dress(obj, material, pins):
@@ -86,7 +85,6 @@ def dress(obj, material, pins):
 
 # Sliders at zero: a hanging sheet gets about as long as Blender's, whose springs still hold a little there.
 LEAST = dict(tension=.01, shear=.01, bending=.0001)
-FINER = .08 # kg a point, Vertex Mass of cotton (.3) after the mesh has been cut finer once, into four times the points
 
 
 class Refused(ValueError):
@@ -150,7 +148,7 @@ def missing():
 
 
 def chosen():
-    """What does all of a bake, cloth, solids and hair alike: the first card that the library can use. Without one, see missing(), the processor."""
+    """Cloth and solids use the first available card. Without one, see missing(), the processor."""
     return next(iter(library().devices))
 
 
@@ -221,6 +219,13 @@ MOVE = 'If a modifier such as Build does that, move it behind the simulation.'
 def switched(obj):
     """Whether keyframes or a driver turn this object's Collision on and off."""
     return animated(obj, lambda path: path == 'collision.use' or path.startswith('modifiers[') and path.endswith('.settings.use'))
+
+
+def switches_bodies(mod):
+    if mod.type != 'CLOTH':
+        return False
+    switch = mod.collision_settings.path_from_id('use_collision')
+    return animated(mod.id_data, lambda path: path == switch)
 
 
 def collider(obj):
@@ -444,6 +449,20 @@ def cuts_of(obj):
     return [m for m in obj.modifiers if m.type == 'TRIANGULATE' and m.name.split('.')[0] == CUT]
 
 
+def generated_cut(obj, m):
+    """Only cuts still where and as Physika placed them belong to the bake."""
+    mod = computed(obj)
+    if not mod or not m.show_render or not m.show_viewport or m.keep_custom_normals:
+        return False
+    prefix = m.path_from_id() + '.'
+    if animated(obj, lambda path: path.startswith(prefix)):
+        return False
+    i = obj.modifiers.find(m.name)
+    methods = m.quad_method, m.ngon_method, m.min_vertices
+    return (i == 0 and methods == ('SHORTEST_DIAGONAL', 'BEAUTY', 5) or
+            i == obj.modifiers.find(mod.name) + 1 and methods == ('FIXED', 'CLIP', 4))
+
+
 def cut_at(obj, at, **how):
     """Such a modifier at this place, if Blender allows one there."""
     m = obj.modifiers.new(CUT, 'TRIANGULATE')
@@ -469,7 +488,7 @@ def as_computed(obj, mod, folded=None):
         ours = cuts_of(obj)
     at = obj.modifiers.find(mod.name)
     # What is taken away is ours only where and as we put it. Changed or moved by hand, or a copy further down, it's the user's, and we add none then.
-    after = [m for m in ours if obj.modifiers.find(m.name) == at + 1 and (m.quad_method, m.ngon_method, m.min_vertices) == ('FIXED', 'CLIP', 4)]
+    after = [m for m in ours if obj.modifiers.find(m.name) > at]
     whole = any(m.type == 'SOFT_BODY' for m in list(obj.modifiers)[:at + 1])
     if not whole and not others and any(k.loop_total > 4 for k in obj.data.polygons) and not obj.data.shape_keys and not any(obj.modifiers.find(m.name) < at for m in ours):
         cut_at(obj, 0, min_vertices=5)
@@ -486,24 +505,39 @@ def outlived(obj):
 
 def restack(objs=None):
     """After Delete Bake, or once there is a Subdivision Surface, the modifiers are again those that the user made."""
+    # A timer from a previous bake can fire during live playback. Its
+    # cache isn't baked, but the reader still uses these exact loops.
+    held = set()
+    if playing:
+        for group in lives:
+            for o in group.objs:
+                with contextlib.suppress(ReferenceError):
+                    held.add(o.data)
+    if objs is not None:
+        objs = list(objs)
+    if not job:
+        diagonals.restore(bpy.data.meshes if objs is None else (o.data for o in objs if o.type == 'MESH'), held)
     for obj in bpy.data.objects if objs is None else objs:
+        if held and obj.data in held:
+            continue
         if outlived(obj):
             uncut(obj)
-        elif not job and cuts_of(obj) and obj.is_editable:
+        elif not job and cuts_of(obj) and obj.is_editable and computed(obj):
             as_computed(obj, computed(obj))
 
 
 def restack_soon(objs):
     """The same for these from Blender's next turn on. In the middle of an update, or of a panel, somebody further up may be going
     through the modifiers, Blender itself or a script, and would read one that is gone. Without a window there are no such turns."""
-    if any(map(cuts_of, objs)) and not bpy.app.timers.is_registered(restack):
+    if not bpy.app.timers.is_registered(restack) and any(cuts_of(o) or (not job and diagonals.rotated(o) and not diagonals.cached(o)) for o in objs):
         bpy.app.timers.register(restack)
 
 
 def uncut(obj, those=None):
     if obj.is_editable:
         for m in cuts_of(obj) if those is None else those:
-            obj.modifiers.remove(m)
+            if generated_cut(obj, m):
+                obj.modifiers.remove(m)
 
 
 def drawn_as(some):
@@ -787,25 +821,7 @@ def spread(x, sheet, closed):
     same. A cloth of one weight has theirs: the middle half of its area, by how much of it there is to a point, says what that is. Of
     an even sheet it is the area. closed: pairs of points that are one."""
     sheet = pieces(len(x), np.column_stack([closed, closed[:, 1]]))[sheet]
-    a, b = x[sheet[:, [1, 2, 0]]] - x[sheet], x[sheet[:, [2, 0, 1]]] - x[sheet]
-    double = np.linalg.norm(np.cross(a, b), axis=2)
-    area = double[:, 0] / 2
-    if not area.any():
-        return area.sum()
-    point, at = np.unique(sheet, return_inverse=True)
-    at = at.reshape(-1, 3)
-    has = np.bincount(at.ravel(), np.repeat(area / 3, 3))
-    turn = np.bincount(at.ravel(), np.arctan2(double, np.einsum('ijk,ijk->ij', a, b)).ravel())
-    sides = np.sort(np.vstack([at[:, [0, 1]], at[:, [1, 2]], at[:, [2, 0]]]), 1).astype('i8')
-    sides, times = np.unique(sides[:, 0] * len(point) + sides[:, 1], return_counts=True)
-    rim = np.unique(np.divmod(sides[times == 1], len(point)))
-    whole = has.copy()
-    whole[rim] *= 2 * math.pi / np.maximum(turn[rim], .5) # what a point at the rim would have further in; the tip of a sliver, or of a face without area, has no say
-    each = whole[at].mean(1)
-    order = np.argsort(each)
-    upto = np.cumsum(area[order]) / area.sum()
-    share = np.diff(np.clip(upto, .25, .75), prepend=.25)
-    return len(point) * (each[order] * share).sum() / share.sum() * area.sum() / whole.sum()
+    return effective_area(x, sheet)
 
 
 def bare(n, sheet):
@@ -846,34 +862,10 @@ def holds(x, sheet, threads):
     return room, all(whole[k] in full for k in left)
 
 
-SLIDER = dict(density=0, warp=1, weft=1, shear=2, bend_warp=3, bend_weft=3) # which one a property of the fabric goes with
-
-
-@functools.cache
-def _known():
-    """The fabrics that are measured: the logarithms of their presets' sliders, and what a slider's value stands for in each."""
-    from .physika_fabrics import FABRICS
-    names = [*PRESETS, 'cotton'] # the last is a new Cloth modifier: cotton, but a third of its Shear
-    at = np.log(np.array([*(v[:4] for v in PRESETS.values()), (.3, 15, 5, .5)], 'f4').astype('f8'))
-    preset = dict(zip(PRESETS, at))
-    return names, at, {key: np.array([math.log(FABRICS[k][key]) - preset[k][SLIDER[key]] if key in SLIDER else FABRICS[k][key] for k in names]) for key in FABRICS['cotton']}
-
-
 def _mixed(s):
-    """The nearest preset's name, and the fabric that these sliders stand for, of whatever weight. At a preset it is the measured one, in
-    between something of all, the more the nearer, so that a slider never jumps."""
     if s.mass <= 0:
         raise Refused('Vertex Mass has to be above zero.')
-    names, at, of = _known()
-    now = np.log([s.mass, *(max(getattr(s, k + '_stiffness'), low) for k, low in LEAST.items())])
-    # A mass below all presets doesn't look for the lightest fabric: down to FINER it becomes the one of cotton, whose weight it gets.
-    like, light, cotton = now.copy(), at[:, 0].min(), at[names.index('cotton'), 0]
-    if now[0] < light:
-        like[0] = min(cotton, light + (cotton - light) * (light - now[0]) / (light - math.log(FINER)))
-    far = np.abs(at - like).sum(1)
-    share = 1 / np.maximum(far, 1e-12) ** 2
-    share /= share.sum()
-    return names[far.argmin()], {k: math.exp(v @ share + now[SLIDER[k]]) if k in SLIDER else float(v @ share) for k, v in of.items()}
+    return from_controls(s.mass, s.tension_stiffness, s.shear_stiffness, s.bending_stiffness)
 
 
 def lightest():
@@ -901,7 +893,7 @@ def heeds(a, b):
     """Whether cloth or solid a collides with object b, if that has a Collision modifier."""
     mod = computed(a)
     yes, only = PARTS[mod.type].meets(mod)
-    return mod.show_viewport and yes and (not only or b in set(only.all_objects))
+    return mod.show_viewport and (yes or switches_bodies(mod)) and (not only or b in set(only.all_objects))
 
 
 def together(context, obj, all_=False, live=False):
@@ -973,7 +965,7 @@ class Read:
                 self.parts.append(PARTS[mod.type](self, obj, mod, enabled))
             self.first, self.last = alike(self.parts, 'cache frames', lambda p: (p.first, p.last))
             solid = alike(self.parts, 'bodies to collide with', lambda p: p.solid)
-            if len(objs) > 1 and (one := next((o for o in objs if switched(o)), None)):
+            if len(objs) > 1 and (one := next((o for o in objs if switched(o) or switches_bodies(computed(o))), None)):
                 raise Refused(f"{one.name}'s Collision is switched by keyframes. That works for bodies, not between cloths. Clear them.")
             self.on, self.number = None, 0 # bodies that are met now, and since which frame it is these
             self.bodies = [(o, self.met(o), by) for o, by in solid]
@@ -1080,9 +1072,15 @@ class Read:
         with bpy.context.temp_override(scene=self.scene, view_layer=layer):
             return bpy.context.evaluated_depsgraph_get()
 
+    previous_frame = None
+
+    def seek(self, frame):
+        sample_frame(self.scene, frame, self.previous_frame)
+        self.previous_frame = frame
+
     def frame(self, frame):
         """The library's scene and the motion up to this frame. The same scene object as before if it hasn't changed."""
-        go_to(self.scene, frame)
+        self.seek(frame)
         return self.look(frame)
 
     def look(self, frame):
@@ -1104,7 +1102,8 @@ class Read:
         sheets, solid = ([(x, k[2]) for x, k in some] for some in (sheets, solid))
         about = [o.evaluated_get(graph).collision for o, _, _ in self.bodies]
         there = [extends(x, t, self.metres) for x, t in solid]
-        on, was = tuple(c.use and k for c, k in zip(about, there)), solid if self.on is None else [
+        enabled = alike(self.parts, 'Object Collisions', lambda p: p.meets(p.sheet.evaluated_get(graph).modifiers[-1])[0]) if solid else False
+        on, was = tuple(enabled and c.use and k for c, k in zip(about, there)), solid if self.on is None else [
             a if k else b for a, b, k in zip(self.solid, solid, self.there)] # what had no size grows from where it is now
         self.there = there
         if on != self.on or any(other):
@@ -1123,6 +1122,10 @@ class Read:
             for i, p in enumerate(self.parts):
                 if getattr(p, 'same', None) is not None: # what was made anew hangs on the groups as well
                     self.meshes_of[i] += hashlib.sha1(p.same.tobytes() + p.triangle.tobytes()).hexdigest()
+                # The saved points include the corners inside each solid.
+                # Automatic sizing has no extra input beyond the mesh.
+                if (solids := got[i][0].get('solid')) and (cell := solids[0]['size']):
+                    self.meshes_of[i] += f'/{cell}'
             if self.expected and self.meshes_of != self.expected:
                 raise OtherMesh(f"{self.parts[0].obj.name} has other groups now. Play from frame {self.first}")
         new = [q for q, _ in got], (felt, [p.obj.collision and p.obj.collision.cloth_friction for p in self.parts])
@@ -1163,6 +1166,9 @@ class Read:
                  hold=fill('hold', points, lambda i: np.zeros(1)), hold_break=fill('hold_break', points, lambda i: np.zeros(1)), ghost=fill('ghost', m, lambda i: np.zeros(1, 'u1')), mass=fill('mass', points, lambda i: np.zeros(1)),
                  hold_damping=fill('hold_damping', points, lambda i: np.zeros(1)), drag=fill('drag', points, slowed),
                  blown=fill('blown', m, lambda i: np.ones(1)))
+        if q['start'] is not None:
+            q['mass_area'] = np.concatenate([s['mass_area'] if 'mass_area' in s else
+                                             material_area(s['rest'], s['triangle']) for s in scenes])
         if any(k.get('same') is not None for k in scenes):
             q['same'] = np.concatenate([a + (np.arange(k, dtype='i4') if s.get('same') is None else s['same']) for a, k, s in zip(n, points, scenes)])
         if solids:
@@ -1177,6 +1183,13 @@ class Read:
                         q[key] = np.concatenate([k[key] if k.get(key) is not None else np.zeros(len(k[name])) if key != 'strut_length' else np.linalg.norm(
                             k['rest'][k['strut'][:, 0]] - k['rest'][k['strut'][:, 1]], axis=1) for k, _ in some])
         own = np.r_[np.repeat(np.arange(len(scenes)), np.diff(kinds)), [i for i, k in enumerate(scenes) for _ in k.get('solid', ())]].astype(int)
+        # The sheet and its loose points have different materials but
+        # share the same self-collision group and distance.
+        if q['ghost'] is not None and q['ghost'].any() and (np.diff(kinds) > 1).any():
+            q['self_contact'] = np.zeros((len(own), 2))
+            for first, end in zip(kinds, kinds[1:]):
+                if end - first > 1:
+                    q['self_contact'][first:end] = first + 1, q['fabric'][first]['thickness']
         if len(scenes) > 1:
             # Blender's cloth heeds the friction of what it meets. Two that meet have two answers: the mean.
             kind, parts = [*q['fabric'], *solids], [p.obj for p in self.parts]
@@ -1193,8 +1206,21 @@ class Read:
             elif deep: # room for what is smoothed behind the cloth
                 layer = np.concatenate([functools.reduce(np.maximum, (p.gap(x, k) for p in self.parts if p.deep)) for x, k in solid]) * 2 * self.metres
             share = [1 if p.away else min(1, p.deep / deep) if deep else 0 for p in self.parts]
-            if any(p.away for p in self.parts) or deep and min(share) < 1:
-                q['away'] = np.array([(self.parts[i].away * self.metres or k['thickness'] / 2, share[i]) for i, k in zip(own, [*q['fabric'], *solids])])
+            # The cache stores world coordinates as floats. A point outside a
+            # body can round back inside it kilometres from the origin. Leave
+            # half a grid diagonal even where the fabric is pressed against it.
+            # Estimate it over each sheet when it is read, since float spacing
+            # can double between the centre and the far edge.
+            def clearance(p):
+                if p.away or not isinstance(p, Sheet):
+                    return 0.
+                extent = np.abs(p.now).max(axis=0).astype('f4')
+                return np.linalg.norm(np.spacing(extent)) * (.5 * self.metres / LIES)
+            radius = [clearance(p) for p in self.parts]
+            half = np.array([k['thickness'] / 2 for k in [*q['fabric'], *solids]])
+            away = [self.parts[i].away * self.metres or max(h, radius[i]) for i, h in zip(own, half)]
+            if any(p.away for p in self.parts) or deep and min(share) < 1 or np.any(away > half):
+                q['away'] = np.column_stack((away, np.asarray(share)[own]))
             q.update(body=self.local(np.vstack([p for p, _ in solid])), body_thickness=layer.min(), body_layer=layer if np.ptp(layer) > 0 else None,
                      body_triangle=np.vstack([k + a for (_, k), a in zip(solid, at)]),
                      body_friction=each([k for k, _ in felt]))
@@ -1277,7 +1303,7 @@ class Part:
         self.check(obj, mod)
         self.prepare(obj, mod)
         yes, only = self.meets(mod)
-        self.solid = bodies(enabled, only) if yes else []
+        self.solid = bodies(enabled, only) if yes or switches_bodies(mod) else []
         self.fields = read.fields
         self.sheet = before_modifier(obj, obj.modifiers.find(mod.name) + 1, read, read.copies)
         if self.sheet.field:
@@ -1337,9 +1363,10 @@ def lasting(x):
 
 def pressed(place, metres, sheet, area, around, heavy, fields, x, v, seconds):
     """What fields do to the points of a cloth, m/s2."""
-    force, slow = cloth_fields.pull(fields, x / metres + place, v / metres * CLOCK, sheet, area, around)
+    force, slow, magnetic = cloth_fields.pull(fields, x / metres + place, v / metres * CLOCK, sheet, area, around)
     slow = slow * 20 * CLOCK / heavy # per second
-    return (force * 20 / heavy * metres - slow[:, None] * v) * lasting(slow * seconds)
+    pull = (force * 20 / heavy * metres - slow[:, None] * v) * lasting(slow * seconds)
+    return pull if magnetic is None else np.hstack((pull, magnetic * (20 * CLOCK / heavy)))
 
 
 NET = 'sewn count edges loose slack seams seam_break springs struts pin_break'.split() # what a Sheet knows of who holds whom
@@ -1391,7 +1418,13 @@ class Sheet(Part):
         copy = before_modifier(obj, obj.modifiers.find(mod.name), self.read, self.read.copies)
         copy.data = obj.data.copy()
         self.read.meshes.append(copy.data)
-        copy.shape_key_clear()
+        # On 4.5 clearing the blocks leaves a Key with a dangling mesh
+        # reference when this temporary mesh goes away. Remove its copy.
+        keys = copy.data.shape_keys
+        if keys is not None:
+            if keys == obj.data.shape_keys:
+                raise Refused(f'Could not copy the rest shape of {obj.name}.')
+            bpy.data.batch_remove(ids=[keys])
         copy.data.vertices.foreach_set('co', x)
         copy.hide_viewport = False
         return copy
@@ -1596,8 +1629,7 @@ class Sheet(Part):
     def make(self, s, c, flow):
         rest, sheet, n, metres, local = self.rest, self.triangle, len(self.rest), self.read.metres, self.read.local
         self.name, f = fabric(s)
-        f['grip'] = f['friction'] / 5 # Blender's cloth heeds the body's friction and not its own against bodies
-        f['friction'] *= c.self_friction / 5
+        contact(f, s.mass, s.air_damping, c.self_friction)
         cross = np.cross(rest[sheet[:, 1]] - rest[sheet[:, 0]], rest[sheet[:, 2]] - rest[sheet[:, 0]])
         double = np.linalg.norm(cross, axis=1)
         if not double.all(): # a Dynamic Mesh, or else parted() has taken them out
@@ -1606,16 +1638,30 @@ class Sheet(Part):
         if self.closed is not None and not np.array_equal(closed, self.closed): # what is one edge to the solver can't become two
             raise Refused(f'Dynamic Mesh pulls a sewn edge of {self.obj.name} apart or together at frame {self.scene.frame_current}. Move both sides alike, or turn it off.')
         self.closed = closed
-        self.area = double / 2
+        # Changing the natural lengths does not change the cloth or the
+        # conversion of a pin spring, loose point or seam from Blender units.
+        reference = self.begin
+        self.area = material_area(reference, sheet) if rest is not reference else double / 2
+        if self.keyed and not self.area.all(): # only a collapsed face needs its keyed area
+            if not self.area.any():
+                reference = rest
+            self.area = np.where(self.area > 0, self.area, double / 2)
         self.around = np.bincount(sheet.ravel(), np.repeat(self.area, 3), n)
         alone = bare(n, sheet)
         if self.same is not None:
             alone = alone[self.same]
         stray = alone[:self.count].sum()
         # kg/m2 in Blender, lengths as they are there. Of edges alone: everything as heavy as there.
-        self.heavy = s.mass * (self.count - stray) / spread(rest, sheet, self.seams[closed]) if len(sheet) else f['density'] / metres ** 2
+        # On a flat rectangular grid we know the area. Inferring it from
+        # triangles per point mistakes alternating valences of four and
+        # eight for a change of density, making wind lift the sheet too far.
+        if len(sheet):
+            area = self.area.sum() if diagonals.balanced(self.obj) else spread(reference, sheet, self.seams[closed])
+            self.heavy = s.mass * (self.count - stray) / area
+        else:
+            self.heavy = f['density'] / metres ** 2
         self.fabric = f
-        f['drag'] = .01 / CLOCK * s.air_damping / s.mass + 20 * CLOCK * flow / self.heavy
+        f['drag'] += 20 * CLOCK * flow / self.heavy
         # As thick as the fabric is, also the one that is drawn, or layers and bodies as far apart as the sliders say.
         f['thickness'] = c.self_distance_min * metres if self.own.distance else max(f['thickness'], self.shell[0] * metres / LIES)
         self.away = c.distance_min if self.own.distance else 0.
@@ -1626,10 +1672,8 @@ class Sheet(Part):
 
         ours = f['density'] / self.heavy * metres**2 # N/m here for one of Blender's, so that they lift the same share of the weight
         drawn = self.edges if len(self.edges) else self.loose
-        length = np.linalg.norm(rest[drawn[:, 0]] - rest[drawn[:, 1]], axis=1).mean() if len(drawn) else 1
-        spring = 1000 / length * ours # what Blender's stiffness of 1 is
-        # A mesh of springs is the firmer the larger its cells are, a fabric isn't. What is larger than life still stretches no more than in Blender.
-        f.update({k: max(f[k], max(s.tension_stiffness, LEAST['tension']) * spring) for k in ('warp', 'weft')})
+        length = np.linalg.norm(reference[drawn[:, 0]] - reference[drawn[:, 1]], axis=1).mean() if len(drawn) else 1
+        spring = stretch(f, s.tension_stiffness, self.heavy, length, metres)
 
         def over(key, group):
             """How many times the slider's value a triangle has, by its group."""
@@ -1637,11 +1681,14 @@ class Sheet(Part):
             return np.ones(len(sheet)) if w is None or high <= low else 1 + (high / low - 1) * w[sheet].mean(1)
         times = np.stack([over('tension', 'structural_stiffness'), over('shear', 'shear_stiffness'), over('bending', 'bending')], 1)
         # The warp runs down the hang of the garment, or along x where it lies.
-        normal = cross / double[:, None]
-        up = np.array((0, 0, 1.)) - normal * normal[:, 2:]
-        grain = np.where(np.linalg.norm(up, axis=1)[:, None] > .3, up, (1., 0, 0))
-        grain -= normal * (grain * normal).sum(1)[:, None]
-        grain /= np.linalg.norm(grain, axis=1)[:, None]
+        if s.use_dynamic_mesh and rest is not self.begin:
+            # The yarn belongs to the first mesh. A rotating panel must not
+            # exchange its stiff and soft directions as it passes vertical.
+            a, b, d = self.begin[sheet].transpose(1, 0, 2)
+            up = np.cross(b-a, d-a)
+            grain = carry_grain(self.begin, rest, sheet, warp_direction(up / np.linalg.norm(up, axis=1)[:, None]))
+        else:
+            grain = warp_direction(cross / double[:, None])
         w = self.groups['shrink']
         shrink = 1 - (s.shrink_min + (s.shrink_max - s.shrink_min) * (0 if w is None else w[sheet].mean(1)))
         if np.min(shrink, initial=1) <= 0:
@@ -1651,13 +1698,18 @@ class Sheet(Part):
         glue = self.pin_break if pin is not None and self.pin_break is not None and (self.pin_break > 0).any() else None
         if glue is not None: # one that can let go gives by 1 mm until then
             hold = np.where((pin >= 1) & (glue > 0), glue / .001, hold)
-        ghost = np.zeros(len(sheet), 'u1')
-        for bits, g in (1, self.groups['self']), (2 + 4, self.groups['bodies']):
-            if g is not None: # Blender leaves out faces that have all their points in the group
-                ghost |= (g[sheet] > 0).all(1) * np.uint8(bits)
+        def excluded(faces):
+            ghost = np.zeros(len(faces), 'u1')
+            for bits, g in (1, self.groups['self']), (2 + 4, self.groups['bodies']):
+                if g is not None: # Blender leaves out faces that have all their points in the group
+                    ghost |= (g[faces] > 0).all(1) * np.uint8(bits)
+            return ghost
+        ghost = excluded(sheet)
         q = dict(rest=local(rest), triangle=sheet, grain=grain, fabric=[f], fabric_of=np.zeros(len(sheet), 'i4'), times=times if np.any(times != 1) else None,
                  start=local(self.begin) if self.rest is not self.begin else None, shrink=np.broadcast_to(shrink, len(sheet)) if np.any(shrink != 1) else None,
                  hold=hold, ghost=ghost if ghost.any() else None, seam=self.seams if len(self.seams) else None, same=self.same)
+        if rest is not self.begin:
+            q['mass_area'] = self.area * metres**2
         if len(self.seams): # a thread with a limit of 1 carries 1000 N in Blender's measure
             q['seam_force'] = np.full(len(self.seams), 1000 * s.sewing_force_max * ours * metres if s.sewing_force_max else 1e30)
         q['seam_break'] = self.seam_break if len(self.seams) and self.seam_break.any() else None
@@ -1693,6 +1745,29 @@ class Sheet(Part):
         w = self.groups['pressure']
         if s.use_pressure and w is not None:
             q['blown'] = np.where((w[sheet] > 0).all(1), w[sheet].mean(1), 0)
+        # Leave the ends of stitches free to close. Sewing does not
+        # turn unrelated loose points into stitches.
+        ends = alone[:self.count]
+        if stray and len(self.seams):
+            ends = ends & bare(n, self.seams)[:self.count]
+        if ends.any():
+            # A loose spring carries mass but no area. Its free ends still
+            # hit the body. Give each drawn point off the sheet the existing
+            # net representation of a point, without adding weight or cloth.
+            ends = np.flatnonzero(ends).astype('i4')
+            if self.same is not None:
+                ends = np.unique(self.same[ends])
+            dots = np.repeat(ends[:, None], 3, axis=1)
+            q['fabric'].append(dict(f, density=0., warp=0., weft=0., shear=0., bend_warp=0., bend_weft=0.))
+            q['fabric_of'] = np.r_[q['fabric_of'], np.ones(len(dots), 'i4')]
+            q['triangle'] = np.vstack((sheet, dots))
+            q['grain'] = np.vstack((grain, np.tile((1., 0., 0.), (len(dots), 1))))
+            if 'mass_area' in q:
+                q['mass_area'] = np.r_[q['mass_area'], np.zeros(len(dots))]
+            for key in ('times', 'shrink', 'blown'):
+                if q.get(key) is not None:
+                    q[key] = np.concatenate((q[key], np.ones((len(dots), *q[key].shape[1:]))))
+            q['ghost'] = np.r_[ghost, excluded(dots)]
         return q
 
     def gap(self, x, triangle):
@@ -1716,8 +1791,7 @@ class Sheet(Part):
             room = self.room
             aim = s.target_volume if s.use_pressure_volume else room
             if aim > 0 and room > 0:
-                press['more'] = unit * (aim / room - 1)
-                press['gas'] = unit * aim / room
+                press.update(chamber(unit, aim, room))
             # Heavier inside: measured .68 of the weight that the number says. Lighter: all of it.
             press['filling'] = 1000 * s.fluid_density * (.68 if s.fluid_density > 0 else 1) * of / metres**2 if room else 0
         return q
@@ -1731,29 +1805,6 @@ class Sheet(Part):
 
 
 # Solving
-
-
-def jumped(old, new):
-    """The points of triangles and springs that are of another size or shape at rest than before, or None. That they lie elsewhere or are turned is none."""
-    sheet, n = new['triangle'], len(new['rest'])
-    if len(old['rest']) != n:
-        return np.ones(n, bool)
-    def sides(q):
-        x = q['rest']
-        size = 1 if q.get('shrink') is None else q['shrink'][:, None]
-        return np.linalg.norm(x[sheet] - x[np.roll(sheet, -1, 1)], axis=2) * size
-    def springs(q):
-        x = q['rest'][q['strut']]
-        return np.linalg.norm(x[:, 0] - x[:, 1], axis=1) if q.get('strut_length') is None else q['strut_length']
-    least = 1e-6 * abs(new['rest']).max() # Blender's places have seven digits
-    a, b = sides(old), sides(new)
-    other = [sheet[(abs(a - b) > 1e-6 * b + least).any(1)].ravel()]
-    strut = new.get('strut')
-    if strut is not None and np.array_equal(old.get('strut'), strut):
-        a, b = springs(old), springs(new)
-        other.append(strut[abs(a - b) > 1e-6 * b + least].ravel())
-    other = np.concatenate(other)
-    return np.isin(np.arange(n), other) if len(other) else None
 
 
 def faces_of(mesh):
@@ -1810,7 +1861,9 @@ class Take:
     resumes = True # a later bake may go on from one of its frames
     solving = None # the solver, while the thread has one
     names = ()     # of the objects, for those that may start in something
+    caught = None  # of hair: frame -> how many of its hairs have no way round a body, and the root of one
     still = ()     # names of what at the end goes through something as it did at the start
+    loose = ()     # solids whose grid missed a thin connection
     base = -math.inf # no state is before this frame
     slow = 'something starts inside something else, which the graphics card can\'t pull apart yet'
 
@@ -1820,6 +1873,9 @@ class Take:
         self.first, self.last = reader.first, reader.last
         self.place, self.metres, self.cuts = reader.place, reader.metres, reader.at # after its first frame
         self.keys, self.meshes = [key(p.obj, p.mod) for p in reader.parts], reader.meshes_of
+        # Free Bake restores the user's loops, but this take can still
+        # go on. Its mesh signature includes the starting corner of each face.
+        self.rotated = {i for i, p in enumerate(reader.parts) if diagonals.rotated(p.obj)}
         self.names = [p.obj.name for p in reader.parts]
         self.rows = [p.rows for p in reader.parts]
         self.folder = Path(tempfile.mkdtemp(prefix='physika-cloth-', dir=bpy.app.tempdir))
@@ -1833,12 +1889,17 @@ class Take:
         self.seconds = 0.
         self.on = ''               # what computes it, see Cloth.device
         self.before, self.at = before, at
-        self.jumped = None         # points whose rest shape has since the last step
-        count = [len(q['triangle']) for q in reader.new[0]]
-        self.quads = [None if not 0 < len(q['triangle']) <= len(k[2]) or any(smooths(m) or m.type == 'TRIANGULATE' and m not in cuts_of(p.obj) for m in behind(p.obj, p.mod, reader.off)) else quads(k, q['triangle'])
-                      for p, k, q in zip(reader.parts, reader.shapes, reader.new[0])]
+        self.jumped = self.arriving = None  # changed lengths on either side of this key
+        # Point contacts have no drawn faces.
+        triangles = [p.triangle if isinstance(p, Sheet) else q['triangle'] for p, q in zip(reader.parts, reader.new[0])]
+        self.quads = [None if not 0 < len(t) <= len(k[2]) or any(smooths(m) or m.type == 'TRIANGULATE' and m not in cuts_of(p.obj) for m in behind(p.obj, p.mod, reader.off)) else quads(k, t)
+                      for p, k, t in zip(reader.parts, reader.shapes, triangles)]
         self.solid = [solid(p, k, reader) for p, k in zip(reader.parts, reader.shapes)] # what a Solidify behind it draws
-        self.folded = set()        # parts of which Blender by itself draws more quads otherwise than computed than with Physika Triangulate
+        # Go On copies the early frames without judging them again. Keep
+        # the first frame that needs the fixed diagonal if it was copied.
+        # With odd quads the choice depends on the whole bake, see Job.cut.
+        self.folded = {i: before.folded[i] for i, some in enumerate(self.quads)
+                       if before and i in before.folded and before.folded[i] <= at and some and not some[1].any()}
         self.turns = [[0, 0] for _ in self.quads] # how many, over all frames: by itself, and with it
         self.thread = None
 
@@ -1902,24 +1963,31 @@ class Take:
                 turns[1] += int(odd.sum())
                 if turns[0] and not odd.any():
                     break
-            (self.folded.add if turns[0] > turns[1] else self.folded.discard)(i)
+            if turns[0] > turns[1]:
+                self.folded.setdefault(i, self.stands)
+            else:
+                self.folded.pop(i, None)
 
     def side(self, x, motion):
         """From the middle of the fabric to the side of it that is drawn, and where it is held. Pinned points lie where the scene has them."""
         held = motion.get('target', x)
-        for a, b, shift in zip(self.cuts, self.cuts[1:], motion['shift']) if 'shift' in motion else ():
+        shifts = motion.get('shift', ())
+        if not any(shifts):
+            return x, held
+        x, held = x.copy(), held.copy()
+        for a, b, shift in zip(self.cuts, self.cuts[1:], shifts):
             if shift:
                 side, turned, sheet, up, pinned = shift
-                x, held = x.copy(), held.copy()
                 x[a:b] -= np.where(pinned[:, None], up, normals(x[a:b], sheet, turned) * side)
                 held[a:b] -= up
         return x, held
 
     def files(self, frame, x, v, held):
         """The files that a frame consists of, with what is in them."""
+        columns = x / self.metres + self.place, v / self.metres, held / self.metres + self.place
         for i, (a, b) in enumerate(zip(self.cuts, self.cuts[1:])):
             kind, what = self.rows[i]
-            rows = [k[a:b].astype('<f4').tobytes() for k in (x / self.metres + self.place, v / self.metres, held / self.metres + self.place)[:what.bit_count()]]
+            rows = [k[a:b].astype('<f4').tobytes() for k in columns[:what.bit_count()]]
             yield self.file(i, frame), struct.pack('<8sIII', b'BPHYSICS', kind | 1 << 16, b - a, what) + b''.join(b'\0' + k for k in rows)
 
     def write(self, frame, files):
@@ -1936,11 +2004,18 @@ class Take:
     def solver(self, made):
         # One core stays free for Blender itself.
         cores = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
-        return library().cloth(device=chosen(), threads=max(1, cores - 1), go_on=self.going, count=self.count, **{k: q for k, q in made.items() if k != 'met'})
+        solver = library().cloth(device=chosen(), threads=max(1, cores - 1), go_on=self.going, count=self.count, **{k: q for k, q in made.items() if k != 'met'})
+        if made.get('solid'):
+            loose = solver.loose()
+            self.loose = [name for name, a, b in zip(self.names, self.cuts, self.cuts[1:]) if loose[a:b].any()]
+        return solver
 
     def step(self, cloth, motion):
         q = dict(motion)
         if not q['seconds'] > 0: # Speed Multiplier 0: time stands still
+            # No rate was imposed over this interval. Keep the union of
+            # pending changes for the first moving step, as in saved().
+            self.arriving = None
             return None
         fields, feels, lean = q.pop('fields'), q.pop('feel'), q.pop('lean')
         q.pop('shift'), q.pop('turned')
@@ -1952,11 +2027,15 @@ class Take:
                 if isinstance(some, list) and some: # what they did is kept for a bake that goes on from here, in place of grids and textures
                     some = fields[i] = np.float32(feel(some, x[cut], v[cut], q['seconds']))
                 if len(some):
-                    q['pull'][cut] = some
+                    q['pull'][cut] = some[:, :3]
+                    if some.shape[1] == 6: # cached acceleration and magnetic rate
+                        if 'magnetic' not in q:
+                            q['magnetic'] = np.zeros_like(x)
+                        q['magnetic'][cut] = some[:, 3:]
                 if lean:
                     q['pull'][cut] += lean[i]
         r = cloth.step(settle=self.jumped, **q)
-        self.jumped = None
+        self.jumped, self.arriving = self.arriving, None
         return r
 
     def device(self):
@@ -1974,7 +2053,13 @@ class Take:
         except BaseException as exc:
             if not isinstance(exc, (physika_cloth.Error, physika_hair.Error, OSError)):
                 traceback.print_exc()
-            self.wrong = ending(exc) # the words alone: an exception would keep the solver, and all that lies on the card, for as long as the take
+            # Only the bake knows which object owns a point of the combined scene.
+            if grid := re.fullmatch(r'solid \d+ at point (\d+): (.+)', str(exc)):
+                name = self.names[np.searchsorted(self.cuts[1:], int(grid[1]), side='right')]
+                self.wrong = (f'A part of {name} is too thin to fill. Make it thicker, or choose Springs.'
+                              if grid[2] == 'the grid cannot support the whole skin' else f'{name} — {grid[2]}')
+            else:
+                self.wrong = ending(exc) # keep the words alone, so the exception releases the solver
         finally:
             if self.solving:
                 try:
@@ -1994,8 +2079,8 @@ class Take:
 
     def jump(self, made, scene):
         now = jumped(made, scene)
-        if now is not None:
-            self.jumped = now if self.jumped is None else self.jumped | now
+        self.jumped = settling(self.jumped, now)
+        return now
 
     def saved(self, cloth):
         """All that the next step needs."""
@@ -2100,7 +2185,7 @@ class Take:
             raise
         self.solving = new
         cloth.free() # or two of them would lie on the card
-        self.jump(made, scene)
+        self.arriving = self.jump(made, scene)
         return new, scene
 
     def start(self):
@@ -2160,6 +2245,12 @@ class Take:
             this.first, this.last, this.done, this.base, this.metres = mods[0].point_cache.frame_start, about['last'], at, at, metres
             this.place, this.found, this.pulled = np.array(about['place'], float), {f: (a, b) for f, a, b in about['found']}, {}
             this.keys, this.meshes = [key(o, m) for o, m in zip(objs, mods)], about['meshes']
+            # Unpacking requires a baked cache, so the mesh still carries
+            # its cut. In particular a bake saved by 0.4.2 has no turns.
+            this.rotated = {i for i, o in enumerate(objs) if diagonals.rotated(o)}
+            # From a saved bake the whole prefix through at is kept.
+            this.folded = {i: at for i, o in enumerate(objs)
+                           if any(m.quad_method == 'FIXED' and generated_cut(o, m) for m in cuts_of(o))}
             state, body = rows.pop('state').tobytes(), rows.pop('body', None)
             this.read = [None] * (at - this.first) + [(dict(rows, met=about['met'], body_number=about['body_number']), {} if body is None else dict(body=body))]
         except Exception as exc:
@@ -2185,7 +2276,8 @@ def pull(x, made):
     cloth = np.ones(len(t), bool) if made.get('solid_of') is None else np.asarray(made['solid_of']) < 0
     for i in range(3):
         now, drawn = (np.linalg.norm(q[t[:, i]] - q[t[:, i - 1]], axis=1) for q in (x, made['rest']))
-        most = max(most, (now / (drawn * shrink))[cloth].max(initial=1.))
+        edge = cloth & (drawn > 0) # a net point has three equal corners
+        most = max(most, (now[edge] / (drawn * shrink)[edge]).max(initial=1.))
     return float(most)
 
 
@@ -2202,14 +2294,23 @@ def stuck(names):
     return f"{' and '.join(names)} still {'goes' if len(names) == 1 else 'go'} through something as on the first frame"
 
 
+def loose_grid(names):
+    return f"The grid in {' and '.join(names)} missed a thin connection. Set a finer Cell Size by hand and bake again"
+
+
 def doubted(cache):
     """The same for the bake that a cache holds, also in a file that was opened again. What is caught since the start is the cause: then only that."""
-    if bake_of(cache) and (caught := note(cache).caught):
-        return f'{caught}. Move them apart there and bake again'
-    if not (bake_of(cache) and (doubts := note(cache).inexact)):
+    if not bake_of(cache):
         return ''
-    a, b, far, count = doubts.split()
-    return inexact((int(a), int(b), float(far), int(count)))
+    known = note(cache)
+    if known.caught:
+        message = f'{known.caught}. Move them apart there and bake again'
+    elif known.inexact:
+        a, b, far, count = known.inexact.split()
+        message = inexact((int(a), int(b), float(far), int(count)))
+    else:
+        return known.loose
+    return f'{known.loose}. {message}' if known.loose else message
 
 
 def extends(x, t, metres):
@@ -2631,6 +2732,10 @@ class Playback:
         c.frame_start, c.frame_end = self.own[3:]
         self.shows, self.of = take.done, take
 
+    def replacing(self):
+        """Select the previous slot if it still holds the bake this job is replacing."""
+        return self.was and self.choose(self.theirs) and bake_of(self.cache) == self.was
+
     def arrive(self, take):
         """The frames are played where they will stay: in the user's cache, unless there is something else by now than the bake of ours that the button was
         pressed for: Blender's own bake or files of the user's stay, and ours is beside them for good."""
@@ -2638,12 +2743,14 @@ class Playback:
             self.back()
             self.room()
         if self.ours:
-            if not self.choose(self.theirs) or not self.was or bake_of(self.cache) != self.was:
+            if not self.replacing():
                 self.into = self.ours
                 self.theirs = self.ours = None
                 self.shows = self.shows and -1 # look again
             else:
                 self.leave()
+                if not bpy.data.filepath and waiting(self.cache):
+                    return # switch external folders directly, keeping this slot
                 self.free()
                 go_to(self.scene, self.cache.frame_start)
         self.back()
@@ -2657,7 +2764,11 @@ class Playback:
         if bpy.data.filepath:
             self.move(self.own, name_of(take, self.sheet) if bake else self.mark)
         elif bake:
-            self.wait(take)
+            c = self.cache
+            history[os.path.realpath(self.folder)] = (self.obj.session_uid, self.uid, c.point_caches.active_index)
+            c.filepath = str(self.folder) + os.sep
+            c.frame_start, c.frame_end = self.own[3:]
+            self.layer.update()
         else:
             self.empty()
         go_to(self.scene, at[0], subframe=at[1])
@@ -2689,26 +2800,31 @@ class Playback:
         known.wish = ''
         known.against, known.inexact, known.goes_on, known.kept = against, ' '.join(map(str, take.doubts() or ())), '', ''
         known.caught = stuck(take.still) if take.still else ''
+        known.loose = loose_grid(take.loose) if take.loose else ''
         forget_old(obj)
         return bakes[name]
 
-    def wait(self, take):
-        """Blender moves frames into its memory only in a file that has a name. Until then it plays them from a folder of this session,
-        which nothing writes to any more, so that undo finds them, too."""
-        c, folder = self.cache, Path(bpy.app.tempdir) / f'{take.folder.name}-{self.sheet}-{take.done}'
+    def wait(self, take, cleanup):
+        """Finish all file writes while the previous bake still plays in its own slot."""
+        if self.uid is None: # Curves pack their frames in the modifier
+            return
+        self.back()
+        self.shows = self.shows and -1 # include the last frames of a stopped bake
+        self.show(take)
+        self.own = temporary(self.cache, self.own)
+        if self.ours and self.replacing():
+            if old := waiting(self.cache):
+                self.own = *old['own'][:3], *self.own[3:] # keep the span prepared for the new frames
+        self.back()
+        self.folder = folder = Path(bpy.app.tempdir) / f'{take.folder.name}-{self.sheet}-{take.done}'
         if not folder.exists():
             new = Path(tempfile.mkdtemp(prefix='new-', dir=folder.parent)) # whole or not at all
-            try:
-                for f in self.frames(take):
-                    linked(take.file(self.sheet, f), new / take.file(self.sheet, f).name)
-                (new / 'bake').write_text(json.dumps(dict(mark=name_of(take, self.sheet), own=self.own)))
-                new.rename(folder)
-            except BaseException:
-                shutil.rmtree(new, ignore_errors=True)
-                raise
-        c.filepath = str(folder) + os.sep
-        c.frame_start, c.frame_end = self.own[3:]
-        self.layer.update()
+            cleanup.callback(shutil.rmtree, new, ignore_errors=True)
+            for f in self.frames(take):
+                linked(take.file(self.sheet, f), new / take.file(self.sheet, f).name)
+            (new / 'bake').write_text(json.dumps(dict(mark=name_of(take, self.sheet), own=self.own)))
+            new.rename(folder)
+            cleanup.callback(shutil.rmtree, folder, ignore_errors=True)
 
     def frames(self, take):
         """Those that Blender needs of it."""
@@ -2980,6 +3096,7 @@ class Job:
     redone = False # redo has ended it
     kept = new = False # whether what was baked before is still there, or what this one has done
     lent = 0 # the last frame that a file was saved with
+    recut = () # meshes lent to the file before this bake had frames
     seen = None # the last frame that attend() has heard of
     drawn = 0. # when the panels were drawn again
     used = 0. # when the user has last moved or pressed something
@@ -3020,10 +3137,15 @@ class Job:
             raise
         self.modes = leave_modes(self.objs)
         try:
+            for i, o in enumerate(self.objs):
+                if before is None:
+                    diagonals.change(o)
+                elif i in before.rotated:
+                    diagonals.change(o, bpy.data.objects)
             self.reader = Read(context, self.objs, before and before.place)
         except BaseException:
-            enter_modes(self.modes)
             restack()
+            enter_modes(self.modes)
             raise
         self.fields = self.reader.fields
         self.take, self.before, self.at, self.next, self.told = None, before, at, self.reader.first, 0.
@@ -3043,8 +3165,12 @@ class Job:
                 got = self.before.read[self.next - r.first]
                 if self.next == r.first: # from there on it knows the shapes
                     r.frame(self.next)
-                    if other := [(p.obj.name, 'other pins or groups' if a[:40] == b[:40] else 'another mesh') for p, a, b in zip(r.parts, r.meshes_of, self.before.meshes) if a != b]:
-                        raise Refused(f"{other[0][0]} has {other[0][1]} than in this bake, so it can't go on. Bake from the start.")
+                    for p, a, b in zip(r.parts, r.meshes_of, self.before.meshes):
+                        if a != b:
+                            other = 'other pins or groups' if a[:40] == b[:40] else 'another mesh'
+                            if a.partition('/')[2] != b.partition('/')[2]:
+                                other = 'a different Cell Size'
+                            raise Refused(f"{p.obj.name} has {other} than in this bake, so it can't go on. Bake from the start.")
                 if self.next == self.at:
                     now = r.goes_on(self.at, got)
                     got = now if self.before.base == self.at else got
@@ -3145,6 +3271,15 @@ class Job:
         done, last = self.take.done, self.take.last
         self.kept = done < last and any(p.reach > done for p in self.playbacks)
         self.new = done > (self.take.first if self.at is None else self.at) and not self.kept
+        if self.new and not bpy.data.filepath:
+            try:
+                with contextlib.ExitStack() as cleanup:
+                    self.all(lambda p: p.wait(self.take, cleanup))
+                    cleanup.pop_all()
+            except BaseException:
+                self.new = False
+                self.all(lambda p: p.leave())
+                raise
         self.all(lambda p: p.settle(self.take) if self.new else p.leave())
         for i, p in enumerate(self.playbacks if self.new else ()):
             known = p.know(self.take, self.against)
@@ -3220,8 +3355,8 @@ class Job:
                 if takes.get(take.folder.name) is not take:
                     take.drop()
                 spared(prune)
-            spared(enter_modes, self.modes)
             spared(restack)
+            spared(enter_modes, self.modes)
             if take and self.new:
                 spared(self.fresh)
             if self.asked:
@@ -3245,7 +3380,7 @@ def bake(obj, here=False):
         this.finish()
     take = this.take
     return dict(ok=True, object=obj.name, objects=[o.name for o in this.objs], frames=take.done - take.first + 1, seconds=take.seconds, unsolved=take.unsolved, doubts=take.doubts(), crossed=take.crossed, still=take.still, stay=this.stay, device=take.device()[0], why=take.device()[1],
-                finer_advised=advice(obj) if modifier(obj) else None)
+                loose=take.loose, finer_advised=advice(obj) if modifier(obj) else None)
 
 
 # While the timeline plays
@@ -3287,7 +3422,7 @@ class Live:
 
     def set(self):
         """What of our own is set, of which Blender's cache doesn't know."""
-        return [[getattr(q, k, None) for q, some in ((o.physika_cloth, ('distance', 'count')), (o, ('physika_model', 'physika_young', 'physika_poisson', 'physika_density'))) for k in some] for o in self.objs]
+        return [[getattr(q, k, None) for q, some in ((o.physika_cloth, ('distance', 'count')), (o, ('physika_model', 'physika_young', 'physika_poisson', 'physika_density', 'physika_cell_size'))) for k in some] for o in self.objs]
 
     def changed(self):
         """Whether Blender thinks so, or has thrown frames away. More of them: it has computed the frame that it is at itself."""
@@ -3433,6 +3568,7 @@ def _begin(context):
             seen.update(group)
             for o in group:
                 fitted(o)
+                diagonals.change(o)
             wanted.append(group)
     keys = [alive(context, g) for g in wanted]
     for this in list(lives):
@@ -3567,19 +3703,36 @@ def opened(*_):
     for obj in having('baked'):
         if not obj.library:
             known_again(obj, obj.name)
+    # A save made during the first step can predate the first usable
+    # cache. Check the caches that survived loading, including all users
+    # of linked meshes and copies with only a fake user.
+    diagonals.restore(bpy.data.meshes)
     all_sprung()
     prune(0)
 
 
+history = collections.OrderedDict() # waiting folder -> object, modifier and cache slot, in order of last use
+
+
 def prune(steps=None):
-    """Folders of bakes that wait, but those that a cache plays or that undo may still come back to."""
+    """Blender exposes no cache references for Undo states. Allow a full history for each slot,
+    including those on deleted objects. Undo and Redo can make an old folder current again."""
+    if not history:
+        return
     if steps is None:
         steps = bpy.context.preferences.edit.undo_steps or math.inf
     held = {os.path.realpath(bpy.path.abspath(c.filepath)) for o in bpy.data.objects for of in played(o) for c in of.point_cache.point_caches if c.use_external}
-    some = sorted((p for p in Path(bpy.app.tempdir).glob('physika-*') if WAITS.search(str(p))), key=lambda p: p.stat().st_mtime, reverse=True)
-    for i, p in enumerate(some):
-        if i >= steps and os.path.realpath(p) not in held:
-            shutil.rmtree(p, ignore_errors=True)
+    for path in held.intersection(history):
+        history.move_to_end(path)
+    retired = collections.Counter()
+    for path in reversed(list(history)):
+        if path in held:
+            continue
+        owner = history[path]
+        retired[owner] += 1
+        if retired[owner] > steps:
+            shutil.rmtree(path, ignore_errors=True)
+            del history[path]
 
 
 PLAYS = {'CLOTH': Playback, 'SOFT_BODY': Playback} # who moves the frames of a modifier's cache. strands.py adds hair
@@ -3660,11 +3813,22 @@ def before_save(*_):
         return
     saving = playing
     rest()
+    diagonals.save_edits()
+    if not job: # background scripts can delete a bake and save without a timer tick
+        restack()
     if job:
         try:
             job.lend()
         except Refused: # an object is gone, the bake will say so
             pass
+        # A file saved before the second frame has no bake. Give it
+        # the original loops, even when opened without the add-on.
+        restored = diagonals.restore(bpy.data.meshes)
+        job.recut = set()
+        for obj in job.objs:
+            with contextlib.suppress(ReferenceError):
+                if obj.data in restored:
+                    job.recut.add(obj.data)
     for obj in having('baked'):
         if not obj.library:
             forget_old(obj) # nobody can go on from a bake that isn't there
@@ -3686,8 +3850,12 @@ def after_save(path='', *_, saved=True):
             write_again(path)
         except (RuntimeError, OSError) as exc:
             told(f"The file is saved, but not the bake: {exc} Save it again.")
-    if job and job.reader:
-        job.reader.enter()
+    if job:
+        for mesh in job.recut:
+            diagonals.rotate(mesh)
+        job.recut = ()
+        if job.reader:
+            job.reader.enter()
     if saving: # the timeline still plays
         saving = False
         play()

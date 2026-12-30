@@ -16,7 +16,7 @@ class Fibre:
         description="Thickness of one hair in micrometres. Thicker hair is stiffer and heavier. 0: that of the fibre")
     hold: bpy.props.FloatProperty(
         name="Hold Groom", options=set(), min=0, max=1, default=1, subtype='FACTOR',
-        description="1: the hair hangs as it was combed when nothing moves. 0: it was combed without weight and sinks, as in Blender")
+        description="At 1, locks stiffen to hold their shape under their own weight. At 0, hair can sag under gravity. Uncombed particle hair always uses 0")
     cling: bpy.props.FloatProperty(
         name="Hold Together", options=set(), min=0, soft_max=20, default=RUB['cling'],
         description="How much hairs that lie on each other move as one. More: hairspray and wool. 0: freshly washed")
@@ -52,9 +52,7 @@ class PhysikaCurves(Fibre, bpy.types.PropertyGroup):
 
 def _system(context):
     """The hair system whose panel is shown, with its modifier."""
-    obj = context.object
-    ps = getattr(context, 'particle_system', None) or (obj and obj.type == 'MESH' and obj.particle_systems.active)
-    return next(((m, s) for m, s in strands.systems(obj) if s == ps), (None, None)) if ps else (None, None)
+    return strands.selected(context.object, getattr(context, 'particle_system', None))
 
 
 class PHYSIKA_OT_bake_strands(cloth_panel.Baking, bpy.types.Operator):
@@ -109,10 +107,16 @@ def notes(system):
 NAMES = 'fibre', 'diameter', 'hold', 'cling', 'friction', 'grip', 'damping', 'gap', 'skin', 'clock'
 
 
-def settings(column, own, names):
+def settings(column, own, names, combed=True):
     column.use_property_split, column.use_property_decorate = True, False
     for name in names:
-        column.prop(own, name)
+        if name == 'hold' and not combed:
+            row = column.row()
+            row.enabled = False
+            row.prop(own, name)
+            cloth_panel.says(column, "Comb the hair to hold a shape")
+        else:
+            column.prop(own, name)
 
 
 class PHYSIKA_PT_curves(bpy.types.Panel):
@@ -151,7 +155,7 @@ def draw(self, context):
         cloth_panel.says(layout, note, 'ERROR')
     column = layout.column(heading="Physika")
     column.enabled = not system.point_cache.is_baked
-    settings(column, system.settings.physika_hair, NAMES)
+    settings(column, system.settings.physika_hair, NAMES, system.is_edited)
     for note in notes(system):
         cloth_panel.says(layout, note)
 

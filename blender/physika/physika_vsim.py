@@ -130,9 +130,10 @@ def _table_hash(count, columns):
 
 
 class _Pack:
-    def __init__(self, file):
+    def __init__(self, file, name="scene", catalog=None):
         self.file = file
-        self.catalog = {}
+        self.name = name
+        self.catalog = {} if catalog is None else catalog
 
     def blocks(self, data):
         data = memoryview(data).cast("B") if memoryview(data).nbytes else b""
@@ -142,7 +143,7 @@ class _Pack:
             key = digest(chunk)
             if key not in self.catalog:
                 self.catalog[key] = dict(
-                    hash=key, pack="scene", offset=self.file.tell(), bytes=len(chunk)
+                    hash=key, pack=self.name, offset=self.file.tell(), bytes=len(chunk)
                 )
                 self.file.write(chunk)
             refs.append(self.catalog[key])
@@ -260,6 +261,37 @@ def _write(path, manifest, tables, assets, tracks):
         (path / "scene.json").write_bytes(index)
     else:
         _scan(path, True)
+
+
+class TickWriter:
+    """Append numeric tables to a staged take, deduplicating across the published prefix."""
+    def __init__(self, path):
+        from fractions import Fraction
+        self.path = Path(path)
+        self.catalog = {}
+        reader = Reader(path)
+        self.schemas = reader.manifest["schemas"]
+        span, = reader.manifest["clock"]["spans"]
+        self.dt = Fraction(span["dt"])
+        self.next = 0
+        from itertools import chain
+        for tables in chain([reader.scene["tables"]], (reader.index(k)["tables"] for k in reader.ticks())):
+            for table in tables.values():
+                for refs in table["columns"].values():
+                    self.catalog.update((r["hash"], r) for r in refs)
+        self.next = sum(1 for _ in reader.ticks())
+        (self.path / "ticks").mkdir(exist_ok=True)
+
+    def append(self, tables, warnings=()):
+        tick = self.next
+        name = f"{tick:06d}"
+        with (self.path / "packs" / (name + ".pack")).open("xb") as file:
+            pack = _Pack(file, name, self.catalog)
+            rows = {key: pack.table(self.schemas[key], values) for key, values in tables.items()}
+        _dump(self.path / "ticks" / (name + ".json"),
+              dict(tick=tick, time=str(tick * self.dt), tables=rows, grids={}, event_counts={},
+                   knot_h=None, dense=[], warnings=warnings, lineage={}))
+        self.next += 1
 
 
 def inspect(path):

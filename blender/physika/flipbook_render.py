@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Isolated Cycles process. Never change the artist's scene or preferences."""
+import bpy
+
 import json
 from math import pi
 from pathlib import Path
 import runpy
 import sys
 
-import bpy
 import numpy as np
 
 job = Path(sys.argv[sys.argv.index("--") + 1])

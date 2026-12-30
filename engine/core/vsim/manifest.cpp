@@ -87,6 +87,49 @@ void schemas(Value m, Intent &in) {
     in.grids.push_back(std::move(g));
   });
 }
+
+// Older exporters multiplied a rounded frame duration. Resolve those
+// seconds once, before narrowing the rate windows for the device.
+std::array<double,2> flowWindow(const Clock& clock, uint32_t tag, double begin, double end) {
+  check(begin>=0 && end>=begin,"flow interval");
+  if (!clock.last() || tag>clock.last()) return {begin,end};
+  auto snap=[](double t, double left, double right) {
+    double rounding=(right-left)*1e-6;
+    if (std::abs(t-left)<=rounding) return left;
+    if (std::abs(t-right)<=rounding) return right;
+    return t;
+  };
+  if (tag) {
+    // A particle batch belongs to its tagged tick. Retain deliberate
+    // subframe cuts inside that tick, including zero-length windows.
+    auto tick=clock.at(tag);
+    double left=tick.boundary(clock.start(),0,1), right=tick.boundary(clock.start(),1,1);
+    // Clip an intersecting window before rounding. A tiny overlap can
+    // collapse to a point and must not turn into a whole tick of flow.
+    if (begin<right && end>left) {
+      begin=std::max(left,begin);
+      end=std::min(right,end);
+    }
+    begin=snap(begin,left,right);
+    end=snap(end,left,right);
+    if (begin>=right || end<=left) return {left,begin==end ? left : right};
+    return {begin,end};
+  }
+  auto resolve=[&](double t) {
+    if (t==0) return t;
+    // Find the enclosing tick even with speed changes and paused spans.
+    int64_t low=0, high=clock.last();
+    while (high-low>1) {
+      auto mid=low+(high-low)/2;
+      if (clock.at(mid).boundary(clock.start(),1,1)<t) low=mid;
+      else high=mid;
+    }
+    auto tick=clock.at(high);
+    return snap(t,tick.boundary(clock.start(),0,1),tick.boundary(clock.start(),1,1));
+  };
+  return {resolve(begin),resolve(end)};
+}
+
 void objects(Value m, Intent &in) {
   // Views stay valid because we reserve the full object array before
   // inserting keys. Mark slot membership in the same lookup.
@@ -286,6 +329,13 @@ void objects(Value m, Intent &in) {
             check(a[3]>0 && a[7]>0,"particle radius and weight");
             m.particles.push_back(a);
           });
+        }
+        auto precise=f["sample"].vec<std::array<double,16>>();
+        auto [begin,end]=flowWindow(in.clock,m.tick,precise[7],precise[8]);
+        if (sample[14]!=0) m.setEvent(unsigned(sample[14]),begin,end);
+        else {
+          m.sample[7]=float(begin);
+          m.sample[8]=float(end);
         }
         r.flows.push_back(std::move(m));
       });

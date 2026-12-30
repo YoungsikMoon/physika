@@ -99,6 +99,7 @@ def draw(self, context):
             if obj.physika_model == 'volumetric' and obj.data.polygons:
                 cloth_panel.says(column, "Nothing in it to fill: a net of springs")
             return
+        column.prop(obj, "physika_cell_size")
         given = [k for k in VALUES if obj.is_property_set(k)]
         for key in given:
             row = column.row(align=True)
@@ -121,6 +122,9 @@ def register():
             ("volumetric", "Solid", "What has an inside is filled and keeps its volume, small holes don't matter. A sheet or a wire is a net of springs"),
             ("springs", "Springs", "Only the surface, as a net of springs")),
         default="volumetric", options=set())
+    bpy.types.Object.physika_cell_size = bpy.props.FloatProperty(
+        name="Cell Size", default=0, min=0, precision=5, unit='LENGTH', options=set(),
+        description="Width of the cubes inside the solid. Zero chooses automatically. Smaller cubes can reach a thinner connection but need more memory")
     bpy.types.Object.physika_young = bpy.props.FloatProperty(
         name="Stiffness (Pa)", default=30000, min=1, max=1e10, options=set(),
         description="Young's modulus. Jelly some 5,000, flesh 20,000, foam 50,000, soft rubber 1,000,000")
@@ -140,5 +144,5 @@ def unregister():
         bpy.types.PHYSICS_PT_softbody.remove(draw)
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
-    for name in "physika_model", *VALUES:
+    for name in "physika_model", "physika_cell_size", *VALUES:
         delattr(bpy.types.Object, name)

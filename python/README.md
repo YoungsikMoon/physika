@@ -1,10 +1,16 @@
 # Physika for Python and Blender
 
-Use `import physika as pk` and `scene = pk.Scene()` to simulate without Blender.
+The standalone Python package, CLI and native Physika libraries are available under MIT or Apache-2.0.
+The wheel also includes the GPL-3.0-or-later Blender add-on in `physika_cli/extension.zip` and its
+Blender-only scripts `physika/api.py`, `physika/volume.py` and `physika/flipbook_render.py`.
+The wheel's NOTICE lists the third-party components and where to find their terms.
+
+Use `import physika as pk` and `scene = pk.Scene()` to bake rigid bodies, cloth, soft bodies, hair, smoke, fire and liquids without Blender.
+Standalone cloth uses its own deterministic turbulence pattern, so eddies appear in different places than in Blender.
 The base wheel includes Alembic export with `take.export("shot.abc")`.
 Install the USD extra with `pip install "physika[usd]"` for stage export.
 See the [plain Python guide](https://github.com/voyager-so/physika/blob/main/docs/standalone.md)
-for detailed fracture, forces, joint limits and checkpoint resume.
+for fracture, forces, joint limits, checkpoint resume and which deformable bakes use the same solver as the Blender add-on.
 For [game playback](https://github.com/voyager-so/physika/blob/main/docs/game-engines.md)
 the base wheel also writes GLB and vertex animation textures.
 

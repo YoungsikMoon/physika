@@ -76,6 +76,272 @@ int main(int count, char **word) {
   std::mt19937 rng(3);
   std::uniform_real_distribution<double> u(-1, 1);
 
+  if (want("foam") || want("neck") || want("split") || want("manual")) {
+    Mesh m;
+    std::vector<int> material;
+    auto add = [&](const Mesh &part, int k) {
+      int n = m.p.size();
+      m.p.insert(m.p.end(), part.p.begin(), part.p.end());
+      for (auto [a, b, c] : part.t)
+        m.t.push_back({n + a, n + b, n + c}), material.push_back(k);
+    };
+    auto cube = box({2, 0, 0}, {3, 1, 1}, {16, 16, 16});
+    if (want("manual")) {
+      add(box({}, {1, 1, 1}, {1, 1, 1}), 0);
+      auto refused = [&](double h, size_t room, const char *minimum) {
+        auto s = solid(m, {});
+        s.stuffs.resize(2);
+        s.stuffs[0].size = s.stuffs[1].size = h;
+        std::string why;
+        try {
+          fill(s, material, nullptr, nullptr, {}, room);
+        } catch (const std::runtime_error &e) {
+          why = e.what();
+        }
+        check("refused before cutting the first grid", !why.empty() && s.cells.empty(), 1, 0);
+        check("smallest manual width that fits", why.find(minimum) != std::string::npos, 1, 0);
+        return std::stod(why.substr(why.find("at least ") + 9));
+      };
+      refused(.003, cardPoints, "Cell Size 0.003 m exceeds the grid budget. Use at least 0.01 m");
+      // Exercise the whole first frame under a small memory allowance.
+      size_t small = 8 + 11 * 11 * 11;
+      auto single = solid(m, {});
+      single.stuffs[0].size = refused(.003, small, "at least 0.1 m");
+      fill(single, material, nullptr, nullptr, {}, small);
+      single.gravity = {0, 0, -9.81};
+      Solver solver(single);
+      check("suggested size solves the first frame", solver.step(1. / 24, single.rest).solved, 1, 0);
+      // Ten across fits either cube alone. Together only eight fit, even
+      // when the space between the two is many times their width.
+      add(box({100, 0, 0}, {101, 1, 1}, {1, 1, 1}), 1);
+      size_t room = 16 + 2 * 9 * 9 * 9;
+      refused(.1, room, "at least 0.125 m");
+      auto s = solid(m, {});
+      s.stuffs.resize(2);
+      s.stuffs[0].size = s.stuffs[1].size = .125;
+      fill(s, material, nullptr, nullptr, {}, room);
+      check("both manual grids fit at the suggested width", s.cloth, room, 0);
+      m = {}, material.clear();
+    }
+    if (want("foam")) {
+      // A single watertight skin. The two inner faces narrow to a 6 mm
+      // square, with a ring of points halfway along the 10 cm neck.
+      auto foam = box({}, {18, 1, 1}, {18, 9, 9});
+      for (auto &p : foam.p) {
+        if (p.x > 7 && p.x < 11)
+          p = {.5 + (p.x - 9) * .05, .497 + .006 * p.y, .497 + .006 * p.z};
+        else
+          p.x = p.x <= 7 ? p.x * .45 / 7 : 1 - (18 - p.x) * .45 / 7;
+      }
+      add(foam, 0);
+      // Three across would take 64 lattice points, but the gap separates
+      // the two sets of middle corners. The cut actually needs 96.
+      auto split = solid(m, {});
+      split.stuffs[0].size = .34;
+      std::string why;
+      try {
+        fill(split, material, nullptr, nullptr, {}, m.p.size() + 64);
+      } catch (const std::runtime_error &e) {
+        why = e.what();
+      }
+      check("count both pieces at a shared grid position", why.find("at least 0.5 m") != std::string::npos, 1, 0);
+      for (int count : {1, 3}) {
+        if (count == 3) {
+          add(cube, 1);
+          add(box({4, 0, 0}, {5, 1, 1}, {16, 16, 16}), 2);
+        }
+        auto s = solid(m, {});
+        s.stuffs.resize(count);
+        fill(s, material);
+        check(count == 1 ? "the foam keeps its first cut" : "the foam still fits beside two cubes",
+              s.cells.front().size, .1, 1e-12);
+        check("only the foam reports a loose piece", std::count_if(s.skins.begin(), s.skins.end(),
+              [](const auto &skin) { return skin.loose; }), 1, 0);
+        if (count == 1) {
+          auto tight = solid(m, {});
+          tight.cloth = cardPoints - 1000;
+          tight.rest.resize(tight.cloth);
+          fill(tight, material);
+          check("the same two pieces fit the remaining space", tight.cloth <= cardPoints, 1, 0);
+          check("the smaller grid still reports the neck", tight.skins.front().loose, 1, 0);
+        }
+      }
+      auto fine = solid(m, {});
+      fine.stuffs.resize(3);
+      fine.stuffs[0].size = 1. / 44;
+      fill(fine, material);
+      check("a finer cell size reaches the foam neck", !fine.skins.front().loose, 1, 0);
+      m = {}, material.clear();
+    }
+    if (want("neck")) {
+      add(box({}, {.35, .5, .5}, {12, 12, 12}), 0);
+      add(box({.65, 0, 0}, {1, .5, .5}, {12, 12, 12}), 0);
+      add(box({.3, .24825, .24825}, {.7, .25175, .25175}, {40, 1, 1}), 0);
+      auto one = solid(m, {});
+      fill(one, material);
+      check("the dumbbell samples its 3.5 mm neck", one.cells.front().size, 1. / 75, 1e-12);
+      check("the refined neck joins both ends", !one.skins.front().loose, 1, 0);
+      add(cube, 1);
+      add(box({4, 0, 0}, {5, 1, 1}, {16, 16, 16}), 2);
+      auto three = solid(m, {});
+      three.stuffs.resize(3);
+      fill(three, material);
+      check("two cubes leave the neck intact", three.cells.front().size, one.cells.front().size, 0);
+      check("same corners on the dumbbell", three.skins.front().end - three.skins.front().first,
+            one.skins.front().end - one.skins.front().first, 0);
+      // With room for 80,000 corners the shared cut starts at 71 rows.
+      // The neck needs one more. The cubes can give up the space.
+      auto tight = solid(m, {});
+      tight.stuffs.resize(3);
+      tight.cloth = cardPoints - 80000;
+      tight.rest.resize(tight.cloth);
+      fill(tight, material);
+      check("restore the first row to reach the neck", tight.cells.front().size, 1. / 72, 1e-12);
+      check("the two cubes still fit beside it", tight.cloth <= cardPoints, 1, 0);
+    }
+    if (want("split")) {
+      m = {}, material.clear();
+      auto grid = box({}, {1, 1, 1}, {26, 26, 26});
+      for (size_t i = 0; i < grid.t.size(); i += 2) {
+        auto [a, b, c] = grid.t[i];
+        add({{grid.p[a], grid.p[b], grid.p[c], grid.p[grid.t[i + 1][2]]}, {{0, 1, 2}, {0, 2, 3}}}, 0);
+      }
+      add(cube, 1);
+      auto s = solid(m, {});
+      s.stuffs.resize(2), s.stuffs[0].size = .01;
+      fill(s, material);
+      check("a split manual grid leaves 15 cells across its neighbour", s.cells.back().size, 1. / 15, 1e-12);
+      check("raw point count exceeds the card limit", s.cloth > cardPoints, 1, 0);
+      check("welded points fit", Parting(s).joined().count(), 4058 + 1538 + 101 * 101 * 101 + 4096, 0);
+    }
+  }
+  if (want("rubble")) {
+    auto cube = box({}, {1, 1, 1}, {10, 10, 10});
+    Mesh m;
+    for (int k = 0; k < 800; k++) {
+      int n = m.p.size();
+      for (auto p : cube.p)
+        m.p.push_back(p + V3{2. * (k % 20), 2. * (k / 20 % 10), 2. * (k / 200)});
+      for (auto [a, b, c] : cube.t)
+        m.t.push_back({n + a, n + b, n + c});
+    }
+    auto s = solid(m, {});
+    fill(s, std::vector<int>(s.skin));
+    printf("800 cubes: %zu drawn points, %zu cells, %d points in all\n", m.p.size(), s.cells.size(), s.cloth);
+    check("800 separate cubes still fit on the card", s.cloth <= cardPoints, 1, 0);
+    check("the largest common cut that fits is seven across", s.cells.size(), 800 * 7 * 7 * 7, 0);
+    check("the discarded ten-across grids release their storage", s.cells.capacity() < 800 * 1000, 1, 0);
+  }
+  if (want("budget")) {
+    // Both materials fit together without coarsening.
+    Mesh m;
+    std::vector<int> material;
+    for (int k = 0; k < 12; k++) {
+      double w = k < 6 ? 1 : 2;
+      int n = m.p.size();
+      auto part = box({3. * k, 0, 0}, {3. * k + w, w, w}, {10, 10, 10});
+      m.p.insert(m.p.end(), part.p.begin(), part.p.end());
+      for (auto [a, b, c] : part.t)
+        m.t.push_back({n + a, n + b, n + c}), material.push_back(k / 6);
+    }
+    auto s = solid(m, {});
+    s.stuffs.resize(2);
+    fill(s, material);
+    check("all twelve grids keep their standalone size", s.cells.size(), 12000, 0);
+    check("twice the size keeps twice the cell width", s.cells.back().size, 2 * s.cells.front().size, 1e-10);
+    // Unrelated points leave little room. The explicit grid stays intact.
+    auto tight = solid(m, {});
+    tight.stuffs.resize(2), tight.stuffs[1].size = 1;
+    tight.cloth = cardPoints - 1200;
+    tight.rest.resize(tight.cloth);
+    std::vector<V3> speed(tight.cloth);
+    fill(tight, material, nullptr, &speed);
+    check("rounded corner counts fit beside other points", tight.cloth <= cardPoints, 1, 0);
+    check("explicit cell width survives the budget", tight.cells.back().size, 1, 0);
+    check("no velocities from a discarded cut", speed.size(), tight.cloth, 0);
+
+    // Two pairs sewn into one edge make room for the last two corners.
+    auto exact = solid(box({}, {1, 1, 1}, {10, 10, 10}), {});
+    int n = exact.cloth;
+    exact.rest.insert(exact.rest.end(), {{2, 0, 0}, {2, 1, 0}, {2, 0, 1}, {2, 0, 0}, {2, 1, 0}, {2, 0, -1}});
+    exact.sheet.insert(exact.sheet.begin(), {{n, n + 1, n + 2}, {n + 4, n + 3, n + 5}});
+    exact.seams = {{n, n + 3}, {n + 1, n + 4}};
+    exact.cloth = cardPoints - 1331 + 2;
+    exact.rest.resize(exact.cloth);
+    auto tear = exact;
+    fill(exact, std::vector<int>(exact.skin));
+    check("the welded scene fits exactly", exact.cells.size(), 1000, 0);
+    fill(tear, std::vector<int>(tear.skin), nullptr, nullptr, {10, 10});
+    Parting opened(tear);
+    opened.start();
+    opened.gone.at(0) = 1;
+    check("the same grids fit after the seam opens", opened.joined().count() <= cardPoints, 1, 0);
+  }
+  if (want("copies")) {
+    auto m = box({}, {1, 1, 1}, {16, 16, 16});
+    auto one = solid(m, {});
+    fill(one, std::vector<int>(one.skin));
+    int n = m.p.size();
+    for (int i = 0; i < n; i++)
+      m.p.push_back(m.p[i] + V3{3, 0, 0});
+    int faces = m.t.size();
+    for (int i = 0; i < faces; i++) {
+      auto [a, b, c] = m.t[i];
+      m.t.push_back({a + n, b + n, c + n});
+    }
+    auto two = solid(m, {});
+    fill(two, std::vector<int>(two.skin));
+    check("another body leaves the first cell size alone", two.cells.front().size, one.cells.front().size, 0);
+    check("two separate copies have twice the cells", two.cells.size(), 2 * one.cells.size(), 0);
+  }
+  if (want("interior")) {
+    auto m = box({}, {.1, .1, .1}, {1, 1, 1});
+    m.p.push_back({.05, .05, .05});
+    Scene s = solid(m, {1000, 1e4, .3, 0, .03});
+    std::vector<int> inside(s.cloth, -1);
+    inside.back() = 0;
+    fill(s, std::vector<int>(s.skin), inside.data());
+    const auto &points = s.skins.front().points;
+    check("interior material point supplies its own body's field", std::count(points.begin(), points.end(), int(m.p.size()) - 1), 1, 0);
+  }
+  if (want("spin")) {
+    Scene s = solid(box({}, {.1, .1, .1}, {1, 1, 1}), {1000, 1e4, .3, 0, .03});
+    auto speed = [](V3 p) { return V3{1, 2, 3} + cross(V3{0, 0, 10}, p); };
+    std::vector<V3> v;
+    for (auto p : s.rest)
+      v.push_back(speed(p));
+    fill(s, std::vector<int>(s.skin, 0), nullptr, &v);
+    check("every cube corner has a velocity", v.size() == s.rest.size() && v.size() > 8, 1, 0);
+    double error = 0;
+    for (size_t i = 8; i < v.size(); i++)
+      error = std::max(error, norm(v[i] - speed(s.rest[i])));
+    check("rigid spin inside the skin", error < 1e-9, 1, 0);
+  }
+
+  if (want("materials")) {
+    Scene s = solid(box({}, {.1, .1, .1}, {1, 1, 1}), {1000, 1e4, .3, 0, .03});
+    s.fabrics.push_back(Fabric{});
+    s.fabric.assign(s.skin, 1);
+    s.fabric.front() = 0;
+    int corner = s.sheet[0][0];
+    fill(s, std::vector<int>(s.skin, 0));
+    Solver::Self q(s, {});
+    check("skin corner keeps its first face material", 1 + q.wears[corner], 1, 0);
+
+    // The second material uses just one of the first one's two copies of the origin.
+    auto m = box({}, {1, 1, 1}, {1, 1, 1});
+    std::vector<int> material(m.t.size());
+    m.p.insert(m.p.end(), {{}, {-1, 0, 0}, {0, -1, 0}, {0, 0, -1}});
+    m.t[0][0] = 8;
+    m.t.insert(m.t.end(), {{8, 9, 10}, {8, 11, 9}, {8, 10, 11}, {9, 11, 10}});
+    material.resize(m.t.size(), 1);
+    auto both = solid(m, {});
+    both.stuffs.resize(2);
+    fill(both, material);
+    check("the cube keeps its weld beside another material", both.skins.front().points.size(), 8, 0);
+    check("the tetrahedron keeps its own corner", both.skins.back().points.front(), 8, 0);
+  }
+
   if (want("cut")) {
     auto b = ball(.24, 12);
     for (double h : {.1, .05, .025}) {
@@ -169,7 +435,22 @@ int main(int count, char **word) {
     auto far = ball(.2, 12);
     for (auto &p : far.p)
       p.x += 1;
-    look("two balls on a thin rod", join(join(ball(.2, 12), box({0, -.004, -.004}, {1, .004, .004}, {40, 1, 1})), far), 1, 2 * volume(ball(.2, 12)) + .6 * .008 * .008, 500, 80000);
+    auto tail = join(ball(.2, 12), box({0, -.004, -.004}, {1, .004, .004}, {40, 1, 1}));
+    auto rod = join(tail, far);
+    look("two balls on a thin rod", rod, 1, 2 * volume(ball(.2, 12)) + .6 * .008 * .008, 500, 80000);
+    // A rod with only one ball can disappear without leaving two pieces.
+    for (auto part : {rod, tail}) {
+      auto batch = part;
+      for (int i = 0; i < 3; i++)
+        batch = join(batch, box({2. + 2 * i, 0, 0}, {3. + 2 * i, 1, 1}, {16, 16, 16}));
+      auto tight = solid(batch, {});
+      tight.cloth = cardPoints - 5000;
+      tight.rest.resize(tight.cloth);
+      fill(tight, std::vector<int>(tight.skin));
+      check("the rod and cubes fit on the card", tight.cloth <= cardPoints, 1, 0);
+      check("the rod stays connected", !Fill(part.p, part.t, tight.cells.front().size).loose, 1, 0);
+      check("the rod has a cube beneath every skin point", tight.skins.front().points.size(), part.p.size(), 0);
+    }
   }
 
   if (want("slope")) { // squeezed and twisted far, rough and damped

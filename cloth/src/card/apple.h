@@ -16,6 +16,7 @@ namespace card {
 using Ptr = unsigned long long; // where it lies for the card
 
 std::vector<std::pair<int, std::string>> cards();
+size_t capacity(int which);
 
 struct Ended : std::runtime_error { // the system ended work that was under way, say because the screen had to wait for it
   using runtime_error::runtime_error;
@@ -44,7 +45,8 @@ struct Card {
   size_t spare() const; // bytes that can still be had
   void *at(Ptr p) const; // the same place for the host. What the card writes there holds after wait
   // Kernels go one after the other, in groups of 256 threads. They are collected until somebody waits.
-  void launch(const char *name, int groups, const Word *a, size_t count);
+  void dispatch(const char *name, int groups, const void *a, size_t bytes);
+  void launch(const char *name, int groups, const Word *a, size_t count) { dispatch(name, groups, a, count * sizeof(Word)); }
   void launch(const char *name, int groups, std::initializer_list<Word> a) { launch(name, groups, a.begin(), a.size()); }
   template <class... A> void run(const char *name, int items, A... a) {
     if (items > 0)
@@ -55,6 +57,7 @@ struct Card {
   int collected() const;                     // how many wait to be sent
   long send();                               // they may begin. A number for wait
   void wait(long until = -1);
+  double longest_ms = 0; // GPU execution time of the longest completed command buffer
   int piece = 16; // launches that are sent together, at most twice as many
   void again();   // after Ended: goes on with what lies there, from now on in the smallest pieces
   bool together = false, cleared = false;

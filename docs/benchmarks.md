@@ -1,6 +1,6 @@
 # Benchmarks
 
-[Cloth](#cloth-against-blender) and [soft bodies](#soft-bodies-against-blender) were measured with the solvers that are in this version, in December 2026.
+[Cloth](#cloth-against-blender) and [soft bodies](#soft-bodies-against-blender) were measured with the Physika 0.4 solvers in December 2026.
 Everything else on this page comes from 0.3.0 and predates the 0.4.0 bending and collision changes. Measure your own scene before you estimate a bake budget.
 
 The older Blender 5.2.1 measurements come from development builds. Each table

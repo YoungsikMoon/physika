@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Particle hair through the add-on: as it is installed, or with PHYSIKA_ADDON=folder PHYSIKA_CLOTH=library. blender -b --factory-startup -P test_strands.py"""
+"""Particle hair through the add-on: as it is installed, or with PHYSIKA_ADDON=folder PHYSIKA_CLOTH=library. blender -b --factory-startup --python-exit-code 1 -P test_strands.py"""
 import importlib
 import math
 import os
@@ -13,6 +13,7 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).parent)) # after the extension, whose name is that of a folder here
 import cores  # noqa: E402
+from test_caught import caught  # noqa: E402
 
 cores.few()
 
@@ -30,7 +31,9 @@ strands = importlib.import_module(physika.__name__ + '.strands')
 
 cloth = strands.cloth # physika.cloth is the public function
 
-work, bad, done = Path(tempfile.mkdtemp()), 0, []
+scratch = tempfile.TemporaryDirectory()
+work, bad, done = Path(scratch.name), 0, []
+drop = strands.Locks.drop
 strands.Locks.drop = lambda take: done.append(take) # keep what the solver wrote, to compare
 
 
@@ -105,6 +108,9 @@ def kept(folder, frames, n):
     return np.array(got)
 
 
+caught(physika, scene('caught', frames=12), seen, 7)
+
+
 NEAR = .02 # m: on the processor two bakes aren't always the same to the last bit, see docs/hair.md
 frames, twice = (1, 5, 13, 22, 30), []
 for disk in False, True:
@@ -115,6 +121,9 @@ for disk in False, True:
     ours = kept(take.folder, frames, 7)
     twice.append(ours)
     where = 'on disk' if disk else 'in the file'
+    # The sphere has 60 guides of seven points, above the automatic card cutoff.
+    expected = cloth.chosen()
+    check(f'{where}: reports the solver device', take.on == expected and got['device'] == cloth.library().devices[expected], take.on, got['device'])
     check(f'{where}: every frame', got['frames'] == 30 and got['unsolved'] <= 1, got)
     check(f'{where}: starts as combed', np.abs(ours[0] - began).max() < 1e-5, np.abs(ours[0] - began).max())
     off = np.abs(seen(o, frames) - ours).max()
@@ -370,6 +379,10 @@ for f in 2, 10, 24:
         continue
     off = np.linalg.norm(now - roots, axis=1).max()
     check(f'thinned by a texture, frame {f}: each root where it grows, each hair as long as it was', off < 1e-4 and abs(lengths / long - 1).max() < .01, off, abs(lengths / long - 1).max())
+strands.Locks.drop = drop
+for take in done:
+    take.drop()
 print('FAILED' if bad else 'all is well', bad)
-sys.stdout.flush()
-os._exit(bool(bad))
+scratch.cleanup()
+if bad:
+    raise AssertionError(f'{bad} hair checks failed')

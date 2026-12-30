@@ -22,6 +22,19 @@ def go_to(scene, frame, subframe=0.):
     scene.frame_set(frame, subframe=subframe)
 
 
+def sample_frame(scene, frame, previous, subframe=0.):
+    """Unbaked rigid worlds only advance through consecutive frames, even for a sparse reader."""
+    world = scene.rigidbody_world
+    if world and world.enabled and not world.point_cache.is_baked:
+        point = world.point_cache
+        start = point.frame_start
+        if previous is not None:
+            start = max(start, previous + 1)
+        for step in range(start, min(frame, point.frame_end + 1)):
+            go_to(scene, step)
+    go_to(scene, frame, subframe)
+
+
 def is_hair(group):
     return any(s.item_type == 'SOCKET' and s.in_out == 'INPUT' and
                s.name == 'Hair' and s.socket_type == 'NodeSocketGeometry'

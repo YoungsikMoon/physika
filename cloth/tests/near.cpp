@@ -2,10 +2,22 @@
 // Closest points against a dense search, also where corners lie on each other,
 // on one line, or nearly so.
 #include "../src/near.h"
+#include "../src/card/layout.h"
 #include <cstdio>
 #include <random>
 using namespace cloth;
 int main() {
+  // A point touches a face that occurs twice, and one more face with the same first edge.
+  struct Contact { int x, y, z, w; };
+  Contact list[] = {{0, 1, 2, 3}, {0, 1, 2, 4}, {0, 1, 2, 3}};
+  int writes[3]{};
+  for (int i = 0; i < 3; i++) {
+    int slot = 0;
+    for (int j = 0; j < 3; j++)
+      slot += sooner(list[j], 1, j, list[i], 1, i);
+    if (slot >= 3 || ++writes[slot] != 1)
+      return printf("duplicate contact slot %d\n", slot), 1;
+  }
   std::mt19937 g(1);
   std::uniform_real_distribution<double> u(-1, 1);
   auto any = [&] { return V3{u(g), u(g), u(g)}; };

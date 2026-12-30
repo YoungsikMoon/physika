@@ -2,11 +2,37 @@
 // Is a flat sheet free of cuts whichever way it is turned, and does the exact
 // sign agree with whole numbers?
 #include "../src/tangle.h"
+#include "../src/part.h"
 #include <cstdio>
 #include <random>
 using namespace cloth;
 
 int main() {
+  // A vertical edge through a face moves with all three corners in the normal direction.
+  V3 x[] = {{}, {1, 0, 0}, {0, 1, 0}, {.25, .25, -1}, {.25, .25, 1}};
+  for (int i = 0; i < 3; i++) {
+    Cut c;
+    if (!through(x, 3, 4, {i, (i + 1) % 3, (i + 2) % 3}, c))
+      return 1;
+    for (int j = 2; j < 5; j++) {
+      double pull = c.pull(j, {0, 0, 1}).z;
+      if (pull != (c.v[j] == 0 ? .5 : .25)) {
+        printf("corner %d moves the cut by %g\n", c.v[j], pull);
+        return 1;
+      }
+    }
+  }
+
+  Scene s;
+  s.cloth = 2;
+  s.rest.resize(2);
+  s.struts.push_back({0, 1, 0, 0, 0});
+  Parting parts(s);
+  parts.start();
+  if (!parts.scene().twin.empty()) {
+    puts("an inactive strut must not open a contact gap");
+    return 1;
+  }
   std::mt19937 rng(4);
   std::uniform_real_distribution<double> u(-1, 1);
   int bad = 0, n = 12;

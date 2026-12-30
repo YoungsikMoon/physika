@@ -55,16 +55,19 @@ struct Stuff {
 // How far apart the sides of a tear start, against the cloth's thickness.
 inline constexpr double ajar = .05;
 
+inline constexpr int cardPoints = 1 << 20; // point indices packed into card contacts
+
 struct Scene {
   // Cloth points come first, then body points.
   int cloth = 0;
   std::vector<V3> rest;      // free of tension, also the starting position
   std::vector<V3> start;     // of cloth points, if they start elsewhere
+  std::vector<double> massArea; // material area before a change of rest shape, per face
   std::vector<double> shrink; // size of the rest shape of each triangle, none: 1
   std::vector<V3> times;      // how many times its fabric's stiffness a triangle has along the threads, in shear and in bending, none: 1
   std::vector<char> pinned;  // cloth points that follow a given path
   std::vector<double> tie;   // N/m, others are drawn to theirs by a spring. None: 0
-  std::vector<char> ghost;   // of each triangle what goes through it: 1 its own fabric or solid, 2 bodies, 4 other fabrics and solids. None: 0.
+  std::vector<char> ghost;   // of each triangle what goes through it: 1 its own sheet, 2 bodies, 4 other sheets. None: 0.
                              // Points and edges are in contact as long as one triangle at them is
   std::vector<int> twin;     // cloth points with the same number were one before the cloth tore there. None: none were
   std::vector<int> weld;     // of cloth points: the first of those that are one, see Lids. None: each is one of its own
@@ -78,6 +81,7 @@ struct Scene {
   int bodyNumber = 0;          // another one is another body, see Solver::load
   double bodyThickness = 1e-3; // added to the cloth's own, both halved
   std::vector<double> layer;   // the same for each body point, if they differ
+  std::vector<std::array<double, 2>> selfContact; // sheet number and half the separation within it
   std::vector<std::array<double, 2>> away; // m that each fabric stays from bodies, and how much of half the body's thickness on top of it. None: half its own, and 1
   double bodyFriction = 0.4;
   std::vector<double> grip;    // the same for each body point, if they differ
@@ -87,15 +91,17 @@ struct Scene {
   std::vector<Load> loads{1}; // the same for all, or one a fabric. A piece holds the filling of its first triangle's
   std::vector<char> settle; // cloth points whose rest shape has jumped: what springs into it keeps no speed. Empty: none
   std::vector<double> blown; // share of the pressure that each triangle feels, none: 1
-  // Cloth points sewn together. Each thread is drawn in from the start, in
-  // about the time that things need to fall as far, and with no more force than
-  // `sewing` and its own `thread`, so it stays open where something is in between or the piece is too
-  // small. Once closed it is knotted and holds like a strip of the cloth itself.
+  // Cloth points sewn together. A thread draws in over the time to fall its
+  // length or two local cell widths, whichever is less. Its pull is limited by
+  // `sewing` and its own `thread`, so it stays open where something is in between
+  // or the piece is too small. Once closed it holds like a strip of the cloth itself.
   std::vector<std::array<int, 2>> seams;
   double sewing = 490; // N per m of seam, the highest load that fabrics are tested at
   std::vector<double> thread; // N, the most that each draws with, none: no limit of its own
   struct Strut { int a, b; double length, pull, push, damping = 0; }; // m, N/m when longer and when shorter, N s/m along it
   std::vector<Strut> struts;
+  struct Limit { int row; double shortest, longest; }; // allowed lengths of a breakable strut, m
+  std::vector<Limit> limits;
   // Nets: points with a mass and struts between them. `net` triangles, those before the skins of solids, weigh nothing and hold
   // nothing: they are where a net touches. One with a corner twice is a wire, with one corner three times a point.
   int net = 0;
@@ -109,6 +115,9 @@ struct Scene {
   struct Place { double volume; std::array<double, 3> at; }; // m3, and where in the cube, 0 to 1
   struct Cell { std::array<int, 8> corner; int stuff; double size; std::array<Place, 8> place; }; // corners x fastest, in the scene's axes at rest
   std::vector<Cell> cells;
+  // Each body has its own skin, even when several use one material.
+  struct Skin { int first, end; std::vector<int> points; int loose; }; // cube corners, original points, separate pieces
+  std::vector<Skin> skins;
   struct Hang { std::array<int, 11> v; std::array<double, 11> w; double k; }; // N/m that keep the sum of w x at 0
   std::vector<Hang> hangs;
 };
@@ -147,6 +156,7 @@ struct Report {
   int local = 0;         // rounds of a few places only
   double friction = 0;   // share by which it still differs from what the contacts give
   int parts = 0;         // steps actually taken
+  int interrupted = 0;   // times the system ended work on the card and the frame was retried
   int unfinished = 0;    // of them on a card, ended above the tolerance
   int cuts = 0;          // pairs of triangles that cut each other at the start
   int soft = 0;          // body points that may give way, another part is there
@@ -154,6 +164,10 @@ struct Report {
   double gap = 0;        // m, smallest. Below 0: not measured
   double tSearch = 0, tNear = 0, tAssemble = 0, tLinear = 0;
   double tSetup = 0; // of tLinear, the preconditioner
+  bool conflict = false;
+  // First accepted substep over a strut limit, before the caller rolls it back.
+  double until = 1; // start of that substep, as a fraction of the interval
+  std::vector<std::pair<int, double>> over; // rows and signed extensions in that trial
 };
 
 class Solver {
@@ -162,6 +176,10 @@ public:
   ~Solver();
   // Move prescribed points (pinned and body) to `target` in time h.
   Report step(double h, const std::vector<V3> &target);
+  void finish(double dt); // after all steps of one frame
+  // Call once on this solver to discard a trial inside a frame. Unlike a
+  // frame checkpoint this keeps the friction passed between substeps.
+  std::function<void()> rollback();
   // Cloth points, then the body's as contact has them: those of the scene and
   // more where the surface is cut finer, with these triangles.
   const std::vector<V3> &position() const;
@@ -172,12 +190,13 @@ public:
   std::vector<Load> &loads(); // one, or one a fabric
   double &air();
   std::vector<char> &settle();
-  void anew(); // before the first step of a frame: friction forgets what it held by, see Self::handed
   // Whether triangle `a` of the cloth and `b` of it, or of the body if `side` is 1, may cut each other: the scene says so, or
   // they belong to skin of a solid that is drawn through itself just there.
   bool passes(int side, int a, int b) const;
   Options &options();         // card and steps may change between steps
   const char *beyond() const; // what a card can't do of this scene as it is now, null: nothing
+  std::vector<V3> &stream(); // m/s per point, empty for a uniform wind
+  std::vector<V3> &magnetic(); // 1/s, v cross B
   std::vector<V3> &field(); // m/s2 on top of gravity, for each cloth point. Empty: none
   // Everything the next step depends on, to go on from there. The Scene may have other
   // fabrics, held points and loads. Points, triangles and seams are the same. A body of another

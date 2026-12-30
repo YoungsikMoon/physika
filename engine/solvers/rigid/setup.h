@@ -146,12 +146,10 @@ struct Field {
   float noise = 0;
   unsigned seed = 0;
   bool project = false;
-  bool curve() const { return shape == "CURVE" || shape == "CURVE_EDGES"; }
   bool points() const {
     return shape == "POINTS" || shape == "PARTICLE_POINT" || shape == "PARTICLE_LINE" ||
            shape == "PARTICLE_PLANE";
   }
-  bool point_force() const { return shape == "POINT" || shape == "PARTICLE_POINT"; }
   int stride() const {
     if (shape == "SURFACE" || shape == "CURVE")
       return 3;
@@ -161,17 +159,9 @@ struct Field {
   bool contributes() const {
     if (type == "NONE" || weight <= 0 || (stride() && geometry.empty()))
       return false;
-    if (type == "GUIDE" || (type == "VORTEX" && !point_force()))
-      return true;
-    if (type == "CHARGE" || type == "LENNARDJ")
-      return flow != 0;
-    if (type == "TEXTURE")
-      return strength != 0;
-    if (strength != 0 || noise > 0)
-      return true;
-    if (type == "DRAG")
-      return damping != 0;
-    return type != "HARMONIC" && type != "FLUID_FLOW" && flow != 0;
+    // Bodies and fluids have no charge, and no radius of their own.
+    if (type == "CHARGE" || type == "LENNARDJ") return flow != 0;
+    return type == "GUIDE" || strength != 0 || damping != 0 || flow != 0 || noise > 0;
   }
   struct Range {
     float minimum, maximum, power;

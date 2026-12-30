@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#include "cloth_balls.h"
+#include "cloth_crowd.h"
 #include "cloth_links.h"
 #include "cloth_predict.h"
 #include "cloth_pressure.h"
@@ -50,7 +50,7 @@ const Kernel &kernel(U op, bool unpaired = false) {
       rods{"cloth_rods", embedded::cloth_rods, {64, 1, 1}, 31},
       solid{"cloth_solid", embedded::cloth_solid, {64, 1, 1}, 31},
       pressure{"cloth_pressure", embedded::cloth_pressure, {64, 1, 1}, 31},
-      balls{"cloth_balls", embedded::cloth_balls, {64, 1, 1}, 31},
+      crowd{"cloth_crowd", embedded::cloth_crowd, {64, 1, 1}, 31},
       predict{"cloth_predict", embedded::cloth_predict, {64, 1, 1}, 31},
       update{"cloth_update", embedded::cloth_update, {64, 1, 1}, 31},
       response{"cloth_response", embedded::cloth_response, {64, 1, 1}, 31},
@@ -65,7 +65,7 @@ const Kernel &kernel(U op, bool unpaired = false) {
     case 5: case 7: case 8: case 11: return unpaired ? single : response;
     case 10: case 56: return walk;
     case 14: case 15: case 16: return pressure;
-    case 18: case 19: case 50: return balls;
+    case 18: case 19: case 50: return crowd;
     case 20: case 21: case 22: case 23: return solid;
     case 30: case 31: case 32: case 33: case 34: case 35: return rods;
     case 40: case 41: case 42: case 43: case 44: case 45: return links;
@@ -853,7 +853,11 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
   // software Vulkan dispatch for every tree level.
   const bool pureRods = sheets == 1 && model.strands.points.size() == n;
   const bool nativeRods = pureRods && !bodies && !p.fields;
-  const bool hostFits = quality && !bodies && !p.fields && n <= hostVertexLimit && m <= 4096;
+  // Standalone takes and tear streams can use the scripted clock (quality == 0).
+  // Keep that sweep schedule on the existing processor executor.
+  const bool take = fs::is_directory(raw);
+  const bool hostFits = (quality || take || source.growing) && !bodies && !p.fields &&
+      n <= hostVertexLimit && m <= 4096;
   // Without another surface or enabled self-contact, no pair can
   // contribute a correction. Keep the elastic steps and their exact dt.
   const bool contacts = bodies || sheets > 1 || fabrics.front().selfGap > 0;
@@ -1078,9 +1082,9 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
   // cursor per lane, independent of the number of overlaps.
   constexpr U contactSlice = 16384;
   constexpr U cursorWords = contactSlice;
-  const U balls = std::any_of(fabrics.begin(), fabrics.end(),
-                              [](const Fabric &f) { return f.ballCount != 0; }) ? n : 0;
-  const U capacity = std::max(m, balls);
+  const U crowd = std::any_of(fabrics.begin(), fabrics.end(),
+                              [](const Fabric &f) { return f.crowdCount != 0; }) ? n : 0;
+  const U capacity = std::max(m, crowd);
   p.nodeLimit = quality && capacity <= 4096 ? 2 * capacity : 4096;
   const U maxRounds = (2 * capacity - 1 + p.nodeLimit - 1) / p.nodeLimit;
   const U samples = bodies ? n + 4 * m : n;
@@ -1169,10 +1173,10 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
   // Clearance consumes the face permutation alone. Append the point
   // permutation only in the uploaded column. Both refits reuse one heap.
   std::vector<U> permutation;
-  if (balls) {
+  if (crowd) {
     permutation = order;
-    permutation.resize(m + balls);
-    buildOrder(permutation.data() + m, balls, x, true);
+    permutation.resize(m + crowd);
+    buildOrder(permutation.data() + m, crowd, x, true);
   }
   std::vector<Vec3> sweepStart;
   // Describe each binding once for both admission and allocation.
@@ -1470,7 +1474,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
     reserve(linkBytes, Memory::readback);
   }
   if (!chambers) model.chambers.emplace_back();
-  View gas, springs;
+  View springs;
   const bool solidPlastic = model.plastic && !model.tets.empty();
   std::vector<double> hardening(solidPlastic ? tetOrder.size() : 0);
   demand.host += tetOrder.size()*sizeof(U) + hardening.size()*sizeof(double);
@@ -1603,8 +1607,6 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
       }
     }
   };
-  std::vector<float> history(12ull * chambers);
-  size_t historyBytes = history.size() * sizeof(float);
   auto &hair = model.strands;
   const U guides = hair.directors.size();
   auto bits = [](float v) {
@@ -1696,7 +1698,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
       {quality ? 2 * n : n, 12},
       {n, 12, nullptr, Memory::device, &velocity},
       column(w), yielding ? initial(edges, springs) : column(edges), column(faces), column(fracture.ranges),
-      column(incident), column(balls ? permutation : order),
+      column(incident), column(crowd ? permutation : order),
       {2 * capacity, 24}, {n, p.fields ? 20u : 16u, nullptr, Memory::device, &fieldPoints},
       initial(far, c.distance), initial(empty, c.normal), initial(empty, c.velocity),
       initial(x, pinStart), initial(x, pinEnd), column(nodes),
@@ -1707,8 +1709,8 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
       {p.rowBase + 3ull * graphSize, 16, nullptr, Memory::device, &support},
       {p.fields ? n : 1u, 28, nullptr, Memory::device, &loads},
       column(model.blocks), column(model.chambers),
-      {scratch, pureRods ? 16u : 80u},
-      {model.chambers.size(), 48, nullptr, Memory::device, &gas},
+      {scratch, 16u},
+      {model.chambers.size(), 4},
       {elements.size() + 6ull * graphSize, sizeof(U), nullptr, Memory::device, &extension},
       // Collider IDs are internal to the point service.
       {samples, 8, nullptr, Memory::device, &c.id}};
@@ -1723,11 +1725,10 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
   const size_t supportBytes = 32ull * n + 16ull * supportCount;
   stageBytes = std::max<uint64_t>(stageBytes, supportBytes);
   reserve(supportBytes, Memory::readback);
-  if (chambers) reserve(historyBytes, Memory::readback);
   reserve(stageBytes, Memory::upload);
   // Host walks finish in a single pass. Give each density query one
   // cache line of ordered candidate IDs plus a packed position snapshot.
-  const U neighbors = host && !small && pureRods && balls ? 19*n : 0;
+  const U neighbors = host && !small && pureRods && crowd ? 19*n : 0;
   float densitySlack = 0;
   if (neighbors) {
     float reach2 = nodes.front().h2;
@@ -1740,7 +1741,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
   // Small host sheets have at most 4096 faces. Keep enough ordered
   // candidates for several layers without changing the rebuild cadence.
   const U nearby = small && !pureRods && contacts ? (trackSupport ? 64 : 16) : 0;
-  U certificates = small || (host && pureRods && contacts && !balls) ? (1 + nearby) * m : 0;
+  U certificates = small || (host && pureRods && contacts && !crowd) ? (1 + nearby) * m : 0;
   const U requests = host && contacts && !pureRods ? m : 0;
 
   reserve(12ull * n, Memory::readback);
@@ -1752,7 +1753,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
   // rebuild word and a reference position per vertex. Budget the mandatory
   // storage first so a cache cannot make an otherwise valid mesh too large.
   size_t arena = 1ull + requests + std::max({cursorWords, neighbors, certificates});
-  if (!host && trackSupport && !balls) {
+  if (!host && trackSupport && !crowd) {
     for (U width = 32; width; width /= 2) {
       size_t words = 2ull + (width + 1ull)*m + 3ull*n;
       size_t bytes = sizeof(U)*std::max(arena, words);
@@ -1799,7 +1800,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
       kernels.push_back(kernel(5, unpaired));
     }
     if (chambers) kernels.push_back(kernel(14));
-    if (balls) kernels.push_back(kernel(18));
+    if (crowd) kernels.push_back(kernel(18));
     if (!model.tets.empty()) kernels.push_back(kernel(20));
     if (guides) kernels.push_back(kernel(30));
     if (linkCount) kernels.push_back(kernel(40));
@@ -2000,7 +2001,6 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
     if (yielding) {
       io.array(committedMetric.data(), committedMetric.size());
     }
-    if (chambers) io.array(history.data(), history.size());
     if (guides) {
       io.array(elements.data()+elements[1], rodBytes/sizeof(U));
       if (io.reading())
@@ -2116,7 +2116,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
     // Keep both ends in solver coordinates. At rest the first authored
     // displacement can disambiguate coincident surfaces moving apart.
     bool initial = contacts && !ctx.previous->tick.k;
-    // A fully prescribed standalone panel can still move. Blender's
+    // A fully prescribed standalone panel can still move. A host's
     // auxiliary collision objects do not need collider-collider checks.
     bool movingPins = false;
     for (U i = 0; contacts && i < n; ++i)
@@ -2139,8 +2139,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
       U id = linkCount ? elements[elements[linkSection+2]+i] : 0;
       float firstTarget = id ? links[id-1].start.rest : ch.target;
       float lastTarget = id ? links[id-1].end.rest : ch.target;
-      double required = model.chamberRates[i].required(ch, fabrics[owner[ch.root]],
-                                                       firstTarget, lastTarget, fps);
+      double required = chamberSteps(model, ch, last.get<float>("local", 3), firstTarget, lastTarget, fps);
       U rate = admitSteps(required, materialLimit);
       baseSteps = std::max(baseSteps, rate);
       contactSteps = std::max(contactSteps, rate);
@@ -2253,7 +2252,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
                     "velocity");
       return required;
     };
-    const bool boundMotion = quality && (contacts || balls || rigidContact);
+    const bool boundMotion = quality && (contacts || crowd || rigidContact);
     if (boundMotion) {
       U required = motionSteps(static_cast<const Vec3 *>(last.data(1)));
       if (required > steps) {
@@ -2337,7 +2336,6 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
         if (linkCount) elements[linkSection+5] = steps * p.stride;
         f.step.upload(extension, {elements.data(), elements.size() * sizeof(U)});
       }
-      if (chambers) f.step.upload(gas, {history.data(), historyBytes});
       f.step.upload(support, {held.data(), supportBytes});
       f.step.upload(pos, {last.get<float>("local", 3), 12ull * n});
       f.step.upload(velocity, {v.data(), 12ull * n});
@@ -2456,11 +2454,11 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
           dispatch(14, blocks);
           dispatch(15, chambers);
         }
-        if (balls) {
-          dispatch(18, balls);
-          refit(balls);
-          dispatch(50, balls);
-          dispatch(19, balls);
+        if (crowd) {
+          dispatch(18, crowd);
+          refit(crowd);
+          dispatch(50, crowd);
+          dispatch(19, crowd);
         }
         dispatch(0, n);
         dispatch(1, n);
@@ -2666,8 +2664,7 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
         f.storage.resize(saved);
         if (crossing) break;
       }
-      // Also validate the final projected shell. Pass 15's history is
-      // needed for the next step, so only check the volume here.
+      // Also validate the final projected shell. Only check the volume here.
       if (chambers) {
         dispatch(14, blocks);
         dispatch(16, chambers);
@@ -2697,7 +2694,6 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
         rods.bytes = rodBytes;
         nextElements = f.read<U>(rods);
       }
-      auto nextGas = chambers ? f.read<float>(gas.pages[0]) : nullptr;
       auto nextSupport = f.read<float>(support.pages[0]);
       auto speed = f.read<float>(velocity.pages[0]);
       auto flag = visits.pages[0];
@@ -2820,7 +2816,6 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
         elements[acquired+i] = nextAcquired[i] == 1;
       compression.next = forecast;
       if (guides) std::memcpy(elements.data()+elements[1], nextElements, rodBytes);
-      if (chambers) std::memcpy(history.data(), nextGas, historyBytes);
       std::memcpy(held.data(), nextSupport, supportBytes);
       if (yielding) {
         updateMetric(data);
@@ -2869,7 +2864,6 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
                 1};
   // A prepared take directory supplies the host's exact rational clock
   // and initial topology. Blender consumes the same generations as raw XYZ.
-  const bool take = std::filesystem::is_directory(raw);
   vsim::Directory output{raw};
   vsim::Catalog catalog;
   if (take) {

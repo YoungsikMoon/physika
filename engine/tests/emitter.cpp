@@ -149,22 +149,54 @@ int main() {
       if (volume && tint[3*x]!=.75f) return 25;
     }
   }
-  // An opposite inlet cancels the existing contrast even if its
-  // magnitude is smaller. Replenishing the same sign is idempotent.
+  // A source holds a temperature. It heats what is colder and cools what
+  // is warmer towards it, never past it, and changes nothing once it is there.
   w={1,0,.5f,1,1,1,0};
   w.flameLow_0=150;
-  for(float contrast:{-100.f,50.f}) {
+  for(float contrast:{-100.f,50.f}) for(float held:{0.f,contrast}) {
     lattice.fill(0);
     EmitterSample sample{{0,0,0},1,{0,0,0},0,1,0,.08f,293+contrast,0,.25f,0,1};
     std::memcpy(lattice.data(),&sample,sizeof(sample));
-    before[0]=-50-contrast;
-    // The previous flow already modified the same parcel.
-    q[0]={0,0,500,0};
+    before[0]=held;
+    q[0]={0,0,held,0};
     smoke_samples(&range,nullptr,&mesh);
-    if(q[0].z!=-50 || q[0].y!=.02f) return 23;
-    before[0]=q[0].z=contrast;
+    if(std::abs(q[0].y-.02f)>1e-6f || q[0].z<std::min(held,contrast)-1e-3f || q[0].z>std::max(held,contrast)+1e-3f) return 23;
+    if(held!=contrast ? q[0].z==held : std::abs(q[0].z-contrast)>1e-3f) return 24;
+  }
+  // A later half-covered inlet replaces the first target, even across
+  // separate dispatches. A pair of half steps must give the same exposure.
+  auto overlap=[&](int parts,float fuel,float last) {
+    q[0]={};
+    for(int step=0;step<parts;++step) {
+      w.begin_0=float(step)/(24*parts);
+      w.end_0=float(step+1)/(24*parts);
+      before[0]=q[0].z;
+      for(float contrast:{100.f,last}) {
+        EmitterSample sample{{0,0,0},1,{0,0,0},0,1,1,fuel,293+contrast,0,.5f,0,1};
+        std::memcpy(lattice.data(),&sample,sizeof(sample));
+        smoke_samples(&range,nullptr,&mesh);
+      }
+    }
+    return q[0].z;
+  };
+  for (unsigned absolute:{0u,1u}) for (float fuel:{0.f,.08f}) {
+    w.absolute_0=absolute;
+    for (float last:{200.f,50.f,-100.f}) {
+      float single=overlap(1,fuel,last), split=overlap(2,fuel,last);
+      float expected=absolute && fuel==0 ? last : .5f*last;
+      if (!(std::abs(single-expected)<=1e-4f && std::abs(split-single)<=1e-4f)) return 27;
+    }
+  }
+  w.absolute_0=1;
+  // A thin isothermal source sets the same contrast at every nonzero
+  // coverage, immediately. Only the density sees the footprint.
+  for (float a:{0.f,.087f,.492f,.996f,1.f}) for (float contrast:{-100.f,0.f,100.f}) {
+    q[0]={0,0,30,0};
+    before[0]=30;
+    EmitterSample sample{{0,0,0},1,{},0,1,1,0,293+contrast,0,a,0,1};
+    std::memcpy(lattice.data(),&sample,sizeof(sample));
     smoke_samples(&range,nullptr,&mesh);
-    if(q[0].z!=contrast) return 24;
+    if(q[0].x!=a || q[0].z!=(a>0 ? contrast : 30.f)) return 28;
   }
   return 0;
 }

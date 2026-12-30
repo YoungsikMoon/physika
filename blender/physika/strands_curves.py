@@ -146,7 +146,10 @@ class CurvesGroom(strands.Groom):
                 break
             got, self.boundary = new, i + 1
         if (ours or there) and self.boundary < until:
-            raise Refused(f'{mods[self.boundary].name} changes how many hairs or points there are. Move it behind {(ours or there).name}.')
+            changed = mods[self.boundary].name
+            if not ours and there.use_pin_to_last:
+                raise Refused(f'{changed} changes how many hairs or points there are. Remove the {there.name} modifier and bake again.')
+            raise Refused(f'{changed} changes how many hairs or points there are. Move it behind {(ours or there).name}.')
         self.stands = max(1., (len(everything) or len(got[1])) / len(got[1]))
         self.combed(got[0], got[1], np.array(self.now(copy).matrix_world))
         for m in list(copy.modifiers):

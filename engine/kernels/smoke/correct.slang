@@ -22,6 +22,32 @@ float3 correction(uint i,uint j,float flux) {
     return delta;
 }
 
+// The reaction coordinate that crosses the face between x and x+way, for the share `flux` of a cell. Upwind with a limited slope (van Leer,
+// J. Comput. Phys. 32, 1979): second order where it is smooth, and no new extremes. A flame is the root of this coordinate, so what first
+// order smears out of its thin parts is plain to see.
+float reaction(Params c,int3 x,int3 way,uint i,uint j,float flux) {
+    bool leaves=flux>0;
+    uint from=leaves ? i : j, to=leaves ? j : i;
+    if(from==none) return 0;
+    uint behind=traceCell(leaves ? x-way : x+2*way);
+    float value=donor(from).w;
+    if(to==none || behind==none) return value;
+    float ahead=donor(to).w-value, back=value-donor(behind).w;
+    float slope=ahead*back>0 ? sign(ahead)*min(min(2*abs(ahead),2*abs(back)),.5*abs(ahead+back)) : 0;
+    if(slope==0) return value;
+    // Use one donor Courant number across all axes. The limited half-slope
+    // cannot exceed value, so total export is at most C*(2-C)*value <= value.
+    // Reconstruct from the same donor on both sides of a shared face.
+    int3 source=leaves ? x : x+way;
+    float outflow=0;
+    for(uint a=0;a<3;++a)
+        for(uint side=0;side<2;++side) {
+            uint neighbour=traceCell(source+(side==0 ? -1 : 1)*axisVector(a));
+            outflow+=max(0.,courant(c,from,neighbour,a,side));
+        }
+    return value+.5*saturate(1-outflow)*slope;
+}
+
 // Test the worst increase and decrease separately. Then any subset of
 // corrections remains bounded even if an adjacent cell reverts a face.
 uint budgets(Params c,uint i,int3 x) {
@@ -77,6 +103,7 @@ void smoke_correct(uint3 tid:SV_DispatchThreadID) {
         // A conservative donor sweep for the premixed component shares
         // the accepted face flux and time subdivision of the fuel sweep.
         float incoming=0, outgoing=0;
+        float moved=0;
         if(allow!=0 || c.premixed>0) {
             for(uint a=0;a<3;++a)
                 for(uint side=0;side<2;++side) {
@@ -86,6 +113,7 @@ void smoke_correct(uint3 tid:SV_DispatchThreadID) {
                     if(c.premixed>0) {
                         outgoing+=max(0.,flux);
                         if(j!=none && flux<0) incoming-=flux*donor(j).w;
+                        if(c.flameLow>0 && flux!=0) moved+=flux*reaction(c,x,(side==0 ? -1 : 1)*axisVector(a),i,j,flux);
                     }
                     if(j==none || flux==0 || allow==0) continue;
                     float3 delta=correction(i,j,flux);
@@ -99,7 +127,7 @@ void smoke_correct(uint3 tid:SV_DispatchThreadID) {
                 }
         }
         // Rigid feedback integrates burn at a fixed position over this tick.
-        if(c.premixed>0) ready=incoming+max(0.,1-outgoing)*ready;
+        if(c.premixed>0) ready=c.flameLow>0 ? max(0.,ready-moved) : incoming+max(0.,1-outgoing)*ready;
         float4 value=float4(max(0.,q.xy),q.z,ready);
         // Attenuate the accepted mixture, including arrivals. The fourth
         // channel is transported only when it holds premixed fuel.

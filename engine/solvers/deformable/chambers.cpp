@@ -1,27 +1,59 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "solve.h"
+#include "kernels/laws/chamber.h"
 #include <algorithm>
 #include <map>
 
 namespace physika::deformable {
-double ChamberRate::required(const Chamber &ch, const Fabric &mat, float first, float last,
-                             float fps) const {
-  // Over a linear target interval the capped gauge pressure is monotone.
-  // Its magnitude peaks at an endpoint. The gas tangent can peak inside
-  // the interval, just before the cap makes the derivative zero.
-  double cap = std::abs(mat.pressure) + 200.;
-  auto ratio = [&](float target) { return target > 1e-6f ? target / volume : 1.; };
-  double low = ratio(std::min(first, last)), high = ratio(std::max(first, last));
-  auto gauge = [&](double r) { return std::abs(mat.pressure + std::min(r - 1., cap)); };
-  double pressure = ch.scale * std::max(gauge(low), gauge(high));
+double chamberSteps(const Model &model, const Chamber &ch, const float *pose,
+                    float first, float last, float fps) {
+  // Use the committed local pose uploaded to prediction, including on resume.
+  // The same corner lists as the device give grad V averaged over quad diagonals.
+  const auto &points = model.points;
+  const auto &mat = model.surface.materials[points.owner[ch.root]];
+  const auto &incident = model.surface.incident;
+  const float *origin = pose + 3*ch.root;
+  double volume = 0, mobility = 0, inversePatch = 0;
+  for (U j = ch.first; j < ch.first + ch.count; ++j) {
+    const auto &block = model.blocks[j];
+    for (U k = 0; k < block.size; ++k) {
+      U i = incident[block.points+k];
+      const auto &node = points.nodes[i];
+      const float *x = pose + 3*i;
+      double g[3]{};
+      for (U t = node.first; t < node.end; t += 3) {
+        const float *b = pose + 3*incident[t];
+        const float *c = pose + 3*incident[t+1];
+        const float *d = pose + 3*incident[t+2];
+        for (U a = 0; a < 3; ++a) {
+          U u = (a+1)%3, v = (a+2)%3;
+          g[a] += ((double(b[u])-d[u])*(double(c[v])+d[v]-2.*x[v]) -
+                   (double(b[v])-d[v])*(double(c[u])+d[u]-2.*x[u])) / 12;
+        }
+      }
+      // V is homogeneous of degree three about any fixed origin.
+      for (U a = 0; a < 3; ++a) volume += (double(x[a])-origin[a])*g[a];
+      if (!points.pin[i]) {
+        for (double value : g) mobility += value*value*points.inverseMass[i]*node.pressureWeight;
+        inversePatch = std::max(inversePatch, 1. / (double(mat.density)*points.spacing[i]));
+      }
+    }
+  }
+  volume *= ch.orientation / 3.;
+  if (!(float(volume)>0) || !std::isfinite(float(volume)))
+    throw core::Error("cloth.chamber", "Pressure chamber inverted.", "Restore a positive enclosed volume.");
+  // Over a linear target interval pressure and stiffness of the law
+  // peak at an endpoint.
+  float gauge = 0, stiffness = 0;
+  for (float target : {first, last}) {
+    gauge = std::max(gauge, std::abs(chamberPressure(ch.scale, mat.pressure, target, float(volume))));
+    stiffness = std::max(stiffness, chamberStiffness(ch.scale, mat.pressure, target, float(volume)));
+  }
   // For g = grad V, dx = dt² P M^-1 W g. Limit |g^T dx| / |V|
   // to the same 1% as the local kick relative to the shortest free edge.
-  double rate2 = pressure * std::max(inversePatch, mobility / volume) / .01;
+  double rate2 = gauge * std::max(inversePatch, mobility / volume) / .01;
   // Rank-one gas mode, omega² = -dP/dV * g^T M^-1 W g.
-  if (last > 1e-6f && low - 1. <= cap) {
-    double omega2 = ch.scale * std::min(high, cap + 1.) / volume * mobility;
-    rate2 = std::max(rate2, omega2 / 100.);
-  }
+  rate2 = std::max(rate2, stiffness * mobility / 100.);
   return std::sqrt(rate2) / fps;
 }
 
@@ -37,7 +69,7 @@ void buildChambers(Model &model, const std::vector<Pressure> &settings,
   auto fail = [] {
     throw core::Error("cloth.chamber", "Cloth pressure requires closed manifold shells.",
                       "Seal open edges in the positive-weight faces, split pinches and recalculate normals. "
-                      "For open panels set Custom Volume and fluid density to zero.");
+                      "For open panels set Custom Volume to zero.");
   };
   std::vector<U> vertices, faces;
   if (std::none_of(settings.begin(), settings.end(), [](auto &p) { return p.enabled; })) return;
@@ -48,7 +80,6 @@ void buildChambers(Model &model, const std::vector<Pressure> &settings,
     return nodes[f[0]].pressureWeight && nodes[f[1]].pressureWeight && nodes[f[2]].pressureWeight;
   };
   std::vector<std::vector<U>> corners(x.size());
-  std::vector<std::array<double, 3>> gradient(x.size());
   for (U root = 0; root < x.size(); ++root) {
     auto &load = settings[owner[root]];
     if (!load.enabled || nodes[root].chamber) continue;
@@ -89,22 +120,12 @@ void buildChambers(Model &model, const std::vector<Pressure> &settings,
     std::sort(faces.begin(), faces.end());
     // Average both triangulations of each quad. A single diagonal
     // gives two corners twice the load of the others on a flat panel.
-    U begin = s.incident.size();
     double volume = 0;
     auto triangle = [&](U i, U j, U k, U weight) {
-      if (load.density != 0) {
-        U t = s.incident.size();
-        s.incident.insert(s.incident.end(), {i, j, k, weight});
-        for (U v : {i, j, k}) corners[v].push_back(t);
-      }
       auto a = sub(x[i], x[root]), b = sub(x[j], x[root]), c = sub(x[k], x[root]);
       for (U d = 0; d < 3; ++d) {
         U u = (d + 1) % 3, v = (d + 2) % 3;
         volume += weight * a[d] * (double(b[u]) * c[v] - double(b[v]) * c[u]);
-        // One third of the oriented face area per corner (m²).
-        double area = weight * ((double(b[u])-a[u])*(double(c[v])-a[v]) -
-                                (double(b[v])-a[v])*(double(c[u])-a[u])) / 12;
-        for (U point : {i,j,k}) gradient[point][d] += area;
       }
     };
     for (size_t k = 0; k < faces.size(); ++k) {
@@ -115,61 +136,38 @@ void buildChambers(Model &model, const std::vector<Pressure> &settings,
       if (quad) quad = active(diagonal[t] == f[1] ? t + 1 : t - 1);
       if (!quad) {
         triangle(f[0], f[1], f[2], 2);
-        if (load.density == 0)
-          for (U j = 0; j < 3; ++j) {
-            U b = f[(j + 1) % 3], c = f[(j + 2) % 3];
-            corners[f[j]].insert(corners[f[j]].end(), {b, c, c});
-          }
+        for (U j = 0; j < 3; ++j) {
+          U b = f[(j + 1) % 3], c = f[(j + 2) % 3];
+          corners[f[j]].insert(corners[f[j]].end(), {b, c, c});
+        }
       } else {
         if (++k == faces.size() || faces[k] != t + 1) fail();
         U quad[] = {f[0], f[1], f[2], f[5]};
         for (U j = 0; j < 4; ++j) {
           U a = quad[j], b = quad[(j + 1) % 4], c = quad[(j + 2) % 4];
           triangle(a, b, c, 1);
-          if (load.density == 0)
-            corners[a].insert(corners[a].end(), {b, c, quad[(j + 3) % 4]});
+          corners[a].insert(corners[a].end(), {b, c, quad[(j + 3) % 4]});
         }
       }
     }
     volume /= 12;
     if (!std::isfinite(float(volume)) || !float(volume)) fail();
-    U triangles = (s.incident.size() - begin) / 4;
     U points = s.incident.size();
     s.incident.insert(s.incident.end(), vertices.begin(), vertices.end());
-    // Imported material has equal vertex masses. A pin's contribution
-    // to mean acceleration is prescribed, independent of chamber load.
-    // Estimate the pressure kick dt² P / areal density. Limit it to
-    // 1% of the shortest free link. At equilibrium the gauge kick
-    // vanishes but the tangent stiffness of the gas remains.
     float target = load.target < 0 ? float(std::abs(volume)) : load.target;
-    const auto &mat = s.materials[owner[root]];
-    double mobility = 0, inversePatch = 0;
-    U free = 0;
     for (U i : vertices) {
-      if (!model.points.pin[i]) {
-        ++free;
-        for (double g : gradient[i])
-          mobility += g*g * model.points.inverseMass[i] * nodes[i].pressureWeight;
-        inversePatch = std::max(inversePatch, 1. / (double(mat.density) * model.points.spacing[i]));
-      }
       nodes[i].first = s.incident.size();
       s.incident.insert(s.incident.end(), corners[i].begin(), corners[i].end());
       nodes[i].end = s.incident.size();
     }
     U first = model.blocks.size();
     // A uniform load only needs the volume gradient at each point.
-    // A density gradient also needs per-triangle hydrostatic moments.
-    U width = load.density == 0 ? 16 : 128;
-    for (U j = 0; j < std::max(triangles, U(vertices.size())); j += width) {
-      U pointCount = j < vertices.size() ? std::min(width, U(vertices.size()) - j) : 0;
-      model.blocks.push_back({root, begin + 4 * j, j < triangles ? std::min(width, triangles - j) : 0,
-                              points + j, pointCount});
-    }
+    constexpr U width = 16;
+    for (U j = 0; j < vertices.size(); j += width)
+      model.blocks.push_back({root, points + j, std::min(width, U(vertices.size()) - j)});
     rows.push_back({root, first, U(model.blocks.size()) - first, U(vertices.size()),
                     target,
-                    volume < 0 ? -1.f : 1.f, load.scale, load.density,
-                    float(free) / vertices.size()});
-    model.chamberRates.push_back({std::abs(volume), mobility, inversePatch});
+                    volume < 0 ? -1.f : 1.f, load.scale});
   }
   auto &w = model.points.inverseMass;
   for (const auto &e : model.distances.edges) {

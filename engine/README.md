@@ -432,8 +432,8 @@ The Blender importer writes a complete `fluid.field` snapshot for each
 destination tick. An absent snapshot means no field. Rows have the
 `rigid.field` layout with owner zero and three additional columns.
 `grid_origin` (f32x3, m) converts grid locations to world coordinates,
-`velocity_scale` (f32) converts m/s to normalized solver velocity, and
-`impulse_rate` (f32) is the scene frame rate. These values are shared by
+`domain_extent` (f32, m) is the longest side of the domain, and
+`frame_rate` (f32) is the scene frame rate. These values are shared by
 all rows. Fluid fields do not call the host. Combined payloads must fit
 16 MiB. A surface guide uses type 10 and shape 7 with triples of world
 vertices alternating with triples of vertex velocities. Type 13 supplies

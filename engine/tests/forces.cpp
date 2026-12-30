@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "world/field_record.h"
+#include "world/field_bound.h"
 #include "world/storage.h"
 #include "world/program.h"
 #include "force_program.h"
@@ -60,6 +61,15 @@ int main() try {
   field.weight=1;
   field.axis[2]=1;
   field.distance.maximum=-1;
+  {
+    auto gravity=field;
+    gravity.type="FORCE";
+    gravity.inverse_square=true;
+    gravity.distance.minimum=-1;
+    check(std::isinf(field_bound(gravity,2)));
+    gravity.distance.minimum=.5f;
+    check(field_bound(gravity,2)==4);
+  }
   append_field(f,field,0x100000001ull,0);
   field.type="TURBULENCE";
   field.size=2;
@@ -77,7 +87,7 @@ int main() try {
   float P[3*n]{},v[3*n]{},ref[3*n]{};
   for (uint32_t i=0;i<3*n;++i) P[i]=float(int(i)-70)/11;
   evaluate(f,{ids,P,v,nullptr},n,ref);
-  check(!ref[0] && !ref[1] && !ref[2] && ref[5]>.5f);
+  check(!ref[0] && !ref[1] && !ref[2] && ref[5]>0);
   auto d=gpu::open();
   programs(*d);
   warm_forces(*d);

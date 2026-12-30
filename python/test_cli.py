@@ -297,6 +297,14 @@ assert first.pixels[:] != last.pixels[:], "Preview repeated the same frame"
                        env=env, check=True)
         self.assertEqual(self.cli("bake", parented)["frames"], 144)
         self.assertTrue(parented.with_suffix(".baked.blend").exists())
+        # As in a Windows console, whose code page lacks these letters.
+        named = root / "Test \u6771\u4eac \u00e9.blend"
+        named.write_bytes(parented.read_bytes())
+        done = subprocess.run(["physika", "bake", str(named), *self.options], capture_output=True,
+                              env={**env, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn(rb"Test \u6771\u4eac", done.stdout)
+        self.assertTrue(named.with_suffix(".baked.blend").exists())
 
 
 if __name__ == "__main__":

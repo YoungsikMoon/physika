@@ -1,0 +1,17 @@
+Physika wheel
+
+Choose MIT or Apache-2.0 for Physika's standalone Python modules, CLI, engine,
+VSIM codec and cloth and hair library. See physika/LICENSE-MIT and
+physika/LICENSE-APACHE. The engine and codec include third-party components
+under MIT, Apache-2.0, BSD-2-Clause and BSD-3-Clause. See bin/NOTICE and
+bin/Manifold-LICENSE.txt inside physika_cli/extension.zip.
+
+The Blender add-on in physika_cli/extension.zip and its Blender-only modules
+physika/api.py, physika/volume.py and physika/flipbook_render.py are
+GPL-3.0-or-later. See LICENSE in the ZIP. The native tools in bin/ and the
+individual shared modules marked MIT OR Apache-2.0 retain their own terms.
+Plain Python does not import the GPL modules.
+
+The physika-abc helper links Alembic and Imath (BSD-3-Clause). See
+physika/alembic/NOTICE for their terms and the Boost Software License 1.0
+notice accompanying Alembic.

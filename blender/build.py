@@ -1,5 +1,6 @@
 """Build one native engine and package only that platform's extension."""
 import ast
+from collections import Counter
 import base64
 import builtins
 import hashlib
@@ -12,13 +13,8 @@ import shutil
 import subprocess
 import symtable
 import tempfile
+import xml.etree.ElementTree as ET
 from zipfile import ZipFile, ZipInfo
-
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
 
 
 SHARED_MODULES = ("publish.py", "flipbook.py")
@@ -28,6 +24,11 @@ JOBS = os.environ.get("PHYSIKA_JOBS") or str(min(32, os.cpu_count() or 1))  # fe
 
 
 def platform_manifest(path, module, target):
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+
     data = tomllib.loads(path.read_text(encoding="utf8"))
     version = data["version"]
     wheel = f"./wheels/{module}_api-{version}-py3-none-any.whl"
@@ -79,8 +80,6 @@ def cloth_library(target):
     args = ["cmake", "-S", "cloth", "-B", folder, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCLOTH_PROCESSOR_ONLY=OFF"]
     if target == "macos-arm64":
         args += ["-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
-    if target == "linux-x64":
-        args.append("-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++ -static-libgcc")
     if target == "windows-x64":
         args += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
     subprocess.run(args, check=True)
@@ -148,7 +147,7 @@ def build():
             raise ValueError(source)
         for name in ("LICENSE", "__init__.py", "blender_manifest.toml",
                      "buoyancy.py", "liquid.py", "liquid_surface.py",
-                     "cache.py", "debris.py", "dust.py", "volume.py", "worker.py", "flipbook_render.py", "emitters.py", "manta_import.py", "manta_liquid.py", "cloth.py", "cloth_fields.py", "supported.py", "cloth_springs.py", "cloth_panel.py", "soft.py", "soft_panel.py", "strands.py", "strands_curves.py", "strands_panel.py", "tear_playback.py", "dynamics.py", "particles.py", "export.py", "field_data.py", "fields.py", "fracture.py", "impact.py", "preview.py",
+                     "cache.py", "debris.py", "dust.py", "volume.py", "worker.py", "flipbook_render.py", "emitters.py", "manta_import.py", "manta_liquid.py", "cloth.py", "diagonals.py", "cloth_fields.py", "supported.py", "cloth_springs.py", "cloth_panel.py", "soft.py", "soft_panel.py", "strands.py", "strands_curves.py", "strands_panel.py", "tear_playback.py", "dynamics.py", "particles.py", "export.py", "field_data.py", "fields.py", "fracture.py", "impact.py", "preview.py",
                      "cut.py", "records.py", "relief.py", "schema.py", "physika_vsim.py", "identity.py", "intent_v2.py", "take.py"):
             if (source / name).is_symlink():
                 raise ValueError(name)
@@ -171,6 +170,10 @@ def build():
         shutil.copy2(Path("engine/build/physika_vsim_native.bin"), binary)
         library = cloth_library(target)
         shutil.copy2(library, binary / named(library))
+        licences = addon / "bin/cloth"
+        licences.mkdir()
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            shutil.copyfile(Path("cloth") / name, licences / name)
         for name in ("LICENSE-MIT", "LICENSE-APACHE", "NOTICE"):
             shutil.copyfile(Path("engine") / name, addon / "bin" / name)
         shutil.copyfile("engine/build/_deps/manifold-src/LICENSE", addon / "bin/Manifold-LICENSE.txt")
@@ -188,7 +191,37 @@ def tests(archive, *folders):
     meanwhile. If one fails, the zip goes."""
     try:
         for folder in folders:
-            subprocess.run(["ctest", "--test-dir", folder, "--output-on-failure"], check=True)
+            directory = Path(folder).resolve()
+            command = ["ctest", "--test-dir", directory]
+            listing = subprocess.run([*command, "--show-only=json-v1"], check=True,
+                                     stdout=subprocess.PIPE, text=True).stdout
+            registered = Counter(case["name"] for case in json.loads(listing)["tests"])
+            if not registered:
+                raise ValueError(f"{folder} registered zero native tests")
+            # Keep the exact registration, including Python paths that exist
+            # only while the wheel's build environment is active.
+            (directory / "tests.json").write_text(listing, encoding="utf8")
+            junit = directory / "native-tests.xml"
+            junit.unlink(missing_ok=True)
+            completed = subprocess.run([*command, "--output-on-failure", "--no-tests=error", "--output-junit", junit])
+            if not junit.is_file():
+                completed.check_returncode()
+            cases = list(ET.parse(junit).iter("testcase"))
+            for case in cases:
+                if case.get("name") == "apple":
+                    for line in case.findtext("system-out", "").splitlines():
+                        if line.startswith("KNOWN Mac repeat difference "):
+                            print(line, flush=True)
+            completed.check_returncode()
+            reported = Counter(case.attrib["name"] for case in cases)
+            if reported != registered:
+                raise ValueError(f"{folder} native result count {len(cases)}/{registered.total()}, "
+                                 f"missing {list((registered - reported).elements())}, "
+                                 f"extra {list((reported - registered).elements())}")
+            ran = sum(case.get("status") == "run" and case.find("skipped") is None for case in cases)
+            if not ran:
+                raise ValueError(f"{folder} ran zero of {registered.total()} native tests")
+            print(f"Native {folder}: {ran} ran, {len(cases) - ran} skipped, {registered.total()} registered", flush=True)
     except BaseException:
         archive.unlink()
         raise

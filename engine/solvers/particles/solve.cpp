@@ -41,7 +41,7 @@ static U count(std::istream &in,U limit) {
   require(n<=limit);
   return n;
 }
-static world::Forces fields(std::istream &in,U frame,bool &random) {
+static world::Forces fields(std::istream &in,U frame) {
   world::Forces forces{};
   for (U n=count(in,4096); n; --n) {
     Field f{};
@@ -58,7 +58,6 @@ static world::Forces fields(std::istream &in,U frame,bool &random) {
       read(in,geometry.data(),geometry.size());
       f.geometry={reinterpret_cast<const std::byte*>(geometry.data()),geometry.size()};
     }
-    random |= f.noise>0;
     world::append_field(forces,f,0,frame);
   }
   return forces;
@@ -69,7 +68,7 @@ struct Rule { U kind; V target; float distance; V velocity; };
 // as native cache floats. Clip them relative to the current frame in Slang.
 struct Params {
   Settings settings;
-  U frame,randomSeed,nodes,rules,fields,ranked,pass,base,sub,sources;
+  U frame,randomSeed,nodes,rules,fields,unused,pass,base,sub,sources;
 };
 static_assert(sizeof(Params)==144 && sizeof(Rule)==32);
 
@@ -81,6 +80,9 @@ static void checkStep(U code) {
                                                 : "Could not resolve continuous particle contact.",
                     "Check for intersecting or collapsing colliders and increase subframes.");
 }
+
+// Other numbers in each step of a frame.
+static U stepSeed(U seed,U sub) { return seed+0x9e3779b9u*sub; }
 
 // Each independent range gets its own fault word.
 static void hostStep(GlobalParams_0 bindings,U n,U workers) {
@@ -101,18 +103,6 @@ static void hostStep(GlobalParams_0 bindings,U n,U workers) {
   U error=run(0);
   for(auto &job:jobs) error=std::max(error,job.get());
   checkStep(error);
-}
-
-// Inactive rows consume no random numbers. Once deaths can leave
-// holes, rank the surviving draws in cache order for either executor.
-static void drawRanks(const std::vector<Life> &life,const Params &cfg,U *rank) {
-  U next=0;
-  float from=float(cfg.sub)/cfg.settings.steps,to=float(cfg.sub+1)/cfg.settings.steps;
-  float origin=float(cfg.frame-1);
-  for(auto l:life) {
-    *rank++=next;
-    if(l.birth-origin<to && l.death-origin>from) ++next;
-  }
 }
 
 // Balanced k-d tree over the current snapshot. Each internal median stores
@@ -196,8 +186,7 @@ class DeviceState {
     chunks.push_back(std::move(init));
     run();
   }
-  void step(U frame,U previousSeed,U currentSeed,const Surface &surface,const std::vector<Emission> &motion,U ruleCount,const std::vector<U> &brain,
-            const std::vector<Life> &times,bool ranked,
+  void step(U frame,U seed,const Surface &surface,const std::vector<Emission> &motion,U ruleCount,const std::vector<U> &brain,
             const world::Forces &forces,bool neighbours,Take &take) {
     const auto &mesh=surface.triangles();
     const auto &tree=surface.nodes();
@@ -217,9 +206,9 @@ class DeviceState {
     size_t alignment=d.limits().alignment;
     size_t stride=(sizeof(Params)+alignment-1)/alignment*alignment;
     auto params=allocate(stride*batch,gpu::Memory::upload);
-    auto order=allocate(neighbours || ranked ? 4ull*s.count : 4,gpu::Memory::upload);
+    auto order=allocate(neighbours ? 4ull*s.count : 4,gpu::Memory::upload);
     for(U sub=0;sub<s.steps;++sub) {
-      Params cfg{s,frame,sub+1==s.steps ? currentSeed : previousSeed,U(tree.size()),ruleCount,forces.count,ranked,
+      Params cfg{s,frame,stepSeed(seed,sub),U(tree.size()),ruleCount,forces.count,0,
                  0,0,sub,U(motion.size())};
       auto dispatch=[&](U pass) {
         cfg.pass=pass;
@@ -239,10 +228,6 @@ class DeviceState {
       if(frame==1 && !sub && !motion.empty()) {
         dispatch(4);
         p.swap(nextP); v.swap(nextV);
-      }
-      if(ranked) {
-        if(!chunks.empty()) run(true);
-        drawRanks(times,cfg,static_cast<U*>(order->mapped()));
       }
       if(neighbours) {
         chunks.push_back({"flock positions",s.count,{gpu::Copy{p->view(),readP->view()},
@@ -297,9 +282,8 @@ int solve(const Path &input,const Path &dir,int threads,bool gpuDevice) {
   read(in,p.data(),n); read(in,v.data(),n); read(in,size.data(),n); read(in,life.data(),n);
   std::vector<Emission> motion(count(in,s.frames));
   read(in,motion.data(),motion.size());
-  float firstBirth=life.front().birth,firstDeath=life.front().death;
+  float firstBirth=life.front().birth;
   for(auto l:life) {
-    firstDeath=std::min(firstDeath,l.death);
     firstBirth=std::min(firstBirth,l.birth);
     if(!(l.birth>=1 && l.death>l.birth && l.lifetime>0 && std::isfinite(l.death) &&
          std::isfinite(l.lifetime) && std::abs(double(l.death)-l.birth-l.lifetime)*s.steps<=.5))
@@ -317,17 +301,12 @@ int solve(const Path &input,const Path &dir,int threads,bool gpuDevice) {
     require(l.birth==firstBirth && l.lifetime==life.front().lifetime);
   auto device=gpuDevice ? gpu::open() : nullptr;
   std::vector<Bird> flight;
-  std::vector<U> choices;
   if(s.mode==2) {
     read(in,&s.evaluation);
     read(in,&s.fuzz,5);
     require(s.evaluation<=2 && s.fuzz>=0 && s.turn>=0);
     flight.resize(n);
     read(in,flight.data(),n);
-    if(s.evaluation==1) {
-      choices.resize(1024+n);
-      read(in,choices.data(),choices.size());
-    }
   }
   Take take(input,dir,n,s.magic==magic+1,device ? device->limits().identity : "cpu",
             life.data(),p.data(),v.data(),s.frames,flight);
@@ -374,17 +353,14 @@ int solve(const Path &input,const Path &dir,int threads,bool gpuDevice) {
   if(device) state=std::make_unique<DeviceState>(*device,s,p,v,life,size,flight);
   U workers=std::min<U>(std::max(1,threads),1+(n-1)/4096);
   Points outP(device?0:n),outV(device?0:n);
-  U currentSeed=0;
+  U seed=0;
   for(U frame=1;frame<=s.frames;++frame) {
     read(in,&s.gravity);
-    U previousSeed=currentSeed;
-    if(s.mode==2 || s.brownian>0) read(in,&currentSeed);
+    if(s.mode==2 || s.brownian>0) read(in,&seed);
     std::vector<sweep::Triangle> triangles(count(in,10000000));
     read(in,triangles.data(),triangles.size());
 
-    bool random=s.brownian>0;
-    auto forces=fields(in,frame,random);
-    bool ranked=s.mode==1 && random && frame>firstDeath;
+    auto forces=fields(in,frame);
     std::vector<Rule> rules(count(in,1024));
     read(in,rules.data(),rules.size());
     for(auto &rule:rules) {
@@ -401,18 +377,17 @@ int solve(const Path &input,const Path &dir,int threads,bool gpuDevice) {
     bool neighbours=std::any_of(rules.begin(),rules.end(),[](const Rule &r) {
       return r.kind<=1 || (r.kind==4 && r.target.y>0);
     });
-    std::vector<U> brain(8*rules.size()+choices.size());
+    std::vector<U> brain(8*rules.size());
     if(!rules.empty()) std::memcpy(brain.data(),rules.data(),rules.size()*sizeof(Rule));
-    std::copy(choices.begin(),choices.end(),brain.begin()+8*rules.size());
     Surface surface(std::move(triangles),s.dt);
     if(state) {
-      state->step(frame,previousSeed,currentSeed,surface,motion,U(rules.size()),brain,life,ranked,forces,neighbours,take);
+      state->step(frame,seed,surface,motion,U(rules.size()),brain,forces,neighbours,take);
       continue;
     }
     {
       auto &tree=surface.nodes();
       auto &mesh=surface.triangles();
-      Params cfg{s,frame,0,U(tree.size()),U(rules.size()),forces.count,ranked,0,0,0,U(motion.size())};
+      Params cfg{s,frame,0,U(tree.size()),U(rules.size()),forces.count,0,0,0,0,U(motion.size())};
       auto dispatch=[&](U pass) {
         cfg.pass=pass;
         GlobalParams_0 g{
@@ -427,10 +402,9 @@ int solve(const Path &input,const Path &dir,int threads,bool gpuDevice) {
       };
       if(frame==1 && !motion.empty()) dispatch(4);
       for(cfg.sub=0;cfg.sub<s.steps;++cfg.sub) {
-        cfg.randomSeed=cfg.sub+1==s.steps ? currentSeed : previousSeed;
-        if(ranked || neighbours) order.resize(n);
-        if(ranked) drawRanks(life,cfg,order.data());
+        cfg.randomSeed=stepSeed(seed,cfg.sub);
         if(neighbours) {
+          order.resize(n);
           indexBirds(p.data(),order.data(),n);
         }
         dispatch(0);

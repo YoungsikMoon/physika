@@ -331,3 +331,4 @@ if __name__ == "__main__":
         nb = len(bpy.context.scene.rigidbody_world.collection.objects)
         nc = len(bpy.context.scene.rigidbody_world.constraints.objects) if bpy.context.scene.rigidbody_world.constraints else 0
         print(f"MADE {name} bodies={nb} constraints={nc} frames={FRAMES} in {time.monotonic() - t0:.1f}s", flush=True)
+    print("PASS scenes", flush=True)

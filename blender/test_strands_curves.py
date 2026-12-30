@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Curves hair through the add-on: as it is installed, or with PHYSIKA_ADDON=folder PHYSIKA_CLOTH=library. blender -b --factory-startup -P test_strands_curves.py"""
+"""Curves hair through the add-on: as it is installed, or with PHYSIKA_ADDON=folder PHYSIKA_CLOTH=library. blender -b --factory-startup --python-exit-code 1 -P test_strands_curves.py"""
 import importlib
 import os
 import sys
@@ -11,6 +11,7 @@ import numpy as np
 
 sys.path.append(str(Path(__file__).parent)) # after the extension, whose name is that of a folder here
 import cores  # noqa: E402
+from test_caught import caught  # noqa: E402
 
 cores.few()
 
@@ -25,7 +26,8 @@ if not hasattr(bpy.types.ParticleSettings, 'physika_hair'):
 strands, strands_curves = (importlib.import_module(f'{physika.__name__}.{m}') for m in ('strands', 'strands_curves'))
 
 cloth = strands.cloth
-work, bad = Path(tempfile.mkdtemp()), 0
+scratch = tempfile.TemporaryDirectory()
+work, bad = Path(scratch.name), 0
 N, P, FRAMES = 60, 8, 30
 
 
@@ -116,11 +118,46 @@ def seen(o, frames, until=None):
     return got
 
 
+def quick_fur():
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_end = 4
+    bpy.ops.mesh.primitive_uv_sphere_add()
+    assert bpy.ops.object.quick_fur() == {'FINISHED'}
+    groom = bpy.context.object
+    interpolate = 'Interpolate Hair Curves'
+    bpy.ops.wm.save_as_mainfile(filepath=str(work / 'quick-fur.blend'))
+
+    def count():
+        return len(groom.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.curves)
+
+    hairs = count()
+    assert hairs > len(groom.data.curves)
+    if asset_file('geometry_nodes_dynamics_assets.blend'):
+        assert groom.modifiers['Hair Dynamics'].use_pin_to_last
+        try:
+            bpy.ops.physika.bake_strands()
+        except RuntimeError as exc:
+            check('Quick Fur: says to remove Hair Dynamics',
+                  f'{interpolate} changes how many hairs or points there are. Remove the Hair Dynamics modifier and bake again.' in str(exc), exc)
+        else:
+            check('Quick Fur: says to remove Hair Dynamics', False)
+        assert bpy.ops.object.modifier_remove(modifier='Hair Dynamics') == {'FINISHED'}
+
+    assert bpy.ops.physika.bake_strands() == {'FINISHED'}
+    player = strands_curves.modifier(groom)
+    check('Quick Fur: baked before interpolation',
+          player is not None and groom.modifiers.find(player.name) < groom.modifiers.find(interpolate))
+    scene.frame_set(scene.frame_end)
+    check('Quick Fur: all children still visible', count() == hairs, count(), hairs)
+
+
+quick_fur()
 NEAR = .01 # m: on the processor two bakes aren't always the same to the last bit, see docs/hair.md
 frames = 1, 5, 13, 22, FRAMES
 for name, disk, dynamics in ('in the file', False, False), ('on disk', True, False), ("instead of Blender's own", False, True):
     if dynamics and not asset_file('geometry_nodes_dynamics_assets.blend'):
-        print("left out: this Blender has no Hair Dynamics of its own", flush=True)
+        print("SKIP Hair Dynamics: this Blender has no Hair Dynamics of its own", flush=True)
         continue
     o = scene(name.replace("'", ''), dynamics)
     o.physika_strands.disk = disk
@@ -205,6 +242,9 @@ def tuft(name, scale=1., wind=0, far=0, gap=0, spoil=None, sizes=(P,) * 20):
     return o
 
 
+caught(physika, tuft('caught', .01), seen, P)
+
+
 def moved(o):
     scale = bpy.context.scene.unit_settings.scale_length
     got = strands.bake(o)
@@ -237,5 +277,6 @@ try:
 except Exception as e:
     check('Time Stretching is refused', 'Time Stretching' in str(e), e)
 print('FAILED' if bad else 'all is well', bad)
-sys.stdout.flush()
-os._exit(bool(bad))
+scratch.cleanup()
+if bad:
+    raise AssertionError(f'{bad} hair checks failed')

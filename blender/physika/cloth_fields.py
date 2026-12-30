@@ -285,7 +285,12 @@ def _noise(p):
 
 
 def _force(f, p, v):
-    """The field's own force on each point, and what takes away of the speed."""
+    force, drag = field(f, p, v)
+    return (np.cross(v, force) if f['kind'] == 'MAGNET' else force), drag
+
+
+def field(f, p, v):
+    """Force (magnetic induction for MAGNET) and drag at each point."""
     offset = p - f['origin']
     if 'surface' in f: # the nearest place on it to where the point will be
         find, x, t = f['surface']
@@ -363,7 +368,7 @@ def _from(f, p, v, n, offset, delta):
             force, drag = along * k[:, None] + np.cross(a, along) * (k * strength * w)[:, None], drag + (w > 0)
     elif kind == 'MAGNET':
         way = _unit(np.cross(n, delta)) if shape in {'POINT', 'LINE'} else n
-        force = np.cross(v, way) * (strength * w)[:, None]
+        force = way * (strength * w)[:, None]
     elif kind == 'HARMONIC':
         force, drag = (_unit(delta) * f['size'] - delta) * k[:, None], 2 * damping * np.sqrt(abs(strength)) * (w > 0)
     elif kind == 'DRAG':
@@ -378,9 +383,15 @@ def _from(f, p, v, n, offset, delta):
 def pull(fields, p, v, sheet, area, count):
     """Force and loss of speed per area, for each point what the triangles around it hand to it."""
     total, slow = np.zeros_like(p), np.zeros(len(p))
-    way = None
+    way = magnetic = None
     for f in fields:
-        force, drag = _force(f, p, v)
+        force, drag = field(f, p, v)
+        slow += drag
+        if f['kind'] == 'MAGNET':
+            # A velocity belongs to its vertex. Averaging v cross B over
+            # neighbours would let a turning force do work on that vertex.
+            magnetic = force if magnetic is None else magnetic + force
+            continue
         force = force[sheet]
         force = (force.sum(1, keepdims=True) + force) / 4 # what is even in between, handed to the corners
         if f['square']:
@@ -390,5 +401,6 @@ def pull(fields, p, v, sheet, area, count):
         for k in range(3):
             for axis in range(3):
                 total[:, axis] += np.bincount(sheet[:, k], force[:, k, axis] * area, len(p))
-        slow += drag
-    return np.divide(total, count[:, None], out=total, where=count[:, None] > 0), slow # 0 where there is no triangle
+    if magnetic is not None:
+        magnetic[count == 0] = 0
+    return np.divide(total, count[:, None], out=total, where=count[:, None] > 0), slow, magnetic

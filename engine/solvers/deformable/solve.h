@@ -34,8 +34,9 @@ struct Fabric {
   float diffusion = 150;
   U backfaceCull = 0;
   float drag = 0;
-  float aero = 0, ballStiff = 0, ballDamp = 0;
-  U ballCount = 0;
+  // Hair: how hard and how sluggishly guides that come close push each other apart.
+  float crowdStiff = 0, crowdDamp = 0;
+  U crowdCount = 0;
   float contactDrag = 0, angularDamping = 0;
   U includePartnerShell = 0;
   // Nonzero only for a membrane whose unconstrained acoustic target
@@ -53,26 +54,19 @@ struct Node {
   float anchor = -1, span = 1e30f, compliance = 0;
   U chamber = 0, first = 0, end = 0, patch = 0;
   float goalDamping = 0, radius = 0, airDrag = 0;
-  U aeroCount = 0;
   float pressureWeight = 1;
   bool targeted() const { return goal > 0 || goalDamping > 0; }
 };
 struct Pressure {
   bool enabled = false;
-  float target = -1, scale = 0, density = 0;
+  float target = -1, scale = 0;
 };
 struct Block {
-  U root, faces, count, points, size;
+  U root, points, size;
 };
 struct Chamber {
   U root, first, count, size;
-  float target, orientation, scale, density, freeFraction;
-};
-
-// Bind-geometry coefficients for both constant and driven pressure.
-struct ChamberRate {
-  double volume, mobility, inversePatch;
-  double required(const Chamber &, const Fabric &, float first, float last, float fps) const;
+  float target, orientation, scale;
 };
 
 struct Points {
@@ -195,7 +189,6 @@ struct Model {
   // A Blender modifier owns one simulated sheet even when fully pinned.
   // Standalone owner roles are independent of the integration clock.
   U modifierSheet = UINT32_MAX;
-  std::vector<ChamberRate> chamberRates{};
   bool isCloth(U sheet) const {
     return surface.dynamic[sheet] || sheet == modifierSheet;
   }
@@ -217,6 +210,7 @@ inline U admitSteps(double demand, U limit, const char *path = "") {
   }
   return U(steps);
 }
+double chamberSteps(const Model &, const Chamber &, const float *pose, float first, float last, float fps);
 void buildChambers(Model &, const std::vector<Pressure> &, const std::vector<U> &, double &);
 
 // The adapter streams one rigid asset at a time, then one sample per

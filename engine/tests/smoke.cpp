@@ -735,7 +735,7 @@ int main(int argc, char** argv) try {
     // A row of sinks still needs dispatch and transport tiles but cannot
     // create a pressure plume. The same row of sources needs 8 tiles of
     // clearance at each end even on the very first tick.
-    for (int mode : {2,1,3}) {
+    for (int mode : {2,1,3,4,5,6}) {
       auto in=vsim::load(read("manifest.json"),read("scene.json"),cb.read);
       Record fire{"fire","row","wood",{"A"},
                   {{"amount",0},{"voxel",.25f},{"turbulence",0},{"start",0},{"duration",0},
@@ -747,21 +747,25 @@ int main(int argc, char** argv) try {
       row.sample[8]=.1f;
       row.sample[11]=mode==2 ? 293.f : 350.f;
       row.sample[13]=1;
-      row.sample[14]=float(mode);
+      row.setEvent(mode==2 ? 2 : 1,0,.1);
       for (int i=0;i<32;++i) row.particles.push_back({2.f*i+1,1,1,.125f,0,0,0,1});
-      if (mode==3) {
-        // A drain switches off before a geometry pulse in the same tick.
-        // One outer step without an explicit switch would erase the pulse.
+      if (mode>=3) {
+        // A drain switches off before the pulse, or absorbs it afterwards
+        // in a slice between adjacent doubles (no representable midpoint).
         in.clock=Clock(Rational("0"),{{1,Rational("1/20")}});
-        row.sample[7]=.035f;
+        // Mode 6 emits precisely at the start of the drain slice.
+        row.setEvent(1,mode==6 ? .03125 : mode==5 ? .025 : .035,.1);
         row.sample[9]=1;
         row.sample[11]=293;
-        row.sample[14]=1;
         fire.flows.push_back(row);
-        row.sample[7]=0;
-        row.sample[8]=.015f;
         row.sample[9]=0;
-        row.sample[14]=2;
+        if (mode==3) row.setEvent(2,0,.015);
+        else {
+          in.gravity={}; // Keep the pulse in the drain footprint.
+          // The two .03 timestamps also round to one tick fraction.
+          double t=mode==6 ? .03125 : mode==4 ? .04 : .03;
+          row.setEvent(2,t,std::nextafter(t,1.));
+        }
       }
       fire.flows.push_back(row);
       WorldInfo info{1,1,0,0,0};
@@ -773,11 +777,12 @@ int main(int argc, char** argv) try {
       Callbacks callbacks;
       callbacks.read=cb.read;
       callbacks.sample=[&](const Generation& g) {
-        if (g.tick.k && mode==3) {
+        if (g.tick.k && mode>=3) {
           auto& grid=g.grids.at("fire.0");
           auto rho=grid.values.get<float>("density");
-          if (!grid.keys.count() || *std::max_element(rho,rho+512*grid.keys.count())<.9f)
-            throw std::runtime_error("Inactive outflow removed a later pulse");
+          float peak=grid.keys.count() ? *std::max_element(rho,rho+512*grid.keys.count()) : 0;
+          if (mode==3 && peak<.9f) throw std::runtime_error("Inactive outflow removed a later pulse");
+          if (mode>=4 && peak>0) throw std::runtime_error("Active outflow missed a pulse");
           return true;
         }
         if (g.tick.k && g.grids.at("fire.0").keys.count()!=(mode==2 ? 306 : 432))
@@ -816,11 +821,10 @@ int main(int argc, char** argv) try {
     fire.closed=sealed ? 63 : 60;
     MeshFlow charge{};
     charge.tick=1;
-    charge.sample[8]=.05f;
+    charge.setEvent(1,0,.05);
     charge.sample[10]=fuel;
     charge.sample[11]=fuel ? 1200 : 293;
     charge.sample[13]=1;
-    charge.sample[14]=1;
     charge.particles.push_back({-.75f,1.25f,1.f,.75f,0,0,0,1});
     fire.flows.push_back(charge);
     in.records={fire};

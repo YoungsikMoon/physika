@@ -39,7 +39,7 @@ struct Result {
   size_t saves = 0, warnings = 0;
   uint64_t unspent = 0;
   int status = VS_ERROR;
-  std::string report, error;
+  std::string report, error, code;
   bool ok = false, skipped = false;
   bool has(const std::string &text) const { return report.find(text) != std::string::npos; }
   // What the report says that one can go on from is what lies there.
@@ -125,8 +125,9 @@ static Result bake(const Path &source, bool (*wanted)(const vs_world &) = nullpt
       r.ok = r.status == VS_OK;
     } catch (const std::string &json) {
       r.error = json;
+      r.code = vsim::Json(json).root()["code"].str();
     } catch (const Error &e) {
-      r.error = e.code;
+      r.error = r.code = e.code;
     } catch (const std::exception &e) {
       r.error = e.what();
     }
@@ -150,9 +151,16 @@ int main(int argc, char **argv) try {
 #ifndef _WIN32
   std::signal(SIGXFSZ, SIG_IGN);
 #endif
-  const Path fire = argv[1], pair = argv[2], root = argv[3];
-  fs::remove_all(root);
-  fs::create_directories(root);
+  const Path fire = argv[1], pair = argv[2], parent = argv[3];
+  fs::create_directories(parent);
+  // Only remove a directory this invocation created, even on a repeated CTest run.
+  Path root = parent / "checkpoint-test";
+  for (unsigned i = 1; !fs::create_directory(root); ++i)
+    root = parent / ("checkpoint-test-" + std::to_string(i));
+  struct Scratch {
+    Path path;
+    ~Scratch() { std::error_code ec; fs::remove_all(path, ec); }
+  } scratch{root};
   take = root / "take";
 
   // Only a bake on the Mac's graphics keeps one on its way.
@@ -249,7 +257,7 @@ int main(int argc, char **argv) try {
   std::ofstream(pour / "manifest.json", std::ios::binary) << manifest;
   auto whole = bake(pour, never);
   if (!whole.ok) {
-    check(whole.last < 0, "a pour that ended");
+    check(whole.last < 0 && whole.code == "gpu.absent", "liquid startup or bake failed: " + whole.error);
     std::cout << "SKIP a cancel within a frame: no device for a liquid\n";
   } else {
     for (int every : {0, 4}) {
@@ -269,13 +277,19 @@ int main(int argc, char **argv) try {
 
   // A disk that is full in frame 5, right after the checkpoint of frame 4, and a report that finds no room: what one can
   // resume from stays, and the error is that of the disk.
-  const auto fours = [](Bake &b) { b.every = 4; };
-  uintmax_t low = 1, high = same;
-  while (high - low > 1) {
-    auto room = low + (high - low) / 2;
-    (bake(fire, never, room, fours).last > 4 ? high : low) = room;
-  }
-  auto ended = bake(fire, unreported, low, fours);
+  // Disk use is not monotone in the initial budget. A smaller disk
+  // can skip a large gas checkpoint and then fit many more frames.
+  // Have another writer use the remaining space as tick 5 starts.
+  auto ended = bake(fire, unreported, same, [](Bake &b) {
+    b.every = 4;
+    b.progressed = [](const char *json) {
+      if (tick_of(json) == 5) {
+        auto &world = *baking->volumes.world;
+        charge_output(world, disk_left(world));
+      }
+      return 0;
+    };
+  });
   check(ended.last == 4 && ended.status == VS_ERROR, "the disk isn't full in frame 5, but after " + std::to_string(ended.last));
   check(ended.files.count("checkpoints/000004.json") && ended.files.count("packs/checkpoint-000004.pack"),
         "a report took the checkpoint that was asked for");
@@ -302,6 +316,9 @@ int main(int argc, char **argv) try {
       kept_all &= asked.files.count("checkpoints/" + vsim::pack_name(k) + ".json") || asked.warnings;
     // What a host's fields need stays, as in 0.4.0, whatever a frame would like.
     auto host = bake(fire, always, room, [](Bake &b) { b.sampled = always; });
+    for (const auto *result : {&without, &with, &asked, &alone, &host})
+      check(!result->skipped || plain.skipped, "gas lost its device during the disk sweep with " +
+            std::to_string(room) + " bytes, last tick " + std::to_string(result->last) + ": " + result->error);
     check(host.last < 1 || indexes(host.files), "a host's checkpoint is gone with " + std::to_string(room) + " bytes");
     check(with.ok == without.ok && with.last >= without.last, "frames lost to a checkpoint with " + std::to_string(room) + " bytes");
     if (!with.ok) ++full;
@@ -314,7 +331,7 @@ int main(int argc, char **argv) try {
   check(kept_all, "a checkpoint that was asked for is gone, without a word");
   std::cout << "PASS checkpoints: " << (useful ? "kept" : "none") << " here, disk full in " << full << " of " << steps + 2
             << ", without the last one in " << late << std::endl;
-  return 0;
+  return whole.ok ? 0 : 77;
 } catch (const std::exception &e) {
   std::cerr << "FAIL " << e.what() << std::endl;
   return 1;

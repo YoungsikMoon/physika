@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Shared by the extension and the standalone CLI. No Blender imports."""
 from copy import deepcopy
 from difflib import get_close_matches

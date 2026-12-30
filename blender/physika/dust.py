@@ -27,9 +27,14 @@ def remove(obj):
     data = obj.data
     bpy.data.objects.remove(obj, do_unlink=True)
     if not data.users:
-        material = data.materials[0] if data.materials else None
+        # The artist may have replaced the slot. Only retire datablocks
+        # created for this volume, never infer ownership from the slot.
+        # Remap Users moves this pointer too, so the material must bear
+        # our mark as well.
+        material = data.get("physika_volume_material")
         bpy.data.volumes.remove(data)
-        if material and not material.users:
+        if (isinstance(material, bpy.types.Material) and not material.users
+                and material.get("physika_generated")):
             tree = material.node_tree
             groups = {node.node_tree for node in tree.nodes if node.type == 'GROUP'
                       and node.node_tree and node.node_tree.get("physika_volume")} if tree else set()
@@ -153,6 +158,8 @@ def install(settings, path, scene, first, last, destination=None):
             data.sequence_mode = 'CLIP'
             configure(data)
             material = bpy.data.materials.new(label)
+            material["physika_generated"] = True
+            data["physika_volume_material"] = material
             data.materials.append(material)
             albedo = (.08, .065, .05) if fire else COLORS[row["material"]]
             shader(material, row.get("albedo", albedo), fire, row["voxel"])

@@ -10,6 +10,7 @@ import numpy as np
 from physika import _addon as addon
 
 intent = import_module(".intent_v2", addon.__package__)
+host = import_module(".records", addon.__package__)
 codec = import_module(".physika_vsim", addon.__package__)
 schema = import_module(".schema", addon.__package__)
 fields = import_module(".fields", addon.__package__)
@@ -125,12 +126,12 @@ def write(path, world, *rows):
     render = SimpleNamespace(fps=world.fps, fps_base=world.fps_base)
     objects = list(entries.values())
     registry = codec.Encoded(objects)
-    with patch.object(intent.identity, "allocate", return_value=(objects, list(pieces), entries, registry)):
+    with patch.object(host, "allocate", return_value=(objects, list(pieces), entries, registry)):
         class Scene(dict):
             pass
         scene = Scene()
         scene.render = render
-        w = intent.Writer(scene, [], [], [], records, world.first, world.last)
+        w = host.Writer(scene, [], [], [], records, world.first, world.last)
 
     gravity, scale, stepping = world.gravity, world.scale, (world.steps, world.iterations)
     changes = {f: (g, s) for f, g, s in groups["gravity"]}

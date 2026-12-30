@@ -248,9 +248,11 @@ int main(void) {
   static const int sides[36] = {0,2,1,1,2,3, 4,5,6,5,7,6, 0,1,4,1,5,4, 2,6,3,3,6,7, 0,4,2,2,4,6, 1,3,5,3,7,5};
   cloth_solid jelly = {.density = 1000, .young = 2e4, .damping = .02, .friction = .5, .thickness = 2e-3}, two[2] = {jelly, jelly};
   cloth_fabric f = {.density = .2, .warp = 1000, .weft = 1000, .shear = 30, .bend_warp = 1e-5, .bend_weft = 1e-5, .friction = .4, .thickness = 1e-3, .drag = 2};
-  for (int c = 0; c < 2; c++) {
+  const char *half = getenv("PHYSIKA_HALF");
+  int only = half && !strcmp(half, "card");
+  for (int c = only; c < (half && !strcmp(half, "processor") ? 1 : 2); c++) {
     const char *device = c ? CARD_ : "cpu";
-    if (c && strncmp(cloth_devices(), CARD_, strlen(CARD_))) { puts("no card here"); break; }
+    if (c && strncmp(cloth_devices(), CARD_, strlen(CARD_))) { puts("SKIP card: no card here"); if (only) return 77; break; }
     thicker(device, f, sides);
     calm(device, f, jelly, plane, sides);
     board(device, f, sides);

@@ -12,8 +12,7 @@ import bpy
 import numpy as np
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 
-from .intent_v2 import Writer
-from .records import validate_targets
+from .records import Writer, validate_targets
 from .schema import Error
 
 

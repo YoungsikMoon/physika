@@ -138,6 +138,28 @@ static bool back() {
   } catch (std::exception &e) {
     ended = e.what();
   }
+  // The moved wall encloses this point. An answer cached for its
+  // surface must keep the same inside after a trial or a broken link.
+  auto inside = [](Solver &solver) { return std::lround(solver.self->wind({1.95, 0, 0})); };
+  q.self->settle(there);
+  // follow takes the current positions. Commit the moved wall, not just its target.
+  std::copy(q.self->goal.begin() + s.cloth, q.self->goal.end(), q.self->x.begin() + s.cloth);
+  auto firstSide = inside(q);
+  auto undo = q.rollback();
+  q.self->settle(to);
+  undo();
+  auto replaySide = inside(q);
+  Solver next(s, {});
+  std::vector<int> same(s.cloth);
+  std::iota(same.begin(), same.end(), 0);
+  next.follow(q, same, {}, std::vector<V3>(s.cloth));
+  auto nextSide = inside(next); // settle can rebuild a missing winding
+  next.self->settle(there);
+  auto settledSide = inside(next);
+  if (!firstSide || replaySide != firstSide || nextSide != firstSide || settledSide != firstSide) {
+    printf("FAIL shell: winding before trial %ld, replay %ld, rebuild %ld, settled %ld\n", firstSide, replaySide, nextSide, settledSide);
+    return false;
+  }
   auto &a = q.self->shell, &b = fresh.self->shell;
   for (size_t i = 0; i < std::min(a.lies.size(), a.of.size()); i++)
     wrong += norm(a.lies[i] - a.at(i, [&](int k) { return to[k]; })) > 1e-9;
@@ -216,12 +238,34 @@ static bool still() {
   int differ = 0;
   for (int i = e.c; i < e.n; i++)
     differ += was[i] != e.where[i] || norm(goal[i] - e.goal[i]) > 0;
+  // play() clears the host's body holds on a card, even on a point
+  // left on no face. Rebuilding the shell cannot change those on undo.
+  std::fill(e.held.begin() + e.c, e.held.end(), 0);
+  auto held = e.held;
+  auto undo = e.rollback();
+  e.dress();
+  undo();
+  if (e.held != held) {
+    puts("FAIL shell: a trial changed the restored body holds");
+    return false;
+  }
   const bool good = points == e.shell.of.size() && before != e.shell.tri && off > 0 && !wrong && !loose && !differ;
   printf("shell: other connections of the same %zu points (%zu), %d of them on no face, %d of those unknown, %d still giving way, %d unlike a new answer %s\n", points, e.shell.of.size(), off, wrong, loose, differ, good ? "pass" : "FAIL");
   return good;
 }
 
 int main() {
+  // A stationary collision mesh often arrives in a new array each step.
+  std::vector<V3> from{{}, {1, 0, 0}, {0, 1, 0}}, to = from;
+  int searches = 0;
+  auto look = [&](const auto &) { searches++; };
+  Solver::Self::eachShape(from, to, look);
+  if (searches != 1)
+    return printf("%d searches of one stationary shape\n", searches), 1;
+  to.back().z += .001;
+  Solver::Self::eachShape(from, to, look);
+  if (searches != 3)
+    return 1;
   std::mt19937 rng(7);
   std::uniform_real_distribution<double> u(-1, 1);
   double worst = 0;

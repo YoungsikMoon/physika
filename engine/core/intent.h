@@ -38,6 +38,15 @@ struct MeshFlow {
   uint32_t tick = 0;
   std::vector<std::array<float,8>> particles; // centre, radius, velocity and normalisation
   std::array<float,3> color{.7f,.7f,.7f};
+  // Geometry pulses and drain switches are scheduled on the host.
+  // An accepted event uses a full unit window on the device.
+  std::array<double,2> event{};
+  void setEvent(unsigned mode, double begin, double end) {
+    event={begin,end};
+    sample[7]=0;
+    sample[8]=1;
+    sample[14]=float(mode);
+  }
 };
 struct Whitewater {
   uint32_t types = 7; // spray, foam, bubbles

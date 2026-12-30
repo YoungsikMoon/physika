@@ -54,6 +54,45 @@ int main(int argc, char **argv) {
   refuses(
       [&] { vsim::load(m.substr(0, m.size() - 1) + ",\"vsim\":1}", s, {}); });
   refuses([&] { vsim::load(m, "{}", {}); });
+  // Timestamps from saved 0.4.2 files. A half-speed particle batch starts just before
+  // tick six. At 23.976 fps a drain stops 14 ns into the disabled frame.
+  auto saved = [&](std::string dt) {
+    auto text=m;
+    auto put=[&](std::string key, std::string value) {
+      text.insert(text.find(key)+key.size(),value);
+    };
+    std::string span=R"("ticks":2,"dt":"1001/24000")";
+    text.replace(text.find(span),span.size(),R"("ticks":8,"dt":")"+dt+'"');
+    put(R"("streams":{)", R"("1":"rigid:world/links","2":"rigid:world/objects","3":"rigid:world/pieces")");
+    put(R"("objects":[)", R"({"key":"a","name":"a","id":"562949953421312","piece":"844424930131968","link":"0","parent":"0"})");
+    put(R"("intent":[)", R"({"kind":"fire","material":"wood","name":"gas","targets":["a"],
+      "profile":{"area":1,"fall":0,"life":4,"speed":1,"burn":5,"heat":593,"cooling":1,"soot":1,"decay":0,"fade":0,"burn_limit":1,"flame_curl":0},
+      "amount":0,"voxel":0.05,"turbulence":0,"start":0,"duration":0,"wind_x":0,"wind_y":0,"wind_z":0,
+      "closed":0,"buoyancy":0,"heat_lift":0,"flows":[
+      {"target":"a","thickness":0,"volume":1,"inherit":0,"normal":0,"absolute":1,"velocity":0,
+       "sample":[0,0,0,1,0,0,0,0.10416666666666666,0.125,1,0,393,0,1,1,1],"tick":6,"particles":[[0,0,0,1,0,0,0,1]]},
+      {"target":"a","thickness":0,"volume":1,"inherit":0,"normal":0,"absolute":1,"velocity":0,
+       "sample":[0,0,0,1,0,0,0,0.12,0.29195834696292877,0,0,293,0,1,2,1]},
+      {"target":"a","thickness":0,"volume":1,"inherit":0,"normal":0,"absolute":1,"velocity":0,
+       "sample":[0,0,0,1,0,0,0,0.041708335280418396,0.04171,1,0,393,0,1,0,1]},
+      {"target":"a","thickness":0,"volume":1,"inherit":0,"normal":0,"absolute":1,"velocity":0,
+       "sample":[0,0,0,1,0,0,0,0.9,1.0000005,0,0,293,0,1,2,1],"tick":2,"particles":[]},
+      {"target":"a","thickness":0,"volume":1,"inherit":0,"normal":0,"absolute":1,"velocity":0,
+       "sample":[0,0,0,1,0,0,0,1.9999995,2.1,1,0,393,0,1,0,1],"tick":2,"particles":[]}]})");
+    auto scene=R"({"tables":{},"tracks":[],"assets":{},"lineage":{
+      "2":[{"first":"562949953421312","count":1,"cause":0,"parent":"0","root":"562949953421312","tick":0}],
+      "3":[{"first":"844424930131968","count":1,"cause":0,"parent":"562949953421312","root":"562949953421312","tick":0}]}})";
+    return vsim::load(text,scene,{}).records.at(0).flows;
+  };
+  auto half=saved("1/48"), film=saved("1001/24000");
+  require(half[0].tick==6 && half[0].event[0]==5./48);
+  require(film[0].event[0]==5*1001./24000); // The tag owns the batch.
+  require(film[1].event[0]==.12 && film[1].event[1]==7*1001./24000);
+  require(film[2].sample[7]==float(1001./24000) && film[2].sample[8]==.04171f);
+  // A sliver across either edge of the tagged tick [1,2] rounds away.
+  auto unit=saved("1");
+  require(unit[3].event[0]==unit[3].event[1]);
+  require(unit[4].sample[7]==unit[4].sample[8]);
   vsim::Catalog cat;
   auto in = vsim::load(m, s, {}, UINT64_MAX, &cat);
   require(in.gravity[1] == -9.81f && in.seed == UINT64_MAX);

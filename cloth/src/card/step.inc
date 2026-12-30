@@ -66,13 +66,17 @@ auto crowded = [&] {
 RESUME;
 if (!back) {
   ZERO(G.count, 5, 1); // moves cut, over the whole frame
-  ZERO(G.stuckKey, 0, 2 * G.stuckSize); // what is stuck is remembered from step to step, not from frame to frame: a saved cloth needs no more than its places and speeds
+  ZERO(G.stuckKey, 0, 2 * G.stuckSize);
+  if (G.remembered)
+    STAGE(remember, G.remembered, G.remembered);
 }
 while (at < FRAME) {
   if (!back) {
     PACE(size, again || !at ? 0 : pace.h);
     ZERO(G.count, 0, 5);
     ZERO(G.count, 6, 2);
+    if (G.bags && G.closures && at && !again)
+      STAGE(fasten, G.closures, 0);
     if (G.thrusts > 0 || G.breezes)
       STAGE(blow, G.c, 0);
     if (G.n > G.c && at % (FRAME / 8) == 0 && !again) {
@@ -249,9 +253,19 @@ while (at < FRAME) {
   TOGETHER(plots, G.plots, int(G.hangs > 0));
   if (G.flocks) {
     ZERO(G.herd, 0, 18 * G.flocks);
+    ZERO(G.carried, 0, G.flocks);
     STAGE(flocks, G.c, 0);
   }
   STAGE(finish, G.n, int(at + size == FRAME) + 2 * int(gone));
+  if (G.limits) {
+    ZERO(G.count, 11, 1);
+    STAGE(testLinks, G.limits, 0);
+    READ;
+    if (count[11]) {
+      told.failed = at + 1;
+      break; // the rest must be solved without these links
+    }
+  }
   ZERO(G.stuckKey, 0, 2 * G.stuckSize);
   STAGE(stick, touches, touches);
   WATCH(at / size);

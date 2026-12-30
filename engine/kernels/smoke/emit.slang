@@ -90,7 +90,7 @@ void smoke_emit(uint3 tid:SV_DispatchThreadID) {
     // Fade can reach ambient without reversing that credit.
     bool coldMix=supply.w>0 && gas.y<=0;
     // Imported density and thermal contrast dissolve together. One
-    // Blender smoke temperature unit is 100 K of excess in the preset.
+    // unit of an imported domain's temperature is 100 K of excess.
     if(c.flameLow==0 && (c.fade>0 || c.heatDecay>0)) {
         float magnitude=max(0.,abs(gas.y)*exp(-c.dt*c.heatDecay)-100*c.fade*c.dt);
         gas.y=sign(gas.y)*magnitude;

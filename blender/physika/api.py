@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Installed by Blender as the physika wheel, outside any repository."""
+import bpy
+
 import sys
 
-import bpy
 
 __physika_api__ = True
 

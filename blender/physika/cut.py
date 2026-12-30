@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Prepare native rigid bodies and Fixed bonds from a closed mesh."""
 import math
 import struct

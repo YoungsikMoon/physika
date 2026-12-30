@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Stage BPHYSICS frames, then let Blender convert them to its embedded cache."""
 from contextlib import contextmanager, suppress
+from os.path import normpath
 from pathlib import Path
 import re
 import struct
@@ -12,6 +13,22 @@ import numpy as np
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 from mathutils import Matrix, Quaternion
 from .export import action_bindings, action_curves, root_slot
+
+
+def project_path(directory, name=""):
+    """Write a Blender-relative cache path, preserving the name of a file sequence."""
+    directory = Path(directory).absolute()
+    if bpy.data.filepath:
+        project = Path(bpy.data.filepath).parent
+        cache = directory
+        # A link inside the project moves with it. Resolve both ends only
+        # when their spellings differ, as with an alias for the project folder.
+        if (not cache.is_relative_to(project)
+                or not Path(normpath(cache)).is_relative_to(normpath(project))):
+            cache, project = cache.resolve(), project.resolve()
+        if cache.is_relative_to(project):
+            return "//" + (cache.relative_to(project) / name).as_posix()
+    return str(directory / name)
 
 
 def populate(directory, first, count, indices, poses, animated):

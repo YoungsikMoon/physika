@@ -31,18 +31,20 @@
     store(p, v.size() * sizeof(T)), gpu->up(p, v.data(), v.size() * sizeof(T)), gpu->wait();
   }
   // Places in the world, which need more digits than a float has. Metal has no double: there they are two floats each.
-  void giveWide(card::Ptr p, const std::vector<V3> &v) {
+  void giveWide(card::Ptr p, const std::vector<V3> &v, int count = -1) {
+    if (count < 0)
+      count = n;
 #ifdef __APPLE__
-    std::vector<std::array<float, 2>> q(3 * n);
-    each(n, [&](int64_t i) {
+    std::vector<std::array<float, 2>> q(3 * count);
+    each(count, [&](int64_t i) {
       for (int k = 0; k < 3; k++) {
         double a = k == 0 ? v[i].x : k == 1 ? v[i].y : v[i].z;
         q[3 * i + k] = {float(a), float(a - float(a))};
       }
     });
-    gpu->up(p, q.data(), n * 24);
+    gpu->up(p, q.data(), count * 24);
 #else
-    gpu->up(p, v.data(), n * 24);
+    gpu->up(p, v.data(), count * 24);
 #endif
   }
   std::vector<V3> takeWide(card::Ptr p) {
@@ -61,12 +63,6 @@
 #ifdef __APPLE__
 #include "apple.inc"
 #endif
-  static unsigned long long nameOf(const int *v, bool edges) {
-    unsigned long long k = edges ? 0x9e3779b97f4a7c15ull : 0x2545f4914f6cdd1dull;
-    for (int j = 0; j < 4; j++)
-      k = (k ^ (unsigned long long)(v[j] + 1)) * 0xff51afd7ed558ccdull, k ^= k >> 32;
-    return k ? k : 1;
-  }
   double exact = 3e-6; // m that a step may be off by. Less in solids below 10 cm: in one of 1 cm that is a trembling that turns it as it falls
   // One thread for all that is around a point: their mean, exactly if they differ only by how stiff they are. Else it
   // agrees with the mean at 0 and where the first of them ends its test.
@@ -154,6 +150,17 @@
       if (tie[i] > 0 && !held[i])
         ends.push_back({i, -1}), stiff.push_back({float(tie[i]), 0, 1e30f, 0}), closing.push_back({float(s.calm.empty() ? 0 : s.calm[i]), 0});
     give(on.tieV, ends), give(on.tieK, stiff), give(on.tieT, closing), store(on.knot, ends.size() * 4);
+    on.limits = s.limits.size();
+    if (on.limits) {
+      std::vector<int> limited;
+      std::vector<V3> bounds;
+      for (auto limit : s.limits) {
+        limited.push_back(int(seam.size()) + limit.row);
+        bounds.push_back({std::max(0., limit.shortest), std::min(1e38, limit.longest), 0});
+      }
+      give(on.limited, limited), store(on.bounds, on.limits * 24), store(on.broken, on.limits * sizeof(int));
+      giveWide(on.bounds, bounds, on.limits), gpu->wait();
+    }
     on.ties = ends.size(), on.kinds = tabled() ? s.fabrics.size() : 0; // 0: friction comes from the points' own
     std::vector<float> rub;
     for (int a = 0; a < on.kinds; a++)
@@ -216,15 +223,27 @@
     give(on.vt, vt), give(on.vs, vs), give(on.vrow, row), store(on.vturn, vt.size() * 48);
     give(on.gs, bend.gather.start), give(on.gc, gc);
     on.c = c, on.tris = el.size(), on.clothFaces = clothFaces, on.clothEdges = clothEdges, on.curved = bend.curved.size();
-    give(on.bagOf, bagOf), give(on.bagAt, bagAt);
+    if (sewn.empty())
+      give(on.bagOf, bagOf), give(on.bagAt, bagAt);
+    std::vector<::Closure> closures;
+    std::vector<int> rim;
     std::vector<std::array<int, 4>> hem;
     std::vector<std::vector<int>> of(c);
-    for (auto &j : sewn)
+    for (auto &j : sewn) {
+      int first = rim.size();
+      rim.insert(rim.end(), j.seams.begin(), j.seams.end());
+      int faces = rim.size();
+      rim.insert(rim.end(), j.tris.begin(), j.tris.end());
+      int sides = rim.size();
       for (auto &t : j.sides) {
+        rim.push_back(int(hem.size()));
         for (int a = 0; a < 3; a++)
           of[t[a]].push_back(4 * int(hem.size()) + a);
         hem.push_back({t[0], t[1], t[2], j.bag});
       }
+      closures.push_back({j.bag, first, faces, sides, int(rim.size())});
+    }
+    give(on.closure, closures), give(on.rim, rim), on.closures = closures.size();
     Csr at;
     list(at, of);
     give(on.hem, hem), give(on.hemFrom, at.start), give(on.hemAt, at.col), on.hems = hem.size();
@@ -238,6 +257,14 @@
     for (int i = 0; i < clothEdges; i++)
       for (int k : edge[i])
         eb[i].add(still[k]);
+    // Two materials in one sheet can have different self radii. Include
+    // the target's share as well when finding close neighbours at rest.
+    if (!s.selfContact.empty()) {
+      for (int i = 0; i < clothFaces; i++)
+        fb[i].grow(2 * envelope(face[i][0]));
+      for (int i = 0; i < clothEdges; i++)
+        eb[i].grow(2 * envelope(edge[i][0]));
+    }
     faceTree[0].refit(fb), edgeTree[0].refit(eb);
     // What goes through each other is never asked for. In turns: whoever stops the bake isn't kept waiting.
     const int items = c + clothEdges, turn = 1 << 13;
@@ -262,7 +289,7 @@
           if (!(half[i] > 0)) // in a solid
             return;
           Box b;
-          b.add(still[i]), b.grow(4 * half[i]);
+          b.add(still[i]), b.grow(4 * envelope(i));
           faceTree[0].walk(b, [&](int f) {
             auto &t = face[f];
             if (t[0] != i && t[1] != i && t[2] != i && !pointPasses(i, f))
@@ -271,7 +298,7 @@
         } else {
           const int e = i - c;
           Box b = eb[e];
-          b.grow(4 * half[edge[e][0]]);
+          b.grow(4 * envelope(edge[e][0]));
           edgeTree[0].walk(b, [&](int f) {
             auto a = edge[e], q = edge[f];
             if (f > e && a[0] != q[0] && a[0] != q[1] && a[1] != q[0] && a[1] != q[1] && !edgePasses(e, f))
@@ -480,14 +507,21 @@
     store(on.hangOut, who.size() * 12);
   }
   void giveAway() { // how far cloth stays from bodies
-    if (on.apart = !s.away.empty() || !fit.empty(); !on.apart)
+    on.apart = s.selfContact.empty() ? int(!s.away.empty() || !fit.empty()) : 2;
+    if (!on.apart)
       return;
     std::vector<F2> far;
     for (int i = 0; i < c; i++)
       far.push_back({float(half[i] > 0 ? stays(i)[0] : 0), float(stays(i)[1] * (fit.empty() ? 1 : fit[i]))});
-    give(on.away, far), on.widest = 0;
+    on.widest = 0;
     for (F2 k : far)
       on.widest = std::max(on.widest, k.x);
+    if (on.apart == 2) // second column: sheet and self half-distance
+      for (int i = 0; i < c; i++) {
+        auto [sheet, gap] = s.selfContact[wears[i]];
+        far.push_back({float(sheet), float(gap)});
+      }
+    give(on.away, far);
   }
   void giveShape() { // whatever hangs on the body's triangles
     laidOut = face, shaped = true;
@@ -577,7 +611,7 @@
     store(on.lure, c * 16), store(on.astray, N * 4);
     store(on.cnt, (N + 1) * 4), store(on.from, (N + 1) * 4), store(on.blockCount, (N / 256 + 2) * 4);
     size_t E = el.size(), C = c;
-    store(on.thrust, (C + s.fabrics.size()) * 12), store(on.field, C * 12), store(on.breeze0, C * 12), store(on.breeze1, C * 12);
+    store(on.thrust, (C + s.fabrics.size()) * 12), store(on.field, C * 12), store(on.stream, C * 12), store(on.breeze0, C * 12), store(on.breeze1, C * 12);
     for (auto p : {&on.tu, &on.tv_, &on.tq})
       store(*p, E * 16);
     store(on.tf, E * 32), store(on.packs, E * 48), store(on.near, C * 16);
@@ -598,6 +632,7 @@
   // much, or they couldn't be numbered. Then all is as it was.
   bool giveRoom(int64_t pairs, int64_t touches, size_t free = SIZE_MAX, bool anew = false) {
     const int64_t most = 1 << 28; // times four is still a number
+    touches = std::max<int64_t>(touches, handed.size());
     if (pairs > most || touches > most)
       return false;
     std::vector<std::pair<card::Ptr *, size_t>> lists;
@@ -628,6 +663,7 @@
 
   // The body as its winding numbers see it, and which places on it no cloth can be at.
   void giveWinding() {
+    const auto &wind = *windingData;
     int m = bodyTree.node.size(), k = 0;
     V3 mid = wind.mid[0];
     std::vector<std::array<int, 2>> node;
@@ -650,7 +686,7 @@
   void askInside(const std::vector<int> &who, const std::vector<V3> &normal) {
     std::vector<F3> a, z;
     for (int i : who)
-      a.push_back(narrow(goal[i] - wind.mid[0])), z.push_back(narrow(unit(normal[i])));
+      a.push_back(narrow(goal[i] - windingData->mid[0])), z.push_back(narrow(unit(normal[i])));
     std::vector<int> yes(who.size());
     give(on.qa, a), give(on.qz, z), store(on.qs, who.size() * 4);
     gpu->constant(&on, sizeof on), gpu->run("inside", who.size(), int(who.size())), gpu->down(yes.data(), on.qs, yes.size() * 4);
@@ -660,7 +696,7 @@
   // What the kernels don't know yet. Null: they can do it.
   const char *beyond() {
     auto any = [](auto &a, double none) { return std::any_of(a.begin(), a.end(), [&](double k) { return k != none; }); };
-    if (c > 1 << 20 || s.sheet.size() > 1 << 24) // as far as the numbers in `thin` and `cc` reach
+    if (c > cardPoints || s.sheet.size() > 1 << 24) // as far as the numbers in `thin` and `cc` reach
       return "more than a million points of cloth";
     if (viscous)
       return "damping in the fabric";
@@ -673,7 +709,7 @@
 
   // Whatever goes wrong, the card is given back: after some errors nothing that lies on it can be used again.
   // The next frame starts with an empty one, from what is known here.
-  Report onCard(double dt, const std::vector<V3> &target) {
+  Report onCard(double dt, const std::vector<V3> &target, int divisions = FRAME) {
     if (o.look)
       o.look();
     try {
@@ -685,6 +721,9 @@
       card::Card::Turn turn(*gpu);
       if (!dealt)
         giveCloth(), dealt = true;
+      // During motion a closing seam or a loaded spring changing support
+      // can need the last two halvings of the fabric step clock.
+      on.finest = FRAME / (el.empty() ? 256 : divisions);
       return play(dt, target);
     } catch (...) {
       gpu.reset(), on = {}, had.clear(), laidOut.clear(), shaped = false;
@@ -704,8 +743,12 @@
           mid[i] = k < 8 ? a + (target[i] - a) * (k / 8.) : target[i];
         }
       Report q = onCard(dt / 8, mid);
-      q.parts += all.parts, q.unfinished += all.unfinished, q.linear += all.linear, q.searches += all.searches, q.tLinear += all.tLinear;
+      q.interrupted += all.interrupted, q.parts += all.parts, q.unfinished += all.unfinished, q.linear += all.linear, q.searches += all.searches, q.tLinear += all.tLinear;
       q.solved &= k == 1 || all.solved, q.pairs = std::max(q.pairs, all.pairs), q.contacts = std::max(q.contacts, all.contacts);
+      if (!q.over.empty()) {
+        q.until = (k - 1 + q.until) / 8;
+        return q;
+      }
       all = q;
     }
     return all;
@@ -725,7 +768,7 @@
     for (size_t i = c; i < target.size() && !shape.empty(); i++)
       going = std::max(going, norm(target[i] - shape[i - c]));
     if (auto some = flocks(); (on.flocks = some.count))
-      give(on.flock, some.of), give(on.share, some.share), store(on.herd, 72 * some.count);
+      give(on.flock, some.of), give(on.share, some.share), store(on.herd, 72 * some.count), store(on.carried, 4 * some.count);
     on.newly = newly;
     int parts = 8;
     while (parts < 64 && (parts < 768 * dt - 1e-6 || parts < o.steps || going > parts * skin))
@@ -762,11 +805,13 @@
       }
     }
     on.lured = tangled, on.breezes = tangled || s.air > 0;
-    if (fasten())
-      give(on.bagOf, bagOf), give(on.bagAt, bagAt);
+    fasten();
     std::vector<F4> bags;
-    for (auto &b : bag)
+    for (auto b : bag) {
+      if (bags.size() >= bag.size() - sewn.size())
+        b.closed = true; // a sewn bag is used only once all its stitches hold
       bags.push_back({float(b.sign / b.unit), filled(b) ? float(b.room / b.unit) : 0, float(pressing(b) * b.unit), float((load(b).gas - pressing(b)) * b.unit)});
+    }
     give(on.bag, bags);
     std::vector<float> full(n), firm(n);
     std::vector<char> stay(n);
@@ -783,31 +828,58 @@
     double weight = std::accumulate(mass.begin(), mass.begin() + c, 0.);
     on.frame = dt, on.clock = clock, on.slide_ = o.slip, on.start = start, on.depth = depth, on.push = o.pressure, on.strong = o.slips;
     on.pace = .05, on.quick = .05, on.carry = 1e-4, on.spare = 2e-4, on.around = 2e-4, on.fraction = .8;
-    on.thrusts = std::any_of(s.loads.begin(), s.loads.end(), [](auto &k) { return norm(k.push) > 0; }) || tangled, on.fields = !field.empty(), on.flesh = o.flesh, on.crease = 1e5, on.firmness = 3e5, on.skin = skin;
+    on.thrusts = std::any_of(s.loads.begin(), s.loads.end(), [](auto &k) { return norm(k.push) > 0; }) || tangled, on.fields = magnetic.empty() ? int(!field.empty()) : 2, on.streams = !stream.empty(), on.flesh = o.flesh, on.crease = 1e5, on.firmness = 3e5, on.skin = skin;
     on.slipping = sqrt(1 + 1 / pow(std::max(.05, std::min(friction, slippery * (s.grip.empty() ? s.bodyFriction : *std::min_element(s.grip.begin(), s.grip.end())))), 2));
     three(on.grav, s.gravity), three(on.gust, gust), three(on.centre, x[0]);
     on.rho = s.air, on.bags = pumped() ? bag.size() : 0;
-    on.weight = weight * exact * exact, on.chunk = 1, on.losing = .1;
-    on.longest = FRAME / parts, on.finest = FRAME / 256, on.easy = 64, on.last = 384;
+    // A nearly stationary load can rest within a micrometre of the end of the layer.
+    // Resolve its pressure to a fraction of the slip distance. In motion allow 1% of
+    // the travel as well, still subject to the ordinary limit.
+    double square = 0;
+    for (int i = 0; i < c; i++)
+      square += mass[i] * dot(v[i], v[i]);
+    double travel = dt / parts * (o.slip + .1 * sqrt(square / weight));
+    double accuracy = handed.empty() ? exact : std::min(exact, .1 * travel);
+    on.weight = weight * accuracy * accuracy, on.chunk = 1, on.losing = .1;
+    on.longest = FRAME / parts, on.easy = 64, on.last = 384;
     on.brisk = 0;
     on.slack = std::any_of(yield.begin(), yield.begin() + c, [](double y) { return y > 0; });
     for (int i = 0; i < n; i++)
       if (i >= c || held[i] || tie[i] > 0 || yield[i] > 0)
         on.brisk = std::max(on.brisk, float(norm(goal[i] - was[i]) / dt));
     store(on.now, sizeof(Pace)), store(on.drift, 24), store(on.told, sizeof(Told)), store(on.meeting, 12);
-    std::vector<F3> blows, falls;
+    std::vector<F3> blows, falls, flows;
+    for (V3 a : stream)
+      flows.push_back(narrow(a));
     for (size_t k = 0; k < s.fabrics.size(); k++)
       blows.push_back(narrow(load(k).push));
     for (V3 a : field)
       falls.push_back(narrow(a));
+    if (!magnetic.empty()) { // second column of the field, only when needed
+      falls.resize(c);
+      for (V3 a : magnetic)
+        falls.push_back(narrow(a));
+      store(on.field, falls.size() * 12);
+    }
 #ifdef ASKED
     give(on.asked, std::vector<int>(4096));
 #endif
+    std::vector<uint64_t> keys;
+    std::vector<F4> slip;
+    for (auto &[k, u] : handed)
+      keys.push_back(k), slip.push_back({float(u.slip.x), float(u.slip.y), float(u.slip.z), 0});
+    on.remembered = keys.size();
+    if (on.remembered > on.maxTouch && !giveRoom(on.maxPairs, on.remembered))
+      throw std::runtime_error("not enough memory on the card for the saved contacts");
     Told told{};
     on.filled = 0; // that was the last frame, or another scene
     [[maybe_unused]] bool ended = false;
     for (;;) {
+      if (!sewn.empty()) // fasten_ may have changed these in an interrupted frame
+        give(on.bagOf, bagOf), give(on.bagAt, bagAt);
       gpu->constant(&on, sizeof on);
+      if (on.remembered)
+        gpu->up(on.tkey, keys.data(), 8 * keys.size()), gpu->up(on.tm, slip.data(), 16 * slip.size());
       giveWide(on.old, old), giveWide(on.end, goal), giveWide(on.slide, slide), giveWide(on.x, x);
       gpu->up(on.v, speed.data(), n * 12), gpu->up(on.soft, firm.data(), n * 4);
       gpu->up(on.full, full.data(), n * 4), gpu->up(on.kind, kind.data(), n * 4), gpu->up(on.held, stay.data(), n);
@@ -817,8 +889,10 @@
       gpu->up(on.thrust + 12 * c, blows.data(), 12 * blows.size()), gpu->zero(on.meeting, 2);
       if (on.lured)
         gpu->up(on.lure, pull.data(), 16 * c), gpu->up(on.astray, pass.data(), 4 * n);
+      if (on.streams)
+        gpu->up(on.stream, flows.data(), 12 * c);
       if (on.fields)
-        gpu->up(on.field, falls.data(), 12 * c);
+        gpu->up(on.field, falls.data(), 12 * falls.size());
       if (on.ties)
         gpu->up(on.knot, knots.data(), 4 * on.ties);
 #ifdef __APPLE__
@@ -827,7 +901,7 @@
       } catch (card::Ended &) { // once more from the start of the frame. If it is ended again that is told
         if (ended)
           throw;
-        ended = true, gpu->again();
+        ended = true, r.interrupted++, gpu->again();
         continue;
       }
 #else
@@ -868,6 +942,37 @@
     if (told.error)
       throw std::runtime_error("cloth is caught where it finds no way out");
     std::vector<V3> now = takeWide(on.x);
+    if (told.failed) {
+      std::vector<int> broken(on.limits);
+      gpu->down(broken.data(), on.broken, broken.size() * sizeof(int));
+      r.until = double(told.failed - 1) / FRAME;
+      for (int i = 0; i < on.limits; i++)
+        if (broken[i]) {
+          int row = s.limits[i].row;
+          auto &k = s.struts[row];
+          r.over.emplace_back(row, norm(now[k.a] - now[k.b]) - k.length);
+        }
+      r.arrived = true;
+      return r; // none of this trial is committed
+    }
+    int last = 0; // count[1] excludes ties
+    gpu->down(&last, on.count + 4, 4);
+    auto prior = std::move(handed);
+    handed.clear();
+    if (last && !el.empty()) {
+      keys.resize(last), slip.resize(last);
+      gpu->down(keys.data(), on.tkey, 8 * last), gpu->down(slip.data(), on.tm, 16 * last);
+      for (int i = 0; i < last; i++)
+        if (slip[i].w >= 0) {
+          // One public frame may take several trips to the card. The counter
+          // there is an exact fraction of this trip. Join only unbroken holds.
+          double seconds = dt * slip[i].w;
+          if (slip[i].w == 1)
+            if (auto it = prior.find(keys[i]); it != prior.end())
+              seconds += it->second.seconds;
+          handed[keys[i]] = {{slip[i].x, slip[i].y, slip[i].z}, seconds};
+        }
+    }
     gpu->down(speed.data(), on.v, n * 12), gpu->down(firm.data(), on.soft, n * 4);
     if (!seam.empty()) {
       std::vector<int> knots(on.ties);
@@ -879,6 +984,16 @@
     for (V3 a : now)
       if (!std::isfinite(a.x + a.y + a.z))
         throw std::runtime_error("the cloth ran away");
+    // A bag that closed around air stays closed while the knots hold, even if
+    // it was pressed flat again by the end of the frame.
+    if (on.bags)
+      for (auto &j : sewn)
+        if (!bag[j.bag].closed && std::all_of(j.seams.begin(), j.seams.end(), [&](int i) { return seam[i].knot; })) {
+          int joined;
+          gpu->down(&joined, on.bagOf + sizeof(int) * j.tris.front(), sizeof joined);
+          if (joined == j.bag)
+            bundle(j, true);
+        }
     x = now;
     auto before = v;
     for (int i = 0; i < n; i++)

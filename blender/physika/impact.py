@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bake-local impact meshes and native Blender playback."""
 from array import array
+from collections import Counter
 from contextlib import contextmanager
 
 import bpy
@@ -9,7 +10,7 @@ from mathutils import Vector, Quaternion
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 
 from .cache import key_transforms
-from .export import bake_sizes, check_disk, check_memory, root_slot
+from .export import action_bindings, bake_sizes, check_disk, check_memory, root_slot
 from .fracture import geometry, surface
 from .intent_v2 import impact_samples as samples
 
@@ -26,6 +27,7 @@ def impact_geometry(obj):
 def clear(scene):
     if CACHE not in scene:
         return
+    pieces = {}
     for entry in scene[CACHE].values():
         obj = entry["object"]
         if not obj:
@@ -39,6 +41,18 @@ def clear(scene):
             if generated:
                 handle = entry.get("slot")
                 slot = next((s for s in generated.slots if handle is None or s.handle == handle), None)
+                if slot and any(user != obj for user in slot.users()):
+                    # Clear only this object's bindings, keeping edits on its other channels.
+                    bindings = [b for b in action_bindings(ad) if b.action == generated and b.action_slot == slot] if ad else []
+                    if bindings:
+                        generated = generated.copy()
+                        slot = next(s for s in generated.slots if s.handle == slot.handle)
+                        for binding in bindings:
+                            binding.action = generated
+                            binding.action_slot = slot
+                        action = ad.action
+                    else:
+                        slot = None
                 bag = action_get_channelbag_for_slot(generated, slot) if slot else None
                 if bag:
                     for curve in list(bag.fcurves):
@@ -51,13 +65,65 @@ def clear(scene):
                 action = generated
             obj.hide_render = obj.hide_viewport = False
         else:
-            mesh = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if not mesh.users:
-                bpy.data.meshes.remove(mesh)
+            links = set(entry.get("links", {}).values())
+            if entry.get("master"):
+                links.add(scene.collection)
+            # 0.4.2 recorded no placements. Only links local to this scene can belong to that bake.
+            pieces[obj] = links if "links" in entry else None
+            continue
         if action and not action.users:
             bpy.data.actions.remove(action)
     del scene[CACHE]
+    if pieces:
+        clear_pieces(scene, pieces)
+
+
+def clear_pieces(scene, pieces):
+    """Only a fragment used exclusively by this bake can go. Count weak ID references too."""
+    from . import shared_collections
+    local, shared = shared_collections(scene)
+    owned = local - shared
+    for layer in scene.view_layers:
+        layer.update()
+    bases = Counter(obj for layer in scene.view_layers for obj in layer.objects)
+    keep, detached = set(), {}
+    dependencies = {obj: [] for obj in pieces}
+    for obj, users in bpy.data.user_map(subset=pieces).items():
+        links = set(obj.users_collection)
+        ours = owned.intersection(links)
+        if pieces[obj] is not None:
+            ours.intersection_update(pieces[obj])
+        if links - ours:
+            detached[obj] = ours
+        # Blender reports the master collection and the view-layer bases as
+        # references from the scene. Any additional reference belongs to the artist.
+        if scene.user_of_id(obj) == bases[obj] + (scene.collection in ours):
+            users.discard(scene)
+        for collection in ours:
+            if collection.user_of_id(obj) == 1:
+                users.discard(collection)
+        if obj.use_fake_user or links - ours or users - pieces.keys():
+            keep.add(obj)
+        for user in pieces.keys() & users:
+            dependencies[user].append(obj)
+    # An adopted fragment may itself refer to other fragments.
+    pending = list(keep)
+    while pending:
+        for obj in dependencies[pending.pop()]:
+            if obj not in keep:
+                keep.add(obj)
+                pending.append(obj)
+    for obj, collections in detached.items():
+        for collection in collections:
+            collection.objects.unlink(obj)
+    for obj in pieces.keys() - keep:
+        mesh = obj.data
+        action = obj.animation_data and obj.animation_data.action
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if not mesh.users:
+            bpy.data.meshes.remove(mesh)
+        if action and not action.users:
+            bpy.data.actions.remove(action)
 
 
 def visibility(obj, frame, hidden):
@@ -73,7 +139,8 @@ def install(scene, reader, first, path, recorded):
     if "impact.births" not in reader.manifest["schemas"]:
         yield
         return
-    local = {scene.collection, *scene.collection.children_recursive}
+    from . import shared_collections
+    local, shared = shared_collections(scene)
     rigid = scene.rigidbody_world.collection
     display = local.difference({rigid, *rigid.children_recursive})
     extra_slots = False
@@ -101,6 +168,8 @@ def install(scene, reader, first, path, recorded):
                 # A view layer can exclude an ordinary collection and
                 # show only a scene-linked rigid collection, or vice versa.
                 collections = [c for c in src.users_collection if c in local]
+                if shared.intersection(collections):
+                    raise ValueError(f"{src.name}: put the impact source in a single-scene, non-instanced collection.")
                 extra_slots |= any(c not in display for c in collections)
                 roots[parent] = src, geometry(src)[1], collections
                 scene[CACHE][str(parent)] = dict(object=src, root=True)
@@ -123,7 +192,9 @@ def install(scene, reader, first, path, recorded):
             src, positions, collections = roots[i] = roots[parent]
             mesh = bpy.data.meshes.new(src.name + " fragment")
             obj = objects[i] = bpy.data.objects.new(mesh.name, mesh)
-            scene[CACHE][str(i)] = dict(object=obj, root=False)
+            # The scene master is embedded and cannot be stored as an ID property.
+            links = {str(j): c for j, c in enumerate(collections) if c != scene.collection}
+            scene[CACHE][str(i)] = dict(object=obj, root=False, links=links, master=scene.collection in collections)
             mesh.from_pydata(vertices, [], [f[1:] for f in faces])
             surface(src, mesh, Vector(), faces, positions)
             for collection in collections:
@@ -159,6 +230,8 @@ def install(scene, reader, first, path, recorded):
                     setattr(obj, curve.data_path, bool(value))
                 else:
                     getattr(obj, curve.data_path)[curve.array_index] = value
+        if not roots:
+            del scene[CACHE]
         scene.update_tag()
         bpy.context.view_layer.update()
         yield

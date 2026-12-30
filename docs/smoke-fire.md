@@ -156,12 +156,22 @@ and record name updates the declaration.
 
 ## Check lighting before rebaking
 
-Preview a representative bright frame in Cycles. Keep the view transform
-fixed. Lower Color Management exposure until the flame core shows variation,
-then check an unlit frame at the same exposure. If the environment gets too
-dark, adjust **Emission** on the generated volume group instead. Adjust
-**Extinction** for smoke opacity. These shading changes need no new simulation.
-Imported domains reuse their own material. Check its volume connections first.
+Start with AgX and exposure zero. New fire volumes use the same Principled
+Volume in Cycles and EEVEE. The simulated temperature in kelvin sets the
+blackbody colour. Smoke absorbs and scatters light.
+
+* Adjust **Emission** on the volume group to expose the flame without changing
+  the rest of the scene. New fires start at 1. At exposure zero a campfire is
+  dim there: try 16. A fireball burns out to one flat colour at 16, so start
+  lower. Imported domains use their own material.
+* **Extinction** scales smoke opacity and **Albedo** sets how much light the
+  smoke scatters. Check both a bright frame and a frame after the fire fades.
+* For blocky edges in EEVEE, try **Scene Volume Resolution** at **1:2** in the
+  Physika panel. This is EEVEE's scene-wide volume resolution. Smaller pixels
+  use more memory. Baking leaves this setting alone.
+
+These adjustments need no new simulation. If a broad flat core or separate
+jets persist in Cycles too, inspect the source layout and test a smaller voxel.
 
 ## GPU and cloud workers
 
@@ -176,6 +186,8 @@ actual worker account. Run the [pre-warm script](standalone.md#pre-warm-gpu-work
 at image build on matching hardware or at worker startup. Keep the Vulkan
 cache across jobs, repeat after driver or wheel changes and warm imported
 flows with a small domain bake. A skipped bake doesn't warm the worker.
+
+If the graphics driver fails to start, the combined bake stops with `gpu.driver`. Windows server cards in compute-only (TCC) mode cannot use Vulkan. [NVIDIA’s driver-mode documentation](https://docs.nvidia.com/cuda/archive/13.0.1/cuda-c-programming-guide/index.html#tesla-compute-cluster-mode-for-windows)
 
 
 ## Check standalone VDB export

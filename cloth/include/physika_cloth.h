@@ -66,8 +66,9 @@ typedef struct cloth_scene {
   const double *strut_length;     /* m at rest, NULL: as far apart as in `rest` */
   const double *strut_pull;       /* N/m when longer than that */
   const double *strut_push;       /* N/m when shorter */
-  const unsigned char *ghost;     /* a triangle, what goes through it, added up: 1 cloth of its own fabric or its own solid, 2 bodies,
-                                     4 other fabrics and solids. Its edges and points touch as long as a triangle at them does. NULL: 0 */
+  const unsigned char *ghost;     /* a triangle, what goes through it, added up: 1 its own sheet, 2 bodies, 4 other sheets. A sheet
+                                     is one fabric or solid unless grouped by self_contact. Edges and points touch as long as a
+                                     triangle at them does. NULL: 0 */
   const double *body;             /* 3 a point, at the start */
   const int *body_triangle;       /* 3 each */
   const double *body_friction;    /* a body point, against cloth */
@@ -101,6 +102,15 @@ typedef struct cloth_scene {
                                      one is in triangles. For points next to nothing apart, as cutting leaves them. Bending is then computed in
                                      full numbers, a fifth slower on a card: also where a mesh has flat triangles and no such points, each
                                      one with itself, and beside solids no other way. NULL: neither */
+  const double *velocity;         /* initial m/s, 3 a point. NULL: at rest */
+  const double *body_grip;        /* one per fabric then solid, including zero. NULL: use each material's grip */
+  const int *interior;           /* a point: the solid containing it, or -1. Internal material points have no triangles
+                                     and add no mass. They may be held or driven like points of the skin. NULL: none */
+  const double *strut_crush;      /* a strut, N, compressed. NULL or 0: never */
+  const unsigned char *strut_lip; /* a strut, whether its ends used to be welded together even if its current stiffness is zero */
+  const double *mass_area;       /* m2 per triangle before changing the rest shape. NULL: area in rest. Ignored for nets and solids. */
+  const double *self_contact;    /* per fabric and solid: sheet number (1-based), self distance in m. Only within
+                                     that sheet, including between its materials. NULL or (0,0): use thickness. */
 } cloth_scene;
 
 typedef struct cloth_options {
@@ -142,6 +152,8 @@ typedef struct cloth_motion {
   const unsigned char *settle;    /* one a cloth point, not 0: its rest shape has jumped before this call, by `shrink`, by another
                                      `rest` or by a `start` elsewhere. What springs into it now keeps no speed beyond what pushes
                                      it. What hangs together with such a point goes along. NULL: none */
+  const double *stream;           /* m/s, 3 a cloth point, instead of wind. NULL: uniform wind */
+  const double *magnetic;         /* 1/s, 3 a cloth point. Acceleration v cross magnetic. NULL: none */
 } cloth_motion;
 
 typedef struct cloth_report {
@@ -153,6 +165,7 @@ typedef struct cloth_report {
   double gap;                     /* m, smallest. -1: not measured, on a card */
   double seconds;                 /* of work */
   int parted;                     /* edges, seams, springs and struts that have given way since the start */
+  int conflict;                   /* prescribed motion carried held points through another surface */
 } cloth_report;
 
 typedef struct cloth_solver cloth_solver;
@@ -164,11 +177,18 @@ CLOTH_API cloth_solver *cloth_new(const cloth_scene *, const cloth_options *);
 CLOTH_API int cloth_step(cloth_solver *, const cloth_motion *, cloth_report *);
 /* How much room there is in the drawn skin of a solid now, over that at rest. -1 if there is no such solid. */
 CLOTH_API double cloth_volume(const cloth_solver *, int solid);
+/* Struts that broke in the last successful step. Three doubles per strut: first discarded
+   substep (one-based, zero for no break), its start as a fraction of the frame, and signed
+   extension in metres in the rejected trial. Read before loading another state. */
+CLOTH_API void cloth_breaks(const cloth_solver *, double *events);
 CLOTH_API void cloth_read(const cloth_solver *, double *position, double *velocity); /* cloth points, either may be NULL */
 /* How many cloth points belong to triangles that go through something now and have done so since the start: what the scene
  * begins with is drawn apart, but what is held there, or is as much on one side as on the other, may stay. `point`, one a
  * cloth point, or NULL: 1 for those. -1 if it can't, cloth_error() says why. */
 CLOTH_API int cloth_tangled(cloth_solver *, unsigned char *point);
+/* One byte per original cloth point. 1 on a solid whose connected skin
+ * covers separate pieces of the internal grid, 0 elsewhere. */
+CLOTH_API void cloth_loose(const cloth_solver *, unsigned char *point);
 /* Everything that the next step depends on. Returns the bytes needed, writes if there is room.
  * It may be loaded into a solver whose scene has other fabrics, holds, or other values: that is
  * how a setting changes on the way. Points and triangles have to be the same, and those of the body, too, unless
@@ -193,6 +213,8 @@ CLOTH_API int cloth_crossed(const double *position, int points, const int *trian
  * m3, how much there is. Points at the same place count as one, and it doesn't matter which way a triangle looks. Returns how
  * many, -1 if it can't. */
 CLOTH_API int cloth_full(int points, const double *position, int triangles, const int *triangle, unsigned char *full, double *volume);
+/* Does the closed part of this surface enclose any supplied point? 1 yes, 0 no, -1 on error. */
+CLOTH_API int cloth_enclosed(int points, const double *position, int triangles, const int *triangle, int count, const double *query);
 
 CLOTH_API const char *cloth_error(void);   /* last one of this thread, in plain words */
 CLOTH_API const char *cloth_version(void); /* changes when results may. Two equal runs of one version may still differ by rounding */

@@ -98,15 +98,21 @@ def springs(edges, faces, x, share, s):
 def blown(place, metres, mass, edges, fields, x, v, seconds):
     """What fields and still air do to the points, m/s2."""
     x, total = x / metres + place, np.zeros_like(x)
-    force, slow = np.zeros_like(x), np.zeros(len(x))
+    force, slow, magnetic = np.zeros_like(x), np.zeros(len(x)), None
     for f in fields:
         if f['kind'] == 'AERO':
             total += braked(f['strength'], mass, edges, x, v / metres, seconds) * metres
             continue
         k = np.maximum(0, 10 * (25 * f['friction'] - 1) / mass)
-        more, drag = cloth_fields._force(f, x, v / metres * CLOCK)
-        force, slow = force + more * k[:, None], slow + drag * k * CLOCK
-    return total + (force * metres - slow[:, None] * v) * cloth.lasting(slow * seconds)
+        more, drag = cloth_fields.field(f, x, v / metres * CLOCK)
+        slow = slow + drag * k * CLOCK
+        if f['kind'] == 'MAGNET':
+            turn = more * k[:, None] * CLOCK
+            magnetic = turn if magnetic is None else magnetic + turn
+        else:
+            force = force + more * k[:, None]
+    pull = total + (force * metres - slow[:, None] * v) * cloth.lasting(slow * seconds)
+    return pull if magnetic is None else np.hstack((pull, magnetic))
 
 
 def braked(k, mass, edges, x, v, seconds):
@@ -264,7 +270,7 @@ class Body(cloth.Part):
         if self.key is None:
             self.look(e, self.begin, t)
         # The panel keeps single precision: what the user has typed is meant.
-        given = [float(f'{getattr(obj, k):.6g}') if obj.is_property_set(k) else None for k in ('physika_density', 'physika_young', 'physika_poisson')]
+        given = [float(f'{getattr(obj, k):.6g}') if obj.is_property_set(k) else None for k in ('physika_density', 'physika_young', 'physika_poisson', 'physika_cell_size')]
         key = [getattr(s, k) for k in ('mass pull push friction damping bend shear use_stiff_quads spring_length '
                                        'use_goal goal_default goal_min goal_max goal_spring goal_friction').split()] + [cloth.edges(e)] + given
         if self.key != key or self.fresh:
@@ -273,7 +279,7 @@ class Body(cloth.Part):
         return self.made, dict(gravity=self.weight(s.effector_weights), fields=self.sample(graph, s, frame), press=None,
                                target=self.read.local(x), pinned=s.use_goal)
 
-    def make(self, s, density, young, poisson):
+    def make(self, s, density, young, poisson, cell):
         x, sheet, n, metres = self.read.local(self.begin), self.triangle, len(self.begin), self.read.metres
         # kg a point in Blender. One without weight stands still there, here it is so light that it goes where the others pull it.
         self.heavy = max(1e-9, s.mass) * (np.ones(n) if self.mass is None else np.maximum(1e-3, self.mass))
@@ -301,7 +307,7 @@ class Body(cloth.Part):
             squeezed = 2 * math.sqrt(9.81 * metres * dense * 6 * deep / stiff)
             # It keeps its volume to about .3 % in a fall from twice its height. A firm one hardly gives, so it does with less.
             narrow = .5 - min(max(.003 / squeezed, .02), .4) / 2 if poisson is None else poisson
-            q['solid'].append(dict(GRIP, density=dense, young=stiff, poisson=max(narrow, 1e-6), thickness=THICK,
+            q['solid'].append(dict(GRIP, density=dense, young=stiff, poisson=max(narrow, 1e-6), thickness=THICK, size=(cell or 0) * metres,
                                    drag=DRAG * s.friction / heavy, damping=.001 + DRAG * s.damping * edge / metres / (1000 * firm)))
             ours[own] = dense * lump.room / len(own) / heavy
         if not self.full.all():

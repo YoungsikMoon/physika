@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Adapt standalone meshes to the cloth engine's batched scene stream."""
+from hashlib import sha256
 import json
 import subprocess
 
@@ -12,10 +13,14 @@ from .scene import Writer, executable, rotate, vector
 from .take import Take
 
 
-FABRICS = dict(cotton=(.18, .00008, .08, .45, .006), silk=(.065, .00015, .3, .22, .004),
+from .physika_fabrics import FABRICS
+
+# Compliance units of the remaining constrained and plastic scenes.
+_LEGACY = dict(cotton=(.18, .00008, .08, .45, .006), silk=(.065, .00015, .3, .22, .004),
                denim=(.42, .00003, .012, .55, .008), leather=(.8, .00006, .004, .62, .009),
-               rubber_sheet=(1.1, .003, .05, .85, .006), sail=(.25, .000012, .02, .3, .006))
-fabric_units = dict(density="kg/m²", stretch="m/N", bend="1/(N·m)", friction="ratio", shell="m")
+               rubber=(1.1, .003, .05, .85, .006), sail=(.25, .000012, .02, .3, .006))
+fabric_units = dict(density="kg/m²", warp="N/m", weft="N/m", shear="N/m", linearity="ratio",
+                    bend_warp="N m", bend_weft="N m", friction="ratio", thickness="m")
 MODULES["cloth"] = dict(
     output="A cloth stream in the take.",
     material="cotton", default_source="Cotton unless specified.",
@@ -24,7 +29,7 @@ MODULES["cloth"] = dict(
     units=fabric_units,
     parameters=dict(pins=dict(unit="vertex group", type="string"),
                     **{"wind_"+axis: dict(unit="m/s", min=-100, max=100) for axis in "xyz"}),
-    presets={key: dict(profile=dict(zip(fabric_units, values)), pins="", wind_x=0., wind_y=0., wind_z=0.)
+    presets={key: dict(profile=values.copy(), pins="", wind_x=0., wind_y=0., wind_z=0.)
              for key, values in FABRICS.items()})
 
 # Values are in the units consumed by the mapped cloth batch. Per-vertex
@@ -73,9 +78,12 @@ def field(kind, *, strength, origin=(0, 0, 0), axis=(0, 0, 1), shape="POINT",
                 **dict(zip(("weight", "strength", "damping", "flow", "size", "noise"), scalars.tolist())))
 
 
-def write_field(stream, f, fps, frame):
-    from .field_data import PERMUTATION
+# A stable, independent gradient lattice for the mapped cloth stream.
+SEED = "Physika turbulence 1"  # another one changes every bake with Turbulence
+PERMUTATION = tuple(sorted(range(256), key=lambda i: sha256(f"{SEED} {i}".encode()).digest()))
 
+
+def write_field(stream, f, fps, frame):
     # The mapped cloth stream takes an absolute destination-frame seed.
     seed = (f["seed"] + frame) & 0xffffffff if f["noise"] > 0 else 0
     print(f["kind"], f["shape"], f["falloff"], f["side"], int(f["inverse_square"]),
@@ -168,7 +176,7 @@ def element_rest(stream, obj, row, frames, fps, directors, origin):
             stream.buffer.write(column.tobytes())
     else:
         print("B3", 1, n, len(obj.faces), len(row["cells"]), frames, fps, row["steps"], 512, 0, file=stream)
-        print(n, row["thickness"], 0, 0, 0, 0, 0, 0, file=stream)
+        print(n, row["thickness"], 0, 0, 0, 0, file=stream)
         hard = np.zeros(n, int)
         hard[row["pins"]] = 1
         np.savetxt(stream, np.column_stack((points, hard)), fmt="%.9g %.9g %.9g %d 0 0")
@@ -196,11 +204,14 @@ def cloth_rest(scene, sheets, records, frames, stream, network, fps, fields, bod
         if fields and np.any(network.origin):
             print("O", *network.origin, file=stream)
         for o, row in zip(sheets, records):
-            profile = row["profile"]
+            material = row["material"]
+            if material not in _LEGACY:
+                raise ValueError(f"material={material!r} is unavailable with legacy constraints. Use cotton.")
+            profile = row["profile"] = dict(zip(("density", "stretch", "bend", "friction", "shell"),
+                                                _LEGACY[material]))
             profile["shell"] = row.get("thickness", profile["shell"])
             profile["friction"] = row.get("friction", profile["friction"])
-            # Material pressure is in Pa. The feedback law multiplies the
-            # dimensionless offset by chamber scale along with the volume error.
+            # Material pressure is in Pa, a closed shell's in units of its scale.
             pressure = row.get("pressure", 0) / network.volumes.get(o, 1)
             if (o in network.volumes and pressure and
                     not float(np.finfo("f4").tiny) <= abs(pressure) <= float(np.finfo("f4").max)):
@@ -214,7 +225,7 @@ def cloth_rest(scene, sheets, records, frames, stream, network, fps, fields, bod
             if "crease_yield" in row:
                 print("Y", row["crease_yield"], row.get("crease_hardening", 0), file=stream)
             if o in network.volumes:
-                print("P", -1, network.volumes[o], 0, file=stream)
+                print("P", -1, network.volumes[o], file=stream)
     offset = 0
     for o, row in zip(sheets, records):
         local = rotate(o.orient, o.vertices)
@@ -255,7 +266,7 @@ def cloth_rest(scene, sheets, records, frames, stream, network, fps, fields, bod
     return triangles
 
 
-def prepare(scene, path, frames, stream):
+def prepare(scene, path, frames, stream, network=None):
     records = scene.intent()
     objects = {o.key: o for o in scene.bodies}
     sheets = []
@@ -267,7 +278,9 @@ def prepare(scene, path, frames, stream):
     writer = Writer(scene._registry, sheets, [], [], [], 1, frames)
     writer.world(1, scene.gravity, 1, scene.stepping)
     from .constraints import Network
-    network = Network(scene, sheets, records, float(writer.render.fps), writer)
+    if network is None:
+        network = Network(scene, sheets, records, float(writer.render.fps))
+    network.earlier(scene, sheets, records, writer)
     # Localize before the worker sees binary32 bind positions or targets.
     # A single translation keeps links and rigid contacts in the same frame.
     if any("element" not in row for row in records):
@@ -348,41 +361,88 @@ def prepare(scene, path, frames, stream):
 def failure(status, stderr):
     message = stderr.decode(errors="replace").strip()
     terminal = message.splitlines()[-1] if message else ""
+    needs_gpu = "This cloth bake needs a usable Metal or Vulkan GPU."
     if terminal.startswith("ERROR {"):
         detail = json.loads(terminal[6:])
         if status == 77:
-            # Preserve the public absence code while retaining the device remedy.
-            detail.update(module="cloth", code="cloth.gpu")
+            detail.update(module="cloth", code="cloth.gpu", message=f'{needs_gpu} {detail["message"]}')
         return Error.from_engine(detail, f'{detail["message"]} {detail["fix"]}')
-    return Error("cloth", "gpu" if status == 77 else "solve",
-                 message or f"Cloth worker exited with status {status}",
-                 "Check mesh topology and Metal or Vulkan availability.")
+    if status == 77:
+        return Error("cloth", "gpu", f"{needs_gpu} {message}".rstrip(),
+                     "Install a supported graphics driver or use a computer with a supported GPU.")
+    return Error("cloth", "solve", message or f"Cloth worker exited with status {status}",
+                 "Check the worker message, mesh topology and bake limits.")
 
 
-def bake(scene, path, frames):
+def retain(dest, path, error):
+    if (dest/"ticks"/"000000.json").exists():
+        # Preserve the verified prefix without occupying the requested
+        # final path or replacing an earlier failed attempt.
+        from uuid import uuid4
+        from pathlib import Path
+        target = Path(path).absolute()
+        partial = target.with_name(f"partial-{uuid4().hex}.vsim")
+        try:
+            frames_kept = sum(1 for _ in Take(dest).ticks())
+            _publish(dest, partial)
+        except (OSError, ValueError) as exc:
+            error.args = (f"{error} Could not retain the partial bake. {exc}",)
+            raise error from exc
+        error.report.update(partial=str(partial), frames=frames_kept)
+        error.args = (f"{error} Good frames kept in {partial}.",)
+
+
+def thread_count(threads, default):
+    if threads is None:
+        return default
+    if type(threads) is not int or not 1 <= threads <= 2**31-1:
+        raise ValueError("Use a positive integer for threads.")
+    return threads
+
+
+def bake(scene, path, frames, threads=None, checkpoint_every=None):
+    rows = scene.intent()
+    objects = {o.key: o for o in scene.bodies}
+    sheets = []
+    for row in rows:
+        obj = objects.pop(row["targets"][0], None)
+        if obj is None:
+            raise ValueError("Use a distinct unfractured mesh for each cloth record")
+        sheets.append(obj)
+    network = None
+    coupled = scene.joints or any(not o.static for o in objects.values())
+    if not coupled and not any("crease_yield" in r or r.get("spring_cage", {}).get("plastic") for r in rows):
+        from . import deform
+        from .constraints import Network
+        network = Network(scene, sheets, rows, float(scene._registry.render.fps))
+        groups = network.partition(sheets, rows, frames) if network.rows else ([], [])
+        if groups is not None:
+            return deform.bake(scene, path, frames, sheets, rows, list(objects.values()), threads,
+                               checkpoint_every, groups, [h for h,_ in network.rows])
+    for row in rows:
+        if row.get("element") == "solid" and row.get("cell_size"):
+            raise ValueError(f"{row['name']} uses tetrahedra on the earlier solver. Remove cell_size for this bake.")
+    if any(r.get("element") == "solid" and r.get("self_friction") for r in rows):
+        raise ValueError("Solid self_friction is unavailable on the earlier solver. "
+                         "Remove self_friction or bake without free rigid bodies, hard links and plasticity.")
+    if scene._colliders or checkpoint_every is not None:
+        raise ValueError("Remove scene.collider and checkpoint_every for coupled, tearing or plastic bakes.")
+    if any(r.get("element") == "solid" and ("cells" not in r or r["viscosity"] or r["air_drag"]
+           or "pin_targets" in r or "pin_springs" in r) for r in rows):
+        raise ValueError("For coupled solids supply tetrahedra and use constraints for motion without damping or air_drag.")
+
     def run(scene, dest):
         with executable("physika_cloth") as engine:
             source = engine.parent / "scene"
             with source.open("w", newline="\n") as stream:
-                prepare(scene, dest, frames, stream)
-            result = subprocess.run([engine, source, dest], capture_output=True)
+                prepare(scene, dest, frames, stream, network)
+            # The last three arguments are the checkpoint folder, last tick
+            # (UINT32_MAX means the whole take) and processor worker count.
+            args = [engine, source, dest, "", str(2**32-1), str(thread_count(threads, 1))]
+            result = subprocess.run(args, capture_output=True)
             if result.returncode:
                 error = failure(result.returncode, result.stderr)
-                if (dest/"ticks"/"000000.json").exists():
-                    # Preserve the verified prefix without occupying the requested
-                    # final path or replacing an earlier failed attempt.
-                    from uuid import uuid4
-                    from pathlib import Path
-                    target = Path(path).absolute()
-                    partial = target.with_name(f"partial-{uuid4().hex}.vsim")
-                    try:
-                        frames_kept = sum(1 for _ in Take(dest).ticks())
-                        _publish(dest, partial)
-                    except (OSError, ValueError) as exc:
-                        error.args = (f"{error} Could not retain the partial bake. {exc}",)
-                        raise error from exc
-                    error.report.update(partial=str(partial), frames=frames_kept)
-                    error.args = (f"{error} Good frames kept in {partial}.",)
+                retain(dest, path, error)
                 raise error
             Take(dest)
     return Take(_export(scene, path, run))

@@ -62,6 +62,23 @@ class CustomBuildHook(BuildHookInterface):
                 raise ValueError("Expected exactly one supported engine in the extension ZIP")
             engine = engines.pop()
             tag = PLATFORMS[engine]
+            # The extension renames the library by content. Use the same build in
+            # the host, where ctypes needs an ordinary file even on Windows.
+            platform = engine.split("/")[1]
+            library = {"linux-x64": "libphysika_cloth.so", "macos-arm64": "libphysika_cloth.dylib",
+                       "windows-x64": "physika_cloth.dll"}[platform]
+            # Release builds can run this hook with only the tested ZIP.
+            # Always take the exact library and bindings that it contains.
+            base = Path(library)
+            prefix = f"bin/{platform}/{base.stem}-"
+            member, = [n for n in extension.namelist() if n.startswith(prefix) and n.endswith(base.suffix)]
+            staging = root / "engine/build/standalone"
+            staging.mkdir(exist_ok=True)
+            for name in (member, "physika_cloth.py", "physika_hair.py", "physika_fabrics.py",
+                         "physika_fibres.py", "bin/cloth/LICENSE-MIT", "bin/cloth/LICENSE-APACHE"):
+                src = staging / (library if name == member else Path(name).name)
+                src.write_bytes(extension.read(name))
+                build_data["force_include"][str(src)] = "physika/" + src.name
             if tag == "linux":
                 folder = engine.rpartition("/")[0] + "/"
                 shipped = {n: extension.read(n) for n in extension.namelist() if n.startswith(folder)}
@@ -75,7 +92,7 @@ class CustomBuildHook(BuildHookInterface):
         build_data["force_include"][str(schema)] = "physika_cli/schema.py"
         for name in ("cut", "identity", "intent_v2", "api", "emitters"):
             build_data["force_include"][str(schema.with_name(name + ".py"))] = f"physika/{name}.py"
-        for name in ("flipbook_render", "volume", "field_data", "liquid_surface"):
+        for name in ("flipbook_render", "volume", "liquid_surface"):
             build_data["force_include"][str(schema.with_name(name + ".py"))] = f"physika/{name}.py"
         build_data["tag"] = "py3-none-" + tag
         build_data["pure_python"] = False

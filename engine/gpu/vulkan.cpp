@@ -265,7 +265,7 @@ struct Vulkan : Backend, Api {
         break;
       }
     }
-    if (!physical) fail("Need Vulkan 1.2 compute queue, timestamps and timeline semaphores");
+    if (!physical) fail("Need Vulkan 1.2 compute queue, timestamps and timeline semaphores", "gpu.device", "gpu.absent");
     auto& l = props.limits;
     auto g = l.maxComputeWorkGroupCount;
     caps = {l.maxStorageBufferRange,

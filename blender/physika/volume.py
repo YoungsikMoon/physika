@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Cycles volume shading for SI extinction, kelvin and centred velocity."""
+"""Cycles and EEVEE volume shading for SI extinction, kelvin and centred velocity."""
 import bpy
 
 COLORS = {

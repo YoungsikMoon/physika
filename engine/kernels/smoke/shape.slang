@@ -31,7 +31,9 @@ void smoke_shape(uint3 tid:SV_DispatchThreadID) {
     float3 dv=impulse[i].xyz;
     float activity=impulse[i].w;
     float gate=saturate(max(q.x,q.z/900.));
-    bool applyFields=c.fieldCount>0 && max(q.x,transportFuel(c,q))>=1.1920928955078125e-7;
+    // Advection leaves arbitrarily small tails. A full-strength push on them spins up empty air.
+    // In the filled vortex box 1e-6 responds fully and 1e-7 is still. Resolve one float spacing at unit density.
+    bool applyFields=c.fieldCount>0 && max(q.x,transportFuel(c,q))>1.192092896e-7;
     int3 x=key(keys,i/512)+local(i);
     float3 up=float3(c.upX,c.upY,c.upZ);
     float3 p=float3(x)*c.h;

@@ -33,3 +33,165 @@ FABRICS = {
     # A sheet of soft rubber, 1 mm: reckoned from Young's modulus 2 MPa, Poisson's ratio .5 and 1100 kg/m3, not measured.
     'rubber': _fabric(1.1, 2000, 667, 222e-6, .8, 1e-3),
 }
+
+
+# Coordinates of the named materials on the modifier controls (kg per
+# point, tension, shear, bending, damping). The SI values live above.
+PRESETS = dict(cotton=(.3, 15, 15, .5, 5), denim=(1, 40, 40, 10, 25),
+               leather=(.4, 80, 80, 150, 25), rubber=(3, 15, 15, 25, 25),
+               silk=(.15, 5, 5, .05, 0), jersey=(.45, 14, 10, .1, 5))
+
+
+def grain(normals):
+    """Warp along the projected vertical, along X for near-horizontal faces."""
+    import numpy as np
+
+    vertical = np.array([0., 0., 1.])
+    tangent = vertical - normals[:, 2:3] * normals
+    tangent[np.linalg.norm(tangent, axis=1) <= .3] = (1., 0., 0.)
+    tangent -= normals * np.sum(normals * tangent, axis=1, keepdims=True)
+    return tangent / np.linalg.norm(tangent, axis=1, keepdims=True)
+
+
+def stretch(fabric, tension, area_mass, edge, metres=1.):
+    """Convert the modifier spring scale to N/m and retain the measured stiffness floor."""
+    spring = 1000 / edge * (fabric['density'] / area_mass * metres**2)
+    for direction in ('warp', 'weft'):
+        fabric[direction] = max(fabric[direction], max(.01, tension) * spring)
+    return spring
+
+
+SLIDER = {'density': 0, 'warp': 1, 'weft': 1, 'shear': 2, 'bend_warp': 3, 'bend_weft': 3}
+
+
+def from_controls(mass, tension, shear, bending):
+    """Log-space interpolation calibrated at the six presets and the initial modifier settings."""
+    import math
+    import numpy as np
+
+    if mass <= 0:
+        raise ValueError("Use a positive vertex mass.")
+    knobs = np.log([mass, max(.01, tension), max(.01, shear), max(.0001, bending)])
+    labels = list(PRESETS) + ['cotton']
+    # Modifier properties are stored in binary32. Keep the new modifier's
+    # reduced shear out of the calibration of the physical units.
+    units = np.log(np.array([PRESETS[k][:4] for k in labels], np.float32).astype(float))
+    centres = units.copy()
+    centres[-1, 2] = math.log(5)
+    query = knobs.copy()
+    low = units[:, 0].min()
+    if knobs[0] < low:
+        query[0] = np.interp(knobs[0], [math.log(.08), low], [units[-1, 0], low])
+    distance = np.linalg.norm(centres - query, ord=1, axis=1)
+    weights = np.maximum(distance, 1.e-12) ** -2
+    weights /= weights.sum()
+    result = {}
+    for key in FABRICS['cotton']:
+        values = np.array([FABRICS[k][key] for k in labels])
+        if key in SLIDER:
+            column = SLIDER[key]
+            result[key] = math.exp((np.log(values) - units[:, column]) @ weights + knobs[column])
+        else:
+            result[key] = float(values @ weights)
+    return labels[distance.argmin()], result
+
+
+def material_area(x, faces):
+    """Square metres of fabric before a new rest shape imposes strain."""
+    import numpy as np
+
+    a, b, c = x[faces].transpose(1, 0, 2)
+    return np.linalg.norm(np.cross(b-a, c-a), axis=1) / 2
+
+
+def effective_area(x, faces):
+    """Infer the area represented by the middle half of a mesh, weighted by face area."""
+    import numpy as np
+
+    points, indices = np.unique(faces, return_inverse=True)
+    compact = indices.reshape(-1, 3)
+    xyz = x[faces]
+    left, right = (np.roll(xyz, k, axis=1) - xyz for k in (-1, 1))
+    magnitude = np.linalg.norm(np.cross(left, right), axis=2)
+    areas = .5 * magnitude[:, 0]
+    total = areas.sum()
+    if not total:
+        return total
+    wedges = np.arctan2(magnitude, (left * right).sum(axis=-1))
+    angles = np.bincount(indices.ravel(), weights=wedges.ravel())
+    shares = np.bincount(indices.ravel(), weights=np.repeat(areas / 3, 3))
+    links = np.sort(np.stack((compact, np.roll(compact, 1, axis=1)), axis=-1).reshape(-1, 2))
+    links, multiplicity = np.unique(links, axis=0, return_counts=True)
+    boundary = np.unique(links[multiplicity == 1])
+    shares[boundary] *= 2 * np.pi / np.maximum(.5, angles[boundary])
+    size = shares[compact].mean(axis=1)
+    rank = np.argsort(size)
+    bounds = np.clip(np.cumsum(areas[rank]) / total, .25, .75)
+    middle = np.average(size[rank], weights=np.diff(bounds, prepend=.25))
+    return middle * len(points) * total / shares.sum()
+
+
+def contact(fabric, mass, air=1., self_friction=5.):
+    """A modifier's default collider friction is five. Air resistance is per second."""
+    fabric['grip'] = fabric['friction'] / 5
+    fabric['friction'] *= self_friction / 5
+    fabric['drag'] = .01 / .001**.5 * air / mass
+
+
+def chamber(scale, target, initial):
+    """Pressure coefficients in Pa for scale * (target / current - 1).
+
+    The library uses gas * (initial / current - 1) + more. Keep uniform
+    pressure separate so that opening the shell removes only the feedback.
+    """
+    return dict(gas=scale * target / initial, more=scale * (target / initial - 1))
+
+
+def carry_grain(initial, rest, triangles, warp):
+    """Advect the initial warp tangent by the triangle's deformation gradient."""
+    import numpy as np
+
+    a, b, c = initial[triangles].transpose(1, 0, 2)
+    normal = np.cross(b-a, c-a)
+    across = np.cross(normal, warp)
+    # Barycentric tangent coordinates, up to the common squared area.
+    u = np.sum(across * (c-a), axis=1)
+    v = np.sum(across * (a-b), axis=1)
+    a, b, c = rest[triangles].transpose(1, 0, 2)
+    tangent = (b-a)*u[:, None] + (c-a)*v[:, None]
+    return tangent / np.linalg.norm(tangent, axis=1, keepdims=True)
+
+
+def settling(arriving, leaving):
+    """Settle changed lengths on both sides of a key, including where the motion stops."""
+    if arriving is None:
+        return leaving
+    return arriving if leaving is None else arriving | leaving
+
+
+def resized(before, after):
+    """Vertices incident to a changed intrinsic length. A rigid transform has no effect."""
+    import numpy as np
+
+    n = len(after["rest"])
+    if len(before["rest"]) != n:
+        return np.ones(n, bool)
+    mask = np.zeros(n, bool)
+    tolerance = 1.e-6 * np.abs(after["rest"]).max()
+
+    def lengths(scene, ids, field):
+        values = scene.get(field)
+        lines = scene["rest"][ids]
+        if field == "strut_length":
+            return values if values is not None else np.linalg.norm(lines[:, 0] - lines[:, 1], axis=-1)
+        size = np.linalg.norm(lines - np.roll(lines, 1, axis=1), axis=-1)
+        return size if values is None else size * values[:, None]
+
+    for name, field in (("triangle", "shrink"), ("strut", "strut_length")):
+        ids = after.get(name)
+        if ids is None or name == "strut" and not np.array_equal(ids, before.get(name)):
+            continue
+        old, new = (lengths(q, ids, field) for q in (before, after))
+        changed = ~np.isclose(old, new, rtol=1.e-6, atol=tolerance)
+        mask[ids[changed.any(axis=1) if changed.ndim == 2 else changed]] = True
+    return mask if mask.any() else None

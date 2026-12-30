@@ -10,20 +10,20 @@ import bpy
 import numpy as np
 
 from physika import _addon as addon
-cache, identity, take, physika_vsim, intent_v2 = (import_module(f'{addon.__name__}.{n}') for n in ('cache', 'identity', 'take', 'physika_vsim', 'intent_v2'))
-chips, dust, export, Error, Writer = addon.chips, addon.dust, addon.export, addon.Error, intent_v2.Writer
+cache, identity, records, take, physika_vsim, intent_v2 = (import_module(f'{addon.__name__}.{n}') for n in ('cache', 'identity', 'records', 'take', 'physika_vsim', 'intent_v2'))
+chips, dust, export, Error, Writer = addon.chips, addon.dust, addon.export, addon.Error, records.Writer
 
 scene = bpy.context.scene
 cube = scene.objects["Cube"]
-objects, slots, entries, _ = identity.allocate(scene, [cube], [cube], [])
+objects, slots, entries, _ = records.allocate(scene, [cube], [cube], [])
 duplicate = cube.copy()
 scene.collection.objects.link(duplicate)
 cube.name = 'Renamed "雪"'
-updated, ordered, mapping, _ = identity.allocate(scene, [duplicate, cube], [duplicate, cube], [])
+updated, ordered, mapping, _ = records.allocate(scene, [duplicate, cube], [duplicate, cube], [])
 assert mapping[cube]["piece"] == entries[cube]["piece"]
 assert ordered[0] != slots[0] == ordered[1]
 try:
-    identity.check_slots(scene, ordered, [cube, duplicate])
+    records.check_slots(scene, ordered, [cube, duplicate])
 except Error as exc:
     assert exc.code == "blender.slot_mismatch"
 else:
@@ -141,12 +141,12 @@ parent["physika_origin"] = ancestor
 child["physika_origin"] = parent
 link_a = bpy.data.objects.new("A", None)
 link_b = bpy.data.objects.new("B", None)
-_, _, first, _ = identity.allocate(scene, [child], [child], [link_a, link_b])
+_, _, first, _ = records.allocate(scene, [child], [child], [link_a, link_b])
 assert first[child]["parent"] == first[parent]["id"]
 assert first[parent]["parent"] == first[ancestor]["id"]
 assert first[ancestor]["piece"] == first[parent]["piece"] == "0"
 link_a.name = "Renamed link"
-_, _, second, _ = identity.allocate(scene, [child], [child], [link_b, link_a])
+_, _, second, _ = records.allocate(scene, [child], [child], [link_b, link_a])
 for obj in (child, parent, ancestor, link_a, link_b):
     for field in ("id", "piece", "link", "key"):
         assert first[obj][field] == second[obj][field]

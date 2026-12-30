@@ -74,19 +74,39 @@ fixed subframes. A valid stream has up to 10 million particles, 999,999 frames,
 rules and 10 million collider triangles per frame. Reduce the affected count
 if it exceeds these limits. Use positive mass and maximum boid air speed.
 
-Newtonian particles use midpoint integration. Drag opposes motion and scales
-with speed squared and particle size squared. Damping reduces velocity after
-each substep by a fraction equal to the setting times 25 times the elapsed
-particle seconds. At the default 0.04 s timestep without subframes, damping
-0.1 removes 10% of velocity each frame. Brownian sets the range of random
-force on each axis. Stickiness subtracts speed along the collision normal
-before damping and pulls inward after the bounce. Use friction to slow sliding.
+## How particles and birds move
 
-Fuzzy evaluates rules in order with the state’s fuzziness threshold. Random
-chooses one rule per bird and frame. Average combines the directions and
-speeds of active rules. Flock considers the ten nearest birds with a preference
-for those ahead. Follow Leader distance is measured in seconds. For an
-ordinary Avoid target, Fear Factor below one triggers flight at any distance.
-For a Boid field, Avoid compares Fear Factor with field strength after
-applying effector weights and falloff. Boid caches include instance rotation. Keep the `.flight` files for Resume.
-Random trajectories may differ from Blender’s.
+Newtonian particles use midpoint integration. Wind, Force, Vortex, Magnetic, Harmonic, Drag and falloffs push as hard as
+in Blender.
+
+* **Drag** opposes motion and grows with the square of speed and of particle size. At 1 it is about that of a ball in air.
+* **Damp** takes the set share of the velocity in 0.04 s, Blender's default timestep. More subframes don't change that; in
+  Blender they do, and a long timestep with a high Damp turns particles around.
+* **Brownian** is a random force. The spread that it adds to the velocities grows with the root of time and doesn't depend on
+  timestep or subframes. At the default timestep it is Blender's.
+* **Stickiness** takes speed out of a bounce. A particle stays if it arrives more slowly than Stickiness × (2 − Damping) ÷
+  (1 − Damping), in m/s. It doesn't hold a particle that something pulls off, so drops fall from a ceiling. Use friction to
+  slow sliding.
+* **Noise** on a field varies its strength and, as in Blender, makes it 0.17 stronger for each unit of Noise.
+* **Turbulence** is as strong and as rough as Blender's, with waves of the given Size. The pattern is another one.
+* **Lennard-Jones** pushes particles that overlap apart with up to Strength. Blender's push there is much weaker.
+* **Gravitation** stops growing where two particles touch, and within the Min Distance if one is set.
+
+Birds steer after Reynolds, taking up a course and speed over about a second.
+Bakes repeat exactly, though individual paths differ from Blender's.
+
+* **Fuzzy** tries the next rule when the proposed course is close enough to
+  continuing at the current velocity. Rule Fuzziness sets that tolerance as
+  a fraction of speed. Flock can adjust the course left by Avoid.
+* **Average** combines direction votes and averages the requested speeds
+  separately. **Random** chooses one rule per bird per frame.
+* **Flock** steers toward the predicted centre of ten neighbours. It favours
+  birds ahead, counting a bird behind as about three times farther away.
+* **Separate** avoids the closest bird inside Personal Space times the sum of their sizes.
+* **Average Speed** sets the pace. Positive Wander changes how quickly a bird
+  chooses a new direction. Level reduces vertical steering.
+* **Follow Leader** holds the bird Distance seconds behind the leader. In Blender it falls about a second further back.
+* **Avoid Collision** turns the bird along the wall or past the other bird in the time that is left.
+* Max Air Angular Velocity limits the angle of the requested course to 180° at 1. Heading and bank change smoothly.
+
+Boid caches include instance rotation. Keep the `.flight` files for Resume.

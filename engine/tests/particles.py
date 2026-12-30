@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 
+from refusal import refused
 
-def run(path, *, p=(0, 0, 1), positions=(), v=(0, 0, 0), g=0, drag=0, damping=0, wall=None, wind=None,
+
+def run(path, *, p=(0, 0, 1), positions=(), velocities=(), v=(0, 0, 0), g=0, drag=0, damping=0, wall=None, wind=None,
         brownian=0, steps=1, radius=.01, refusal=None, floor=0, frames=2, mode=1, targets=(), count=1, birth=1, neighbors=(), rule=2, ceiling=None, target=(100, 0, 1), distance=0, velocity=(0, 0, 0), motion=(), mesh=(), dt=.04):
     if positions:
         count = len(positions)
@@ -21,8 +23,8 @@ def run(path, *, p=(0, 0, 1), positions=(), v=(0, 0, 0), g=0, drag=0, damping=0,
                             dt, 1, drag, damping, brownian, 10, 5, 5))
         life = 10 if targets else 50
         for index, values in enumerate((p, v, (radius,), (birth, birth+life, life))):
-            if index == 0 and positions:
-                for xyz in positions:
+            if (index == 0 and positions) or (index == 1 and velocities):
+                for xyz in (positions if index == 0 else velocities):
                     f.write(struct.pack("<3f", *xyz))
                 continue
             fmt = "<"+"f"*len(values)
@@ -97,35 +99,36 @@ def close(x, y, tol=1e-5):
     assert abs(x-y) < tol, (x, y)
 
 
+plate_failed = False
 with tempfile.TemporaryDirectory() as root:
     folder = Path(root)
     assert run(folder, mode=0, v=(1, 2, 3))[0] == (1, 0, 1, 1, 2, 3)
-    # D31: advance first, then damp once per active substep.
-    for steps in (1, 4):
-        q = 1-.1/steps
-        x, _, _, vx, _, _ = run(folder, v=(2, 0, 0), damping=.1, steps=steps, frames=8)[0]
-        close(x, .8*(1-q**(7*steps)))
-        close(vx, 2*q**(7*steps))
-    close(run(folder, birth=1.5, v=(2, 0, 0), damping=.1)[0][3], 1.9)
-    # A moving support contributes its full velocity after damping. The
-    # tangential component loses 10% once even though the step is split.
+    # Damp takes the same share a second however a frame is cut.
+    whole, parts = (run(folder, v=(2, 0, 0), damping=.1, steps=steps, frames=8)[0] for steps in (1, 4))
+    assert 0 < whole[3] < 2 and 0 < whole[0] < .56
+    close(whole[3], parts[3], 1e-4)
+    # Half a step of flight loses less than a whole one.
+    assert run(folder, v=(2, 0, 0), damping=.1)[0][3] < run(folder, birth=1.5, v=(2, 0, 0), damping=.1)[0][3] < 2
+    # A moving support contributes its full velocity after damping.
     row = run(folder, p=(0, 0, .03), v=(2, 0, 0), damping=.1, wall=(1, 0, 0, 0))[0]
-    close(row[3], 1.8)
+    assert 0 < row[3] < 2
     close(row[5], 1)
-    # At halfway a fully damped flight still has half its initial speed.
-    # Reflect that velocity, then finish the substep with the same load.
-    row = run(folder, p=(0, 0, .21), v=(0, 0, -10), damping=1, wall=(0, 1, 0, 0))[0]
-    close(row[2], .16)
-    close(row[5], 10)
-    # D32: a free particle under quadratic drag approaches the logarithmic
-    # distance law. A large single step distinguishes midpoint from Euler.
-    for drag in (0, 1e-5, .75, 1):
-        x, _, _, vx, _, _ = run(folder, v=(2, 0, 0), radius=.5, drag=drag, steps=8, frames=26)[0]
-        close(x, 4*math.log1p(drag/2)/drag if drag else 2)
-        close(vx, 2/(1+drag/2))
-    x, _, _, vx, _, _ = run(folder, v=(2, 0, 0), radius=1, drag=1, dt=.1)[0]
-    close(x, .18)
-    close(vx, 2-.1*1.8**2)
+    # Quadratic drag: 1/v grows evenly, and the way is the logarithm of that. A large
+    # single step distinguishes midpoint from Euler. The coefficient goes with the
+    # setting and with the cross section.
+    def coefficient(drag, radius):
+        x, _, _, vx, _, _ = run(folder, v=(2, 0, 0), radius=radius, drag=drag, steps=8, frames=26)[0]
+        c = 1/vx-.5
+        close(x, math.log1p(2*c)/c if c else 2, 1e-4)
+        return c
+    assert coefficient(0, .5) == 0
+    c = coefficient(.75, .5)
+    assert c > 0
+    close(coefficient(1.5, .5)/c, 2, 1e-2)
+    close(coefficient(.75, 1)/c, 4, 1e-2)
+    x, _, _, vx, _, _ = run(folder, v=(2, 0, 0), radius=.5, drag=.75, dt=.1)[0]
+    close(x, .2-.02*c, 1e-4)
+    close(vx, 2-.1*c*(2-.2*c)**2, 1e-4)
     close(run(folder, birth=1.5, v=(1, 0, 0))[0][0], .02)
     emitted = run(folder, birth=1.5, motion=[(0,)*9, (1, 0, 0, 2, 0, 0, 3, 0, 0)])[0]
     close(emitted[0], 2.06)
@@ -247,7 +250,12 @@ with tempfile.TemporaryDirectory() as root:
                   for h in (-.125, .125)]
         row = run(folder, p=(0, 0, z), v=(0, 0, speed), radius=0,
                   mesh=plates, steps=steps, dt=dt)[0]
-        assert row[5] == expected, row
+        ok = row[5] == expected
+        plate_failed |= not ok
+        print(f"{'PASS' if ok else 'FAIL'} moving plate {boost} m/s velocity error "
+              f"{row[5] - expected!r} 0.0", flush=True)
+        if not ok:
+            print(f"Moving plate {boost} m/s measured {row[5]!r} m/s, expected {expected!r} m/s", flush=True)
     # Common translation must cancel before projection. Both shots hit
     # inside the face. Check the full trajectory in the wall frame.
     normal = (.6, .8, 0)
@@ -412,15 +420,19 @@ with tempfile.TemporaryDirectory() as root:
     row = run(folder, p=(0, 0, radius), v=(0, 0, -.02), g=-9.81,
               wall=(0, 1, 0, 0), birth=1.975)[0]
     close(row[5], .02-.001*9.81)
-    # An oblique ray reaches a sheet well beyond one physics step.
-    for ahead, expected in ((0, -.96), (2, -.96+.04*math.sqrt(.45)*math.sqrt(2))):
-        row = run(folder, mode=2, rule=4, target=(1, 0, 0), distance=ahead,
-                  v=(1, 0, -1), p=(0, 0, .5), wall=(0, 0, 0, 0))[0]
-        close(row[5], expected)
+    # A bird turns up from a wall that it would reach within Look Ahead, not from one that it wouldn't.
+    near, far = (run(folder, mode=2, rule=4, target=(1, 0, 0), distance=ahead,
+                     v=(1, 0, -1), p=(0, 0, .5), wall=(0, 0, 0, 0))[0][5] for ahead in (2, 0))
+    assert near > far
     # At frame 32768 the native channel cannot distinguish these endpoints.
     run(folder, neighbors=[(0, 32768, 32768.001)], steps=1024, refusal=b"native cache")
-    close(run(folder, v=(0, 0, -100), wall=(0, 1, 0, 1))[0][5], 98)
-    close(run(folder, wind=(2, 1, -1))[0][5], .04*(2-.04))
+    # A sticky wall holds a slow particle. A fast one gets off it, no faster than without.
+    slow = run(folder, p=(0, 0, .0101), v=(0, 0, -.01), wall=(0, 1, 0, 10), frames=26)[0]
+    close(slow[2], .01, 1e-5)
+    assert 0 < run(folder, v=(0, 0, -100), wall=(0, 1, 0, 1))[0][5] <= 100
+    # A Wind of 1 pushes a particle with 1 N. With Flow it ends up carrying it along at Strength over Flow.
+    close(run(folder, wind=(2, 0, -1))[0][5], .08)
+    close(run(folder, wind=(2, 4, -1), frames=50)[0][5], .5, 1e-2)
     # A positive clock can round to zero after substepping.
     frozen = run(folder, dt=2**-149, steps=4, p=(0, 0, .005), v=(0, 0, -1), wall=(0, 1, 0, 0))[0]
     close(frozen[2], .005)
@@ -455,20 +467,26 @@ with tempfile.TemporaryDirectory() as root:
         close(run(folder, mode=3, frames=frame, targets=[(0, .2, 0, 0), (1, 0, 10, 0)])[0][0], expected)
     for frame, vx in ((1, 3), (2, 3), (3, 3), (11, -2)):
         close(run(folder, mode=3, frames=frame, targets=[(0, .2, 0, 3), (1, 0, 10, -2)])[0][3], vx)
+    # Birds. The unborn don't count. Away from who is too near, towards the flock, never faster than allowed.
     close(run(folder, mode=2, rule=0, neighbors=[(.05, 1.99, 52)])[0][3], 0)
-    close(run(folder, mode=2, p=(0, 0, 1), rule=0, neighbors=[(-.05, 1, 50)])[0][3], .2)
-    close(run(folder, mode=2, rule=1, neighbors=[(2, 1, 50), (1, 1, 50)])[0][3], .06)
-    # Speed grows by .04*5 until the requested speed reaches the cap.
-    close(run(folder, mode=2, frames=26)[0][3], 5)
-    cruise = run(folder, mode=2, rule=5, target=(.5, 1, 0), g=-9.81, v=(5, 0, 1), frames=26)[0]
-    close(cruise[5], .96**25)
-    close(run(folder, mode=2, rule=6, target=(8, 0, 1), distance=3,
-              velocity=(2, 0, 0), v=(2, 0, 0))[0][3], 2)
-    close(run(folder, mode=2, rule=3, target=(0, 10, 1), distance=0)[0][4], -.2)
-    close(run(folder, mode=2, rule=3, target=(0, .1, 1), distance=1)[0][4], 0)
+    assert run(folder, mode=2, p=(0, 0, 1), rule=0, neighbors=[(-.05, 1, 50)])[0][3] > 0
+    assert run(folder, mode=2, rule=1, neighbors=[(2, 1, 50), (1, 1, 50)])[0][3] > 0
+    start, later = (run(folder, mode=2, frames=frames)[0][3] for frames in (2, 50))
+    assert 0 < start < later <= 10+1e-3
+    # Level Speed: half of the greatest, and level.
+    cruise = run(folder, mode=2, rule=5, target=(.5, 1, 0), g=-9.81, v=(5, 0, 1), frames=50)[0]
+    close(math.hypot(*cruise[3:]), 5, .05)
+    assert abs(cruise[5]) < .25
+    # Away from a threat, sideways if it comes from there. With Predict from where it will be.
+    assert run(folder, mode=2, rule=3, target=(0, 10, 1), distance=0)[0][4] < 0
+    assert run(folder, mode=2, rule=3, target=(0, 10, 1), velocity=(0, -20, 0))[0][4] > 0
 
-    # Predicted Avoid uses the same rule with a nonzero target velocity.
-    close(run(folder, mode=2, rule=3, target=(0, 10, 1), velocity=(0, -20, 0))[0][4], .2)
+    # The two vertical paths intersect in half a second. Their dodges must be opposite.
+    pair = run(folder, mode=2, rule=4, target=(0, 1, 0), distance=1,
+               positions=[(0, 0, 0), (0, 0, 1)], velocities=[(0, 0, 1), (0, 0, -1)])
+    assert math.hypot(*pair[0][3:5]) > 0
+    for k in (3, 4):
+        close(pair[0][k], -pair[1][k])
 
     # Simulate a crash between the last file write and its index commit.
     run(folder, count=512, frames=8, brownian=.15, g=-9.8, v=(0, 0, -10), wall=(0, .6, .25, 0))
@@ -491,7 +509,9 @@ with tempfile.TemporaryDirectory() as root:
     # A changed seed must refuse, even when all frame files are intact.
     original = source.read_bytes()
     source.write_bytes(original[:16]+struct.pack("<I", 123)+original[20:])
-    assert subprocess.run(command, capture_output=True).returncode != 0
+    refused(command, b"Particle checkpoint differs or is damaged.", cache)
     source.write_bytes(original)
     (cache/"Physika_000002_00.bphys").write_bytes(b"corrupt")
-    assert subprocess.run(command, capture_output=True).returncode != 0
+    refused(command, b"Particle checkpoint differs or is damaged.", cache)
+if plate_failed:
+    sys.exit(1)

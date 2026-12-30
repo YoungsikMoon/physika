@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -221,10 +222,32 @@ static void cushion() {
   printf("     4096 cubic metres of air: off by %.3g mm\n", 1e3 * off);
   check(off < .02, "a hall full of air stays as it is");
 }
+// Two panels with a long loose thread between them. Gravity acts throughout
+// the draw, so lengthy take-up would let them fall by their initial separation.
+static void draw() {
+  Made s;
+  for (double left : {-.28, .2}) {
+    std::vector<P> x;
+    std::vector<T> t;
+    sheet({left, 0, 0}, .08, .08, 4, 4, x, t);
+    s.add(x, t);
+  }
+  for (int i = 0; i < 5; i++)
+    s.seam.push_back({20 + i, 25 + i});
+  s.m.gravity[2] = -9.81;
+  if (!s.make() || !s.go(3))
+    return check(false, "draws the seam");
+  auto x = s.x();
+  double gap = 0;
+  for (auto [a, b] : s.seam)
+    gap = std::max(gap, apart(x[a], x[b]));
+  printf("     after 1/8 s the seam is %.3g mm wide, unsolved %d\n", gap * 1e3, s.unsolved);
+  check(gap < .02 && !s.unsolved, "a long seam catches before the panels fall their own height");
+}
 // Two sheets sewn together at their rims hold what is filled in like one closed cloth, also when they are drawn in the wrong
 // order or a stitch in the middle holds them as well. Where one side is left open nothing stays in.
 static void pillow() {
-  const int k = 6; // as coarse as this it folds stiffly, and in more ways than one: 8.9 to 9.6 litres. With 8 or 12 it is 9.6
+  const int k = 8; // at 6 it folds stiffly, and in more ways than one: 8.6 to 9.5 litres. With 8 or 12 it is 9.6, on every device
   double got[4];
   for (int kind = 0; kind < 4; kind++) {
     Made s;
@@ -478,6 +501,20 @@ static void painted() {
 }
 // A stiff cloth holds a limp and heavy one by a seam. Which of the two each thread names first is no matter.
 static void sewn() {
+  // The spring may be on either copy of a sewn point, or split between the two.
+  auto lift = [](double first, double second, double z = .003) {
+    Made s;
+    s.rest = {{}, {.1, 0, 0}, {0, .1, 0}, {}, {.1, 0, 0}, {0, -.1, 0}};
+    s.tri = {{0, 1, 2}, {4, 3, 5}}, s.seam = {{0, 3}, {1, 4}};
+    s.hold = {first, 0, 0, second, 0, 0}, s.target = s.rest;
+    s.target[0][2] = z, s.target[3][2] = first ? .007 : z;
+    if (!s.make() || !s.go(1))
+      return -1.;
+    return s.x()[0][2];
+  };
+  double a = lift(50, 0), b = lift(0, 50);
+  check(a > .001 && std::abs(a - b) < 1e-7, "a partial pin on either side of a sewn edge lifts it equally");
+  check(std::abs(lift(25, 25) - lift(50, 0, .005)) < 1e-7, "both springs pull on the sewn point");
   double wide[2];
   for (int turned = 0; turned < 2; turned++) {
     Made s;
@@ -673,6 +710,23 @@ static void damped() {
 // The rest shape of one sheet changes in every frame, and something pulls at both sideways: the other one goes as if it were alone,
 // and the one that shrinks is not left behind.
 static void shrinks() {
+  auto recoil = [](double travel) {
+    Made s;
+    sheet({}, .1, .1, 3, 3, s.rest, s.tri);
+    s.shrink.assign(s.tri.size(), .98);
+    std::vector<unsigned char> settle(s.rest.size(), 1);
+    s.m.settle = settle.data(), s.m.seconds = .01;
+    s.body = {{5, 0, 0}, {6, 0, 0}, {5, 1, 0}}, s.skin = {{0, 1, 2}};
+    s.to.assign(3, {travel, 0, 0});
+    if (!s.make() || !s.go(1))
+      return -1.;
+    std::vector<P> v;
+    s.x(&v);
+    return apart(v.front(), {});
+  };
+  double still = recoil(0), moving = recoil(.005);
+  printf("     shrinking beside a distant body, %.6g m/s still, %.6g moving\n", still, moving);
+  check(still >= 0 && std::abs(still - moving) < 1e-6, "a distant moving body gives no recoil");
   double way[2][2]{};
   for (int alone = 0; alone < 2; alone++) {
     Made s;
@@ -861,13 +915,67 @@ static void lips() {
     check(ok && !s.unsolved && !most && near > 0, mouth ? "a mouth drawn closed stays closed" : "leaves drawn close together hold each other");
   }
 }
+static void localField() {
+  Made s;
+  for (int k : {0, 1}) {
+    std::vector<P> x;
+    std::vector<T> t;
+    box(k ? P{.21, .08, .08} : P{}, k ? .04 : .2, 1, x, t);
+    s.add(x, t);
+  }
+  s.solid_of.assign(s.tri.size(), 0);
+  s.solid = {{.density = 1000, .young = 1e4, .poisson = .4, .thickness = 1e-3, .size = .02}};
+  std::vector<P> field(s.rest.size());
+  s.m.pull = field[0].data();
+  s.m.seconds = .01;
+  Made still;
+  still.rest = s.rest, still.tri = s.tri, still.solid_of = s.solid_of, still.solid = s.solid, still.m = s.m;
+  bool quiet = still.make() && still.go(1);
+  auto reference = quiet ? still.x() : still.rest;
+  for (int i = 8; i < int(field.size()); i++)
+    field[i][0] = 10;
+  bool ok = s.make() && s.go(1);
+  auto x = ok ? s.x() : s.rest;
+  double off = 0;
+  for (int i = 0; i < 8; i++)
+    off = std::max(off, apart(x[i], reference[i]));
+  printf("     change in the unforced solid %.5g m\n", off);
+  // Both bodies share the iterative solve. Allow the card a few micrometres of residual motion.
+  check(quiet && ok && off < (device == "cpu" ? 1e-7 : 2e-5) && x[8][0] > reference[8][0] + 1e-4, "only the second solid feels its field");
+}
+static void closure() {
+  // Half a millimetre of air, all stitches in reach. Closed-only pressure
+  // must lift the middle of the top sheet during the very first frame.
+  Made s;
+  std::vector<P> x;
+  std::vector<T> t;
+  sheet({0, 0, .0006}, .1, .1, 2, 2, x, t);
+  s.add(x, t);
+  for (auto &p : x)
+    p[2] = 0;
+  for (auto &f : t)
+    std::swap(f[1], f[2]);
+  s.add(x, t);
+  for (int i = 0; i < 9; i++)
+    if (i != 4)
+      s.seam.push_back({i, i + 9});
+  s.press = {{.more = 10}};
+  check(s.make() && s.go(1) && s.x()[4][2] > .001, "a sewn cushion inflates in the frame it closes");
+}
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IOLBF, 1 << 12);
   std::vector<std::string> on{"cpu"};
   if (std::string first = cloth_devices(); first.compare(0, 3, "cpu"))
     on.insert(on.begin(), first.substr(0, first.find('\t')));
-  std::vector<std::pair<std::string, std::function<void()>>> all{{"cone", cone}, {"falls", falls}, {"cushion", cushion}, {"pillow", pillow}, {"padded", padded}, {"sides", sides}, {"open", open_}, {"size", size}, {"late", late}, {"firmly", firmly}, {"mixed", mixed}, {"painted", painted}, {"sewn", sewn}, {"pairs", pairs}, {"distances", distances}, {"holes", holes}, {"roomy", roomy}, {"passed", passed}, {"drags", drags}, {"damped", damped}, {"shrinks", shrinks}, {"arc", arc}, {"thick", thick}, {"tight", tight}, {"lips", lips}};
+  std::vector<std::pair<std::string, std::function<void()>>> all{{"cone", cone}, {"falls", falls}, {"cushion", cushion}, {"draw", draw}, {"pillow", pillow}, {"padded", padded}, {"sides", sides}, {"open", open_}, {"size", size}, {"late", late}, {"firmly", firmly}, {"mixed", mixed}, {"painted", painted}, {"sewn", sewn}, {"pairs", pairs}, {"distances", distances}, {"holes", holes}, {"roomy", roomy}, {"passed", passed}, {"drags", drags}, {"damped", damped}, {"shrinks", shrinks}, {"arc", arc}, {"thick", thick}, {"tight", tight}, {"lips", lips}};
   int ran = 0;
+  if (const char *half = std::getenv("PHYSIKA_HALF")) {
+    if (std::string(half) == "card") on.pop_back();
+    if (std::string(half) == "processor") on = {"cpu"};
+    if (on.empty()) return puts("SKIP no card here"), 77;
+  }
+  all.emplace_back("localField", localField);
+  all.emplace_back("closure", closure);
   for (auto &d : on)
     for (auto &[name, f] : all)
       if (argc < 2 || std::find(argv + 1, argv + argc, name) != argv + argc)

@@ -100,6 +100,15 @@ def halfway(root):
     scene.frame_set(8)
     addon.bake_cloth(obj, from_this_frame=True)
     assert again(*map(apart, first, frames(obj, 12)))
+    scene.frame_set(8)
+    obj.physika_cell_size = .04
+    try:
+        addon.bake_cloth(obj, from_this_frame=True)
+    except addon.Error as exc:
+        assert 'Cell Size' in str(exc) and 'Bake from the start' in str(exc), exc
+    else:
+        raise AssertionError("Loaded the old grid into one with other corners")
+    assert again(*map(apart, first, frames(obj, 12)))
 
 
 def held(root):
@@ -296,6 +305,7 @@ def sliders(root):
     small = made(scale=.01)
     near(small[0]['density'], first['density'], 1e-4)
     near(np.ptp(small[1]['rest'][:, 0]), np.ptp(q['rest'][:, 0]), 1e-4)
+    near(made(lambda o, s: setattr(o, 'physika_cell_size', 2), scale=.01)[0]['size'], .02)
     short = made(lambda o, s: setattr(s, 'spring_length', 80)) # the same shape and weight, and .8 the size at rest
     assert short[0]['density'] == first['density'] and np.array_equal(short[1]['rest'], q['rest']) and set(short[1]['shrink']) == {.8}
     for given in False, True: # Blender's Distances: half of it is the body's
@@ -612,7 +622,7 @@ def pressed(root):
     save(root, 'pressed')
     w = base.Window(obj, panel.draw)
     cloth.library().trouble = ''
-    first = ['physika.bake_soft', 'closed', 'Physika', 'Compute while Playing', "Blender's Distances", 'Self, Edge, Face Collision: always on', 'Material Model']
+    first = ['physika.bake_soft', 'closed', 'Physika', 'Compute while Playing', "Blender's Distances", 'Self, Edge, Face Collision: always on', 'Material Model', 'Cell Size']
     assert w.draw() == [*first, "Set by a measured value:", 'Stiffness', 'Volume', 'Density'], w.lines
     obj.physika_young = 9000
     assert w.draw() == [*first, 'Stiffness (Pa)', 'physika.material_value', "Set by a measured value:", 'Volume', 'Density'], w.lines
@@ -645,7 +655,7 @@ def capped(root):
     mod.point_cache.frame_end, mod.settings.use_goal = 5, False
     judge, cut, take = cloth.Take.judge, cloth.cut_at, cloth.Take
     try:
-        take.judge = lambda self, *_: self.folded.add(0) # as if a quad was bent far
+        take.judge = lambda self, *_: self.folded.setdefault(0, self.stands) # as if a quad was bent far
         assert addon.bake_cloth(obj)['ok'] and mod.point_cache.is_baked
         assert [m.type for m in obj.modifiers] == ['SOFT_BODY', 'TRIANGULATE'], list(obj.modifiers)
         cloth.free(obj)
@@ -697,6 +707,12 @@ def plays(root):
         got.append(np.array([e.matrix_world @ v.co for v in e.to_mesh().vertices]))
     addon.cloth_panel._rest(scene)
     assert not cloth.lives[0].wrong and again(*(apart(*k) for k in zip(want[1:], got[1:]))), cloth.lives[0].wrong
+    scene.frame_set(6)
+    obj.physika_cell_size = .04
+    addon.cloth_panel._play(scene)
+    scene.frame_set(7)
+    addon.cloth_panel._rest(scene)
+    assert not cloth.lives[0].wrong and cloth.lives[0].take is None, cloth.lives[0].wrong
 
 
 def lettered(root):
@@ -764,6 +780,33 @@ def teeth(root):
             assert len(cloth.cuts_of(obj)) == many and not wrong, (scale, fold, thick, list(obj.modifiers), wrong)
 
 
+def foam(root):
+    """The automatic grid misses the neck, but every skin point can still hang on a block."""
+    scene, obj, mod = cube(end=2, n=1, floor=False)
+    obj.name = 'Foam prop'
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1)
+    bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=8, use_grid_fill=True)
+    along = [e for e in bm.edges if abs(e.verts[0].co.x - e.verts[1].co.x) > .05]
+    bmesh.ops.subdivide_edges(bm, edges=along, cuts=1, use_grid_fill=True)
+    for v in bm.verts:
+        i = round((v.co.x + .5) * 18)
+        if 7 < i < 11:
+            v.co = ((i - 9) * .05, .006 * v.co.y, .006 * v.co.z)
+        else:
+            v.co.x = -.5 + i * .45 / 7 if i <= 7 else .5 - (18 - i) * .45 / 7
+    bm.to_mesh(obj.data)
+    bm.free()
+    block('Left', 3, .4, (-2, 0, 0), 2)
+    block('Right', 3, .4, (2, 0, 0), 2)
+    save(root, 'foam')
+    got = addon.bake_cloth(obj)
+    assert got['frames'] == 2 and got['loose'] == ['Foam prop'], got
+    warning = cloth.doubted(mod.point_cache)
+    assert 'Foam prop' in warning and 'Cell Size' in warning, warning
+    assert warning in addon.cloth_panel.told(2, got['seconds'], got['device'], got['why'], loose=got['loose'])
+
+
 def refused(root):
     def no(text, change, **sliders):
         scene, obj, mod = cube(end=4, n=2, **sliders)
@@ -779,9 +822,23 @@ def refused(root):
         assert cloth.job is None and len(bpy.data.objects) == count and not obj.hide_viewport
     no("doesn't know physika_strength", lambda o, s: o.vertex_groups.new(name='physika_strength'))
     no('two frames', lambda o, s: setattr(soft.modifier(o).point_cache, 'frame_end', 1))
+    no('Jelly — Cell Size 0.003 m', lambda o, s: setattr(o, 'physika_cell_size', .003), size=1, floor=False)
+
+    def thin(obj, settings):
+        obj.name = 'Rubber handle'
+        # The automatic grid reaches the middle from either block. At
+        # 4 cm the neck is still missed and the middle is out of reach.
+        obj.physika_cell_size = .04
+        bm = bmesh.new()
+        for x, size in ((-.325, (.35, .5, .5)), (.325, (.35, .5, .5)), (0, (.4, .001, .001))):
+            for v in bmesh.ops.create_cube(bm, size=1)['verts']:
+                v.co = (x + size[0] * v.co.x, size[1] * v.co.y, size[2] * v.co.z)
+        bm.to_mesh(obj.data)
+        bm.free()
+    no('Rubber handle', thin)
 
 
-TESTS = bakes, halfway, held, let_go, sliders, springs_shrink, keyed, windy, paired, which, turned, alike, nets, springs, monkey, pressed, capped, pieces, lettered, plays, teeth, refused
+TESTS = bakes, halfway, held, let_go, sliders, springs_shrink, keyed, windy, paired, which, turned, alike, nets, springs, monkey, pressed, capped, pieces, lettered, plays, teeth, foam, refused
 
 if __name__ == '__main__':
     names = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []
@@ -796,3 +853,4 @@ if __name__ == '__main__':
                 t = time.time()
                 test(Path(folder))
                 print(f'PASS soft {test.__name__} on {base.device} {time.time() - t:.1f} s', flush=True)
+    print('PASS soft suite', flush=True)

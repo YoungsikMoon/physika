@@ -18,6 +18,17 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#elif defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif defined(__linux__)
+#include <fstream>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 using namespace cloth;
 
@@ -26,6 +37,7 @@ struct cloth_solver {
   int points = 0;        // the caller's cloth points, the first of the scene's
   std::vector<int> close; // to each point inside a solid the next of its skin
   Parting parts{scene};
+  std::vector<std::array<double, 3>> breaks;
   Options options;
   std::unique_ptr<Solver> solver;
   std::vector<V3> path; // where held points and bodies are
@@ -42,6 +54,65 @@ namespace {
 thread_local char wrong[2000]; // without memory of its own, or there would be no word about too little of it
 void say(const char *text) noexcept { std::snprintf(wrong, sizeof wrong, "%s", text); }
 struct Stopped {};
+
+// A full 100³ grid peaks at 10.6 GiB through the first processor step.
+// Allow 12 KiB per point for cutting, assembly and the solve together.
+size_t solidPoints(int device) {
+  size_t bytes = SIZE_MAX;
+#ifdef __APPLE__
+  auto host = mach_host_self();
+  vm_statistics64_data_t vm{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  vm_size_t page;
+  if (host_page_size(host, &page) == KERN_SUCCESS &&
+      host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS)
+    bytes = page * (size_t(vm.free_count) + vm.inactive_count);
+  mach_port_deallocate(mach_task_self(), host);
+#elif defined(_WIN32)
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof status;
+  if (GlobalMemoryStatusEx(&status))
+    bytes = std::min(status.ullAvailPhys, status.ullAvailPageFile);
+#elif defined(__linux__)
+  std::ifstream memory("/proc/meminfo");
+  std::string key, unit;
+  size_t kb;
+  while (memory >> key >> kb >> unit)
+    if (key == "MemAvailable:") {
+      bytes = kb * 1024;
+      break;
+    }
+  // A process or container can have less room than the host.
+  rlimit limit;
+  size_t used, maximum;
+  if (!getrlimit(RLIMIT_AS, &limit) && limit.rlim_cur != RLIM_INFINITY && std::ifstream("/proc/self/statm") >> used) {
+    used *= sysconf(_SC_PAGESIZE);
+    bytes = std::min(bytes, limit.rlim_cur - std::min<size_t>(limit.rlim_cur, used));
+  }
+  std::ifstream groups("/proc/self/cgroup");
+  std::string group, line;
+  while (std::getline(groups, line))
+    if (line.starts_with("0::/")) {
+      group = line.substr(3);
+      break;
+    }
+  for (;;) {
+    auto path = "/sys/fs/cgroup" + group + "/memory.";
+    if (std::ifstream(path + "max") >> maximum && std::ifstream(path + "current") >> used)
+      bytes = std::min(bytes, maximum - std::min(maximum, used));
+    if (group.empty())
+      break;
+    group.erase(group.rfind('/'));
+  }
+#endif
+  size_t points = std::min<size_t>(cardPoints, bytes / (12 * 1024));
+#ifdef CARD
+  // The 891,200-point rubble bake took 3,492 MiB on CUDA.
+  if (device)
+    points = std::min(points, card::capacity(device - 1) / 4096);
+#endif
+  return points;
+}
 
 // All of the caller's struct that it knows of, the rest zero.
 template <class T> T whole(const T *p, const char *what) {
@@ -154,9 +225,15 @@ std::unique_ptr<Solver> build(cloth_solver &a) {
   auto &q = *a.solver;
   q.options() = old->options(), q.wind() = old->wind(), q.loads() = old->loads();
   q.gravity() = old->gravity(), q.air() = old->air();
+  if (!old->stream().empty())
+    for (int i : a.parts.one)
+      q.stream().push_back(old->stream()[of[i]]);
   if (!old->field().empty())
     for (int i : a.parts.one)
       q.field().push_back(old->field()[of[i]]);
+  if (!old->magnetic().empty())
+    for (int i : a.parts.one)
+      q.magnetic().push_back(old->magnetic()[of[i]]);
   if (!old->settle().empty())
     for (int i : a.parts.one)
       q.settle().push_back(old->settle()[of[i]]);
@@ -191,6 +268,8 @@ void rebuild(cloth_solver &a) {
     }
   a.solver->follow(*old, from, seam, move);
 }
+
+std::vector<V3> inner(cloth_solver &, std::vector<V3>);
 
 void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
   auto there = cards();
@@ -258,16 +337,26 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
     k.warp = k.weft = k.shear = 0, k.friction = f.friction, k.thickness = f.thickness, k.drag = f.drag, k.grip = f.grip > 0 ? f.grip : 1;
     s.fabrics.push_back(k);
   }
+  if (q.body_grip) {
+    finite(q.body_grip, s.fabrics.size(), "body_grip", 0);
+    for (size_t i = 0; i < s.fabrics.size(); ++i)
+      s.fabrics[i].grip = q.body_grip[i];
+  }
   s.mass = numbers(q.mass, c, "mass", 0), s.drag = numbers(q.drag, c, "drag", 0), s.calm = numbers(q.hold_damping, c, "hold_damping", 0);
+  s.massArea = numbers(q.mass_area, m, "mass_area", 0);
   // Cloth first, then nets, then the skins of solids.
   auto kind = [&](size_t t) { return q.solid_of && q.solid_of[t] >= 0 ? 2 : nets && net(q.fabric[q.fabric_of ? q.fabric_of[t] : 0]) ? 1 : 0; };
-  std::vector<char> weighs(c);
+  // A seam end with its own mass can be off the sheet without being
+  // part of a net elsewhere in the scene.
+  std::vector<char> weighs(c), onNet(nets && q.seams ? c : 0);
   for (size_t t = 0; t < m; t++) {
     auto [i, j, k] = s.sheet[t];
     if (kind(t) != 1 && (i == j || j == k || k == i))
       throw std::runtime_error("cloth triangles: two corners in one point");
     if (kind(t) != 1)
       weighs[i] = weighs[j] = weighs[k] = 1;
+    else if (!onNet.empty())
+      onNet[i] = onNet[j] = onNet[k] = 1;
     s.net += kind(t) == 1;
   }
   if (q.same) {
@@ -281,9 +370,23 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
         throw std::runtime_error("same: point " + std::to_string(i) + " is one with a point that is one with another");
       if (q.same[i] != int(i) && weighs[i])
         throw std::runtime_error("same: point " + std::to_string(i) + " has triangles of its own");
+      if (!onNet.empty() && onNet[i])
+        onNet[q.same[i]] = 1;
     }
     for (size_t i = 0; i < c; i++)
       weighs[i] = weighs[q.same[i]];
+  }
+  if (q.interior) {
+    for (size_t t = 0; t < m; t++)
+      for (int i : s.sheet[t])
+        if (q.interior[i] >= 0)
+          throw std::runtime_error("interior: a point on a triangle is not an internal point");
+    for (size_t i = 0; i < c; i++) {
+      int k = q.interior[i];
+      if (k < -1 || k >= q.solids)
+        throw std::runtime_error("interior: no such solid");
+      if (k >= 0) weighs[i] = 1;
+    }
   }
   for (size_t i = 0; i < c; i++)
     if (!weighs[i] && !(q.mass && q.mass[i] > 0) && !(q.hold && q.hold[i] < 0))
@@ -295,6 +398,15 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
     for (size_t j = 0; j < i; j++)
       if (q.between[i * kinds + j] != q.between[j * kinds + i])
         throw std::runtime_error("between: not the same both ways");
+  if (q.self_contact) {
+    finite(q.self_contact, 2 * kinds, "self_contact", 0);
+    for (size_t i = 0; i < kinds; i++) {
+      double sheet = q.self_contact[2 * i], distance = q.self_contact[2 * i + 1];
+      if (sheet > kinds || sheet != std::floor(sheet) || (sheet == 0) != (distance == 0))
+        throw std::runtime_error("self_contact: give a sheet number and positive distance or two zeros");
+      s.selfContact.push_back({sheet, distance / 2});
+    }
+  }
   if (q.away)
     finite(q.away, 2 * kinds, "away", 0);
   for (size_t i = 0; i < kinds && q.away; i++) {
@@ -330,7 +442,7 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
   for (int i = 0; i < q.seams; i++) {
     s.seams.push_back({q.seam[2 * i], q.seam[2 * i + 1]});
     for (int k : s.seams.back())
-      if (nets && !weighs[k])
+      if (!onNet.empty() && onNet[q.same ? q.same[k] : k] && !weighs[k])
         throw std::runtime_error("seams: point " + std::to_string(k) + " is of a net. Struts hold that");
   }
   if (q.seam_force) {
@@ -361,7 +473,9 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
   s.bodyThickness = q.body_thickness, s.bodyNumber = q.body_number;
   s.layer = numbers(q.body_layer, q.body_points, "body_layer", q.body_thickness);
 
+  a.parts.seam = numbers(q.seam_break, q.seams, "seam_break", 0);
   a.parts.hold = numbers(q.hold_break, c, "hold_break", 0);
+  auto velocity = q.velocity ? points(q.velocity, q.points, "velocity") : std::vector<V3>{};
   if (q.solids || s.net) { // skins come after the cloth, and then what is in them
     std::vector<int> order(m), stuff;
     std::iota(order.begin(), order.end(), 0);
@@ -373,7 +487,7 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
       for (size_t i = 0; i < m; i++)
         v[i] = old[order[i]];
     };
-    sort(s.sheet), sort(s.fabric), sort(s.grain), sort(s.shrink), sort(s.times), sort(s.blown), sort(s.ghost);
+    sort(s.sheet), sort(s.massArea), sort(s.fabric), sort(s.grain), sort(s.shrink), sort(s.times), sort(s.blown), sort(s.ghost);
     for (int t : order)
       if (kind(t) == 2)
         stuff.push_back(q.solid_of[t]);
@@ -386,8 +500,10 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
           throw std::runtime_error("shrink: a solid has one size all over");
     }
     s.skin = stuff.size();
-    if (q.solids)
-      fill(s, stuff);
+    if (q.solids) {
+      bool manual = std::any_of(s.stuffs.begin(), s.stuffs.end(), [](auto &f) { return f.size > 0; });
+      fill(s, stuff, q.interior, q.velocity ? &velocity : nullptr, a.parts.seam, manual ? solidPoints(a.card) : cardPoints);
+    }
     for (auto v : {&s.mass, &s.drag, &s.calm})
       if (!v->empty()) {
         if (v == &s.drag) // what is in a solid keeps that of its skin's fabric
@@ -405,8 +521,13 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
   // Below some 200 points a thread they wait for each other longer than they work.
   a.team = std::make_unique<Team>(std::min<int>(o.threads > 0 ? o.threads : Team::processors(), 1 + a.path.size() / 200));
   a.count = o.count != 0, a.go_on = o.go_on, a.user = o.user;
-  a.parts.seam = numbers(q.seam_break, q.seams, "seam_break", 0);
-  a.parts.strut = numbers(q.strut_break, q.struts, "strut_break", 0), a.parts.start();
+  a.parts.strut = numbers(q.strut_break, q.struts, "strut_break", 0);
+  a.parts.crush = numbers(q.strut_crush, q.struts, "strut_crush", 0);
+  if (!a.parts.crush.empty())
+    a.parts.strut.resize(q.struts);
+  if (q.strut_lip)
+    a.parts.lip.assign(q.strut_lip, q.strut_lip + q.struts);
+  a.parts.start();
   if (a.go_on)
     a.options.look = [&a] {
       if (!a.go_on(a.user))
@@ -414,6 +535,10 @@ void make(cloth_solver &a, const cloth_scene &q, const cloth_options &o) {
     };
   Team::Use use(a.team.get());
   build(a);
+  if (q.velocity) {
+    auto v = a.parts.pick(velocity);
+    std::copy(v.begin(), v.end(), a.solver->velocity().begin());
+  }
   if (auto what = a.solver->beyond(); a.card && what)
     throw std::runtime_error(std::string("the card can't do this yet: ") + what);
   a.device = called(a.card);
@@ -423,6 +548,7 @@ struct Motion { double seconds; const std::vector<V3> &from, &to; };
 void go(cloth_solver &a, Motion m, cloth_report &r) {
   const int card = a.card;
   a.device = called(card);
+  std::vector<std::array<double, 3>> events(a.parts.strut.size());
   // On the processor longer steps lose what a landing does to the folds: measured in cloth-new.md,
   // "Steps". The card cuts a frame by itself, but no more than 1/24 s at once.
   int least = std::max(1., std::ceil(m.seconds * (card ? 24 : 384) - 1e-6)), steps = card ? least : a.steps ? a.steps : least;
@@ -434,56 +560,99 @@ void go(cloth_solver &a, Motion m, cloth_report &r) {
       x[i] = m.from[i] + (m.to[i] - m.from[i]) * to;
     for (;;) {
       auto &q = *a.solver;
-      std::stringstream was;
-      if (a.parts.any())
-        q.save(was);
+      auto undo = a.parts.any() ? q.rollback() : nullptr;
       q.options().card = card, q.options().steps = std::ceil(a.steps * (to - from) - 1e-6);
-      auto k = q.step(m.seconds * (to - from), a.parts.pick(x));
+      auto k = q.step(m.seconds * (to - from), a.parts.targets(x));
       if (!k.arrived)
         throw std::runtime_error("a body or a held point could not reach its place");
+      if (!k.over.empty()) {
+        // Replay the intact prefix, then discard the overloaded trial and
+        // continue without its links. Indices can change during the replay.
+        for (auto &[i, d] : k.over)
+          i = a.parts.bar[i];
+        undo();
+        double split = from + (to - from) * k.until;
+        if (split > from) {
+          auto intact = a.parts.gone;
+          again(again, from, split);
+          from = split;
+          if (intact != a.parts.gone)
+            continue; // another link let go first, so the load must be tested anew
+        }
+        for (auto [i, d] : k.over) {
+          events[i] = {r.steps + 1., from, d};
+          a.parts.barred(i) = 1;
+        }
+        rebuild(a);
+        continue;
+      }
       auto had = a.parts.gone;
       if (!a.parts.any() || !a.parts.yield(q, a.now, x)) {
+        r.conflict |= k.conflict;
         r.steps += k.parts, r.unsolved += std::max(k.unfinished, int(!k.solved)), r.gap = std::min(r.gap, k.gap);
         return;
       }
-      q.load(was);
       if (card && (to - from) * m.seconds > 1. / 95) {
+        undo();
         a.parts.gone = had;
         return again(again, from, (from + to) / 2), again(again, (from + to) / 2, to);
       }
+      undo();
       rebuild(a);
     }
   };
-  a.solver->anew();
   for (int j = 0; j < steps; j++)
     part(part, double(j) / steps, double(j + 1) / steps);
   auto &q = a.solver;
+  q->finish(m.seconds);
   for (int i = 0; i < a.now.cloth; i++)
     if (!std::isfinite(dot(q->position()[i], q->position()[i])))
       throw std::runtime_error("the cloth ran away");
+  a.breaks.swap(events);
 }
 
 // A field is known where the skin is. What is in a solid feels that of the nearest place of it.
 std::vector<V3> inner(cloth_solver &a, std::vector<V3> f) {
   auto &s = a.scene;
   if (a.close.empty() && s.cloth > a.points) {
-    std::vector<int> of(s.cloth, -1); // stuff
-    for (auto &e : s.hangs)
-      for (int k : e.v)
-        of[k] = -2;
-    for (auto &e : s.cells)
-      for (int k : e.corner)
-        of[k] = e.stuff;
-    for (auto &e : s.hangs)
-      for (int k = 0; k < 3; k++)
-        of[e.v[k]] = of[e.v[3]];
     a.close.resize(s.cloth - a.points);
-    each(a.close.size(), [&](int64_t i) {
-      double least = 1e300;
-      for (int k = 0; k < a.points; k++)
-        if (V3 d = s.rest[k] - s.rest[a.points + i]; of[k] == of[a.points + i] && dot(d, d) < least)
-          least = dot(d, d), a.close[i] = k;
-    }, 1);
+    for (auto &skin : s.skins) {
+      std::vector<V3> x;
+      std::vector<Box> box(skin.points.size());
+      for (int i : skin.points) {
+        box[x.size()].add(s.rest[i]);
+        x.push_back(s.rest[i]);
+      }
+      Tree tree;
+      tree.build(x), tree.refit(box);
+      each(skin.end - skin.first, [&](int64_t i) {
+        V3 p = s.rest[skin.first + i];
+        double least = dot(x[0] - p, x[0] - p);
+        int best = 0;
+        auto visit = [&](auto &again, int k) -> void {
+          const auto &b = tree.box[k];
+          V3 d;
+          for (int a = 0; a < 3; a++)
+            d[a] = std::clamp(p[a], b.lo[a], b.hi[a]) - p[a];
+          if (dot(d, d) > least)
+            return;
+          auto &node = tree.node[k];
+          if (int j = node.item; j >= 0) {
+            if (double r = dot(x[j] - p, x[j] - p); r < least || (r == least && j < best))
+              least = r, best = j;
+          } else {
+            int l = k + 1, r = node.right;
+            auto middle = [&](int m) { return (tree.box[m].lo + tree.box[m].hi) * .5 - p; };
+            V3 u = middle(l), v = middle(r);
+            if (dot(u, u) > dot(v, v))
+              std::swap(l, r);
+            again(again, l), again(again, r);
+          }
+        };
+        visit(visit, 0);
+        a.close[skin.first + i - a.points] = skin.points[best];
+      });
+    }
   }
   for (int k : a.close)
     f.push_back(f[k]);
@@ -539,9 +708,15 @@ void step(cloth_solver &a, const cloth_motion &m, cloth_report *report) {
       for (V3 a : a.parts.pick(inner(a, all)))
         q.settle().push_back(a.x > 0);
     }
+    q.stream() = {};
+    if (m.stream)
+      q.stream() = a.parts.pick(inner(a, points(m.stream, given, "stream")));
     q.field() = {};
     if (m.pull)
       q.field() = a.parts.pick(inner(a, points(m.pull, given, "pull")));
+    q.magnetic() = {};
+    if (m.magnetic)
+      q.magnetic() = a.parts.pick(inner(a, points(m.magnetic, given, "magnetic")));
     go(a, {m.seconds, a.path, to}, r = none);
   } catch (...) {
     back();
@@ -582,6 +757,11 @@ int cloth_step(cloth_solver *a, const cloth_motion *m, cloth_report *r) {
     step(*a, whole(m, "motion"), r);
   });
 }
+void cloth_breaks(const cloth_solver *a, double *events) {
+  std::fill_n(events, 3 * a->scene.struts.size(), 0.);
+  for (auto &entry : a->breaks)
+    events = std::copy(entry.begin(), entry.end(), events);
+}
 void cloth_read(const cloth_solver *a, double *x, double *v) {
   for (int i = 0; i < a->points; i++) {
     int k = a->parts.of[i];
@@ -593,7 +773,8 @@ void cloth_read(const cloth_solver *a, double *x, double *v) {
 }
 // How a saved state is laid out. 2: the points lie along a curve; in an older one they would land in the wrong places.
 // 6: with how far apart things kept. 8: with where the room around a body gave way.
-constexpr int64_t LAYOUT = 0x68746f6c63000008;
+// 9: with what stuck contacts have given.
+constexpr int64_t WITHOUT_FRICTION_HISTORY = 0x68746f6c63000008, LAYOUT = 0x68746f6c63000009;
 size_t cloth_save(const cloth_solver *a, void *to, size_t room) {
   size_t size = 0;
   guarded([&] {
@@ -617,7 +798,7 @@ int cloth_load(cloth_solver *a, const void *from, size_t bytes) {
     if (!from || bytes < sizeof head)
       throw std::runtime_error("not a saved state");
     std::memcpy(head, from, sizeof head);
-    if (head[0] != LAYOUT) // of which the last three bytes count
+    if (head[0] != LAYOUT && head[0] != WITHOUT_FRICTION_HISTORY) // of which the last three bytes count
       throw std::runtime_error(head[0] >> 24 == LAYOUT >> 24 ? "a saved state of another version" : "not a saved state");
     if (head[1] < int64_t(c) || head[1] > int64_t((bytes - sizeof head) / sizeof(V3)))
       throw std::runtime_error("not a saved state");
@@ -631,7 +812,10 @@ int cloth_load(cloth_solver *a, const void *from, size_t bytes) {
     if ((const char *)from + bytes - rest < int64_t(c * sizeof(int)))
       throw std::runtime_error("a saved state of another scene");
     std::memcpy(of.data(), rest, c * sizeof(int)), rest += c * sizeof(int);
-    std::istringstream in(std::string(rest, (const char *)from + bytes - rest));
+    std::string data(rest, (const char *)from + bytes - rest);
+    if (head[0] == WITHOUT_FRICTION_HISTORY)
+      data.append(2 * sizeof(int64_t), '\0'); // no saved contact keys or slips
+    std::istringstream in(std::move(data));
     std::ostringstream before;
     a->solver->save(before);
     auto with = [&](const std::vector<char> &gone, const std::vector<int> &of) {
@@ -665,6 +849,13 @@ int cloth_tangled(cloth_solver *a, unsigned char *point) {
     many = got;
   });
   return many;
+}
+void cloth_loose(const cloth_solver *a, unsigned char *point) {
+  std::fill_n(point, a->points, 0);
+  for (const auto &skin : a->scene.skins)
+    if (skin.loose)
+      for (int i : skin.points)
+        point[i] = 1;
 }
 void cloth_gate_expect(int more) {
   std::lock_guard l(gate.m);
@@ -768,9 +959,19 @@ int cloth_full(int points, const double *position, int triangles, const int *tri
   });
   return many;
 }
+int cloth_enclosed(int points, const double *position, int triangles, const int *triangle, int count, const double *query) {
+  int found = -1;
+  guarded([&] {
+    if (points <= 0 || triangles <= 0 || count <= 0)
+      throw std::runtime_error("enclosed: supply a surface and query points");
+    Lids lids(::points(position, points, "position"), ::triangles(triangle, triangles, points, "triangles", true), false);
+    found = lids.encloses(::points(query, count, "query"));
+  });
+  return found;
+}
 extern "C" void cloth_wrong(const char *text) { say(text); } // for hair.cpp
 const char *cloth_error(void) { return wrong; }
-const char *cloth_version(void) { return "5"; }
+const char *cloth_version(void) { return "10"; }
 const char *cloth_device(const cloth_solver *a) { return a->device.c_str(); }
 const char *cloth_devices(void) {
   const char *all = "cpu\tthe processor\n";

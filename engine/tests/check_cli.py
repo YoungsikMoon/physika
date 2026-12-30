@@ -120,7 +120,31 @@ def windows_publication(root):
         assert not staged.exists()
 
 
+def gas_device_errors(root):
+    # A loader that fails before creating an instance. No card or Vulkan headers needed.
+    driver = root / "libvulkan.so.1"
+    subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", driver], input=b"""
+#include <stdlib.h>
+static int create(const void *info, const void *alloc, void **out) {
+    return atoi(getenv("RESULT"));
+}
+void (*vkGetInstanceProcAddr(void *instance, const char *name))(void) {
+    return (void (*)(void))create;
+}
+""", check=True)
+    for result, code in ((-9, "gpu.absent"), (-3, "gpu.driver"), (-2, "gpu.budget")):
+        env = dict(os.environ, LD_LIBRARY_PATH=str(root), RESULT=str(result))
+        p = subprocess.run([engine, source.with_name("fire.vsim"), root / code, "--threads", "1"],
+                           env=env, capture_output=True, text=True, timeout=30)
+        if code == "gpu.absent":
+            assert not p.returncode and json.loads(p.stdout.splitlines()[-1][5:])["gas_skipped"], p
+        else:
+            assert p.returncode and json.loads(p.stderr.splitlines()[-1][6:])["code"] == code, p
+
+
 def check(root):
+    if sys.platform == "linux" and shutil.which("cc"):
+        gas_device_errors(root)
     if os.name == "nt":
         windows_publication(root)
     reference = Path(sys.argv[2]).read_bytes() if len(sys.argv) > 2 else None

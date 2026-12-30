@@ -2,7 +2,7 @@
 """Read committed take columns in host order without changing pose precision."""
 import numpy as np
 
-from .identity import check_slots
+from .records import check_slots
 
 
 def motion(reader, scene, roots, objects, frames):

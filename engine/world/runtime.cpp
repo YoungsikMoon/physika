@@ -536,7 +536,7 @@ struct World::Impl {
         if (!device) device = gpu::acquire(info.session);
         if (!supports_gas(*device)) device.reset();
       } catch (const Error &e) {
-        if (e.module != "gpu") throw;
+        if (e.code != "gpu.absent") throw;
       }
       gas_device = std::move(device);
     }

@@ -82,8 +82,7 @@ int main() {
   p.shredding_0=3;
   quiet=step();
   if (quiet.x!=1 || quiet.y!=0 || quiet.z!=0) return 12;
-  // Wind acts only in smoke. A half-weight 10-unit wind gives a 1 m/s
-  // impulse per 25 Hz frame, split over two equal pressure steps here.
+  // Wind acts only in smoke, and only as hard as the law lets it.
   p.disturbance_0=p.shredding_0=p.sharpening_0=0;
   p.fieldCount_0=1;
   uint32_t records[32]={2}, payload[5]{};
@@ -105,20 +104,43 @@ int main() {
   if (step().x!=0) return 13;
   // Unburned fuel receives wind even before ignition or soot production.
   field[i].y=1;
-  if (std::abs(step().x-.5f)>1.e-5f) return 24;
+  const float windy=step().x;
+  if (!(windy>0)) return 24;
   field[i].y=0;
   field[i].w=1;
   if (step().x!=0) return 27; // Stored flame is not fuel.
   p.premixed_0=1;
-  if (std::abs(step().x-.5f)>1.e-5f) return 28;
+  if (step().x!=windy) return 28;
   p.premixed_0=0;
   field[i].w=0;
   field[i].x=1;
-  if (std::abs(step().x-.5f)>1.e-5f) return 14;
-  records[10]=bits(-10000);
-  if (std::abs(step().x+12.5f)>1.e-5f) return 15;
+  if (step().x!=windy) return 14;
+  field[i].x=1e-7f;
+  if (step().x!=0) return 32;
+  field[i].x=1e-6f;
+  if (step().x!=windy) return 33;
+  field[i].x=1;
+  // The other way it pushes the same. Without end it pushes harder, but not without end.
+  records[10]=bits(-10);
+  if (std::abs(step().x+windy)>1.e-5f) return 15;
+  records[10]=bits(-1e6f);
+  const float storm=-step().x;
+  records[10]=bits(-1e9f);
+  if (!(storm>windy && -step().x>=storm && -step().x<2*storm)) return 15;
   records[22]=bits(.1f);
   if (step().x!=0) return 16;
+  // At its centre the three components of the ABC field equal its RMS.
+  // Displacing X through half a period reverses only the cosine in Z.
+  records[0]=8;
+  records[10]=bits(1);
+  records[22]=bits(-1);
+  records[13]=bits(.5f);
+  for (int k=15;k<18;++k) records[k]=bits(3*p.h_0);
+  auto abc=step();
+  if (!(abc.x>0 && std::abs(abc.x-abc.y)<1.e-6f && std::abs(abc.x-abc.z)<1.e-6f)) return 29;
+  records[15]=bits(3*p.h_0-.5f*3.14159265f/3.88f);
+  auto half=step();
+  if (std::abs(half.x-abc.x)>1.e-6f || std::abs(half.y-abc.y)>1.e-6f || std::abs(half.z+abc.z)>1.e-6f) return 30;
   // A moving guide just inside its outer band overlaps a stationary
   // guide. Even an override must fade continuously at the edge.
   uint32_t guides[64]{}, triangles[41]{};
@@ -164,11 +186,6 @@ int main() {
   records[12]=bits(100);
   records[22]=bits(-1);
   if (std::abs(step().x+1)>1.e-5f) return 21;
-  // Unit incoming speed is the terminal speed of this wind. The
-  // damping time is shorter than dt, but the net impulse must be zero.
-  records[12]=bits(2);
-  records[10]=bits(50);
-  if (std::abs(step().x)>1.e-5f) return 22;
   records[22]=bits(.1f);
   if (step().x!=0) return 23;
   p.fieldCount_0=0;
@@ -198,5 +215,30 @@ int main() {
           std::abs((expansion[i+1]-2)*p.dt_0+transfer)>1e-6f) return 26;
     }
   }
+  // A still 2 m box at 24 fps, wind 4 and quadratic drag 10. Check the exact
+  // one-dimensional terminal approach on a single step and on a subdivided frame.
+  uint32_t pair[64]{};
+  pair[0]=2; pair[32]=9;
+  pair[8]=pair[40]=payload[4]=bits(24);
+  pair[9]=pair[41]=pair[18]=bits(1);
+  pair[10]=bits(4); pair[42]=bits(10);
+  pair[22]=pair[54]=bits(-1);
+  payload[3]=bits(2);
+  globals.records_0={pair,64};
+  p={}; p.fieldCount_0=2; p.base_0=i; p.items_0=1; p.h_0=.05f;
+  field[i]={1,0,0,0}; impulse[i]={};
+  auto drift=[&](int parts,float speed=0) {
+    p.dt_0=1.f/(24*parts);
+    for (int n=0;n<parts;++n) {
+      std::fill_n(aperture,1728,0.f);
+      aperture[i]=aperture[i+1]=speed;
+      speed+=step().x;
+    }
+    return speed;
+  };
+  float one=drift(1), eight=drift(8);
+  if (!(one>.131f && one<.132f && std::abs(eight-one)<1e-5f)) return 31;
+  // A stiff frame must turn counterflow around and approach the same positive terminal speed.
+  if (!(drift(1,-2)>.128f && drift(1,-2)<.132f)) return 34;
   return 0;
 }

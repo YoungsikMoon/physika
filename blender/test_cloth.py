@@ -128,6 +128,21 @@ def halfway(root):
     addon.bake_cloth(obj, from_this_frame=True)
     assert again(*(apart(a, shown(obj, f)) for f, a in enumerate(first, 1)))
 
+    # The first checkpoint after the start has a new rest length but
+    # no elapsed time. Its pending settle must survive resuming once.
+    scene, obj, mod = sheet(end=15, ball=False)
+    for frame, scale, shrink in ((10, 1, 0), (11, 0, .1), (12, 1, .1)):
+        mod.settings.time_scale, mod.settings.shrink_min = scale, shrink
+        for prop in ('time_scale', 'shrink_min'):
+            mod.settings.keyframe_insert(prop, frame=frame)
+    scene.frame_set(1)
+    save(root, 'paused_resize')
+    addon.bake_cloth(obj)
+    first = [shown(obj, f) for f in range(12, 16)]
+    scene.frame_set(11)
+    addon.bake_cloth(obj, from_this_frame=True)
+    assert again(*(apart(a, shown(obj, f)) for f, a in enumerate(first, 12)))
+
 
 def between(root):
     """Half way between two frames, as motion blur asks for it, cloth is where it falls through, at any pace."""
@@ -528,6 +543,27 @@ def clear(root):
     near = dropped(far, distance=True)[1]
     assert .02 < near < .04, near # Distance 15 mm and Thickness Outer 20 mm
 
+    # Four kilometres out, rounding world coordinates into the cache can
+    # use up more than half the thickness of cotton. Only the body gap grows.
+    scene, obj, mod = sheet()
+    for x, explicit in ((4000, False), (4095.75, False), (4000, True)):
+        for o in (obj, scene.objects['Ball']):
+            o.location.x, o.location.y = x, -2500
+        obj.physika_cloth.distance = explicit
+        mod.collision_settings.distance_min = .003
+        read = cloth.Read(bpy.context, [obj])
+        try:
+            made = read.frame(read.first)[0]
+            gap = made['away'][0, 0]
+            if explicit:
+                assert abs(gap - .003) < 1e-8
+            elif x > 4095:
+                assert .00027 < gap * cloth.LIES < .00028
+            else:
+                assert made['fabric'][0]['thickness'] / 2 < .00017 <= gap * cloth.LIES < .00018
+        finally:
+            read.close()
+
 
 def folds(root):
     """Blender cuts a face the other way once it is folded. Neither a body nor the cloth has other faces then."""
@@ -626,6 +662,22 @@ def teeth(root):
     obj.modifiers.new('Subdivision', 'SUBSURF')
     addon.bake_cloth(obj)
     assert [m.type for m in obj.modifiers] == ['CLOTH', 'SUBSURF']
+    # The only sharp fold is in the frames that Go On copies. Blender's
+    # Free Bake took the modifier away while the sheet lay flat again.
+    scene, obj, mod = held(120)
+    fold = obj.data.shape_keys.key_blocks['Fold']
+    for frame, value in ((4, 1), (8, 0), (12, 0)):
+        fold.value = value
+        fold.keyframe_insert('value', frame=frame)
+    save(root, 'early-fold')
+    addon.bake_cloth(obj)
+    needed()
+    cloth.unbake(obj, mod.point_cache)
+    cloth.restack()
+    assert not cloth.cuts_of(obj)
+    scene.frame_set(10)
+    addon.bake_cloth(obj, from_this_frame=True)
+    needed()
     # Nothing is folded far: none comes.
     scene, obj, mod = held(80)
     save(root, 'teeth')
@@ -721,7 +773,7 @@ def creased(root):
         mesh = bpy.data.meshes.new('Quads')
         mesh.from_pydata(at_first, [], [(0, 1, 2, 3), (4, 5, 6, 7)])
         shape = cloth.shape_of(mesh)
-        take = SimpleNamespace(quads=[cloth.quads((*shape, 8), shape[2])], cuts=[0, 8], solid=[None], folded=set(), turns=[[0, 0]])
+        take = SimpleNamespace(quads=[cloth.quads((*shape, 8), shape[2])], cuts=[0, 8], solid=[None], folded={}, stands=1, turns=[[0, 0]])
         cloth.Take.judge(take, np.array(now, 'f8') * scale, None, dict(turned=[np.diag(scale)]))
         return int((~take.quads[0][1]).sum()), bool(take.folded)
     flat = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (3, 0, 0), (4, 0, 0), (4, 1, 0), (3, 1, 0)]
@@ -775,7 +827,7 @@ def creased(root):
     scene, obj, mod = sheet()
     judge = cloth.Take.judge
     for fold in True, False: # over the first bake, without Delete Bake
-        cloth.Take.judge = (lambda self, *_: self.folded.add(0)) if fold else (lambda self, *_: None)
+        cloth.Take.judge = (lambda self, *_: self.folded.setdefault(0, self.stands)) if fold else (lambda self, *_: None)
         try:
             addon.bake_cloth(obj)
         finally:
@@ -807,6 +859,31 @@ def rest(root):
     addon.bake_cloth(obj)
     for f in 2, 6, 12:
         assert abs(np.ptp(shown(obj, f), axis=0)[:2] - .9).max() < .005, (f, np.ptp(shown(obj, f), axis=0))
+
+    # Same metre-wide cotton hinge as the standalone rest_shape test.
+    bpy.ops.wm.read_homefile(use_empty=True)
+    scene = bpy.context.scene
+    scene.gravity, scene.frame_end, scene.render.fps = (0, 0, 0), 12, 24
+    mesh = bpy.data.meshes.new('Hinge')
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, -1, 0)], [], [(0, 1, 2), (1, 0, 3)])
+    obj = bpy.data.objects.new('Hinge', mesh)
+    scene.collection.objects.link(obj)
+    obj.vertex_groups.new(name='Held').add([0, 1, 2], 1., 'REPLACE')
+    obj.shape_key_add(name='Basis')
+    key = obj.shape_key_add(name='Fold')
+    key.data[3].co = (0, -.8, .6)
+    for frame in range(1, 9):
+        key.value = (frame - 1) / 7
+        key.keyframe_insert('value', frame=frame)
+    addon.cloth(obj, pins='Held')
+    mod = cloth.modifier(obj)
+    mod.settings.use_dynamic_mesh = True
+    mod.point_cache.frame_end = 12
+    scene.frame_set(1)
+    save(root, 'hinge')
+    addon.bake_cloth(obj)
+    height = shown(obj, 12)[3, 2]
+    assert abs(height - .7331e-6) < .05e-6, height
 
 
 def shrinks(root):
@@ -873,6 +950,22 @@ def sewn(root):
         p = shown(obj, 12)[:, 2]
         return p[4:].mean() - p[:4].mean()
     assert lifted(.8) < -.05 and lifted(1.5) > -.005, (lifted(.8), lifted(1.5))
+
+    # Only the two stitch ends draw together. An unrelated loose point
+    # still lands on the floor when Sewing is on.
+    scene, obj, mod = sheet(end=9, z=.12, ball=False)
+    mesh = bpy.data.meshes.new('Stitch and stray point')
+    mesh.from_pydata([(0, 0, 0), (.1, 0, 0), (0, .1, 0), (-.02, 0, 0), (-.2, .04, 0)],
+                     [(0, 3)], [(0, 1, 2)])
+    obj.data = mesh
+    obj.vertex_groups.new(name='Pin').add([0, 1, 2], 1, 'REPLACE')
+    mod.settings.vertex_group_mass, mod.settings.use_sewing_springs = 'Pin', True
+    bpy.ops.mesh.primitive_plane_add()
+    bpy.context.object.modifiers.new('Floor', 'COLLISION')
+    save(root, 'sewn_stray')
+    addon.bake_cloth(obj)
+    p = shown(obj, 9)
+    assert np.linalg.norm(p[3] - p[0]) < .001 and -.001 < p[4, 2] < .02, p
 
 
 def windy(root):
@@ -1033,6 +1126,26 @@ def excluded(root):
         addon.bake_cloth(obj)
         moved = apart(shown(obj, 12), shown(obj, 1))
         assert moved > far if far else moved < 1e-5, (row, moved)
+
+    # A point meets its own sheet first, then a separate floor. The two
+    # exclusion groups must let it through just the surface they name.
+    scene, obj, mod = sheet(end=10, z=.12, ball=False)
+    mesh = bpy.data.meshes.new('Sheet and loose points')
+    mesh.from_pydata([(-.3, -.2, 0), (.3, -.2, 0), (.3, .2, 0), (-.3, .2, 0)] +
+                     [(x, .04, .05) for x in (-.2, -.1, .15, .2)], [], [(0, 1, 2, 3)])
+    obj.data = mesh
+    obj.vertex_groups.new(name='Pin').add([0, 1, 2, 3], 1, 'REPLACE')
+    obj.vertex_groups.new(name='Self').add([5, 7], 1, 'REPLACE')
+    obj.vertex_groups.new(name='Other').add([6, 7], 1, 'REPLACE')
+    mod.settings.vertex_group_mass = 'Pin'
+    mod.collision_settings.vertex_group_self_collisions = 'Self'
+    mod.collision_settings.vertex_group_object_collisions = 'Other'
+    bpy.ops.mesh.primitive_plane_add()
+    bpy.context.object.modifiers.new('Floor', 'COLLISION')
+    save(root, 'loose_exclusions')
+    addon.bake_cloth(obj)
+    z = shown(obj, 10)[4:, 2]
+    assert abs(z[[0, 2]] - .12).max() < .01 and -.001 < z[1] < .02 and z[3] < -.05, z
 
 
 def filled(root):
@@ -1431,7 +1544,7 @@ def finer(root):
     obj.physika_cloth.finer = 1
     save(root, 'finer')
     judge = cloth.Take.judge
-    cloth.Take.judge = lambda self, *_: self.folded.add(0) # as if one was bent far
+    cloth.Take.judge = lambda self, *_: self.folded.setdefault(0, self.stands) # as if one was bent far
     try:
         addon.bake_cloth(obj)
     finally:
@@ -1447,11 +1560,20 @@ def finer(root):
     small = obj.shape_key_add(name='Small')
     for k in small.data:
         k.co *= .9
+    small.value = 0. # keep the starting sheet a metre wide
     mod.settings.rest_shape_key = small
     obj.physika_cloth.finer = 1
     save(root, 'finer')
     count = len(bpy.data.meshes), len(bpy.data.objects)
-    addon.bake_cloth(obj)
+    solver = cloth.Take.solver
+    def weigh(take, made):
+        assert abs(made['mass_area'].sum() - 1.) < 1e-6
+        return solver(take, made)
+    cloth.Take.solver = weigh
+    try:
+        addon.bake_cloth(obj)
+    finally:
+        cloth.Take.solver = solver
     assert count == (len(bpy.data.meshes), len(bpy.data.objects))
     assert abs(np.ptp(shown(obj, 4), axis=0)[:2] - .9).max() < .005
 
@@ -1615,6 +1737,8 @@ def plays(root):
     scene.frame_set(1)
     panel._play(scene)
     path = str(root / 'played.blend')
+    cloth.restack() # a pending cleanup timer fires while the sheet plays
+    assert cloth.diagonals.rotated(obj)
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
     with bpy.data.libraries.load(path) as (_, new):
         new.objects = ['Sheet']
@@ -1663,10 +1787,33 @@ def everyday(root):
     assert abs(fell[n + 3, 2] - .5 * 9.81 * 81 * .001) < .05, fell[n + 3] # alone, slowed by air
     assert np.linalg.norm(np.diff(x[-1][[8, n, n + 1, n + 2]], axis=0), axis=1).max() < .12 and fell[n + 2, 2] > .1
     assert np.linalg.norm(x[-1][n + 4] - x[-1][[0, 1]], axis=1).max() < .08
+    # A rest key carries material area for the faces. The tassel has only
+    # point mass, including when its contacts are in the same scene.
+    obj.shape_key_add(name='Basis')
+    key = obj.shape_key_add(name='Wider')
+    for point in key.data:
+        point.co.x *= 1.01
+    mod.settings.rest_shape_key = key
+    keys = len(bpy.data.shape_keys)
+    x = bake(obj)
+    assert len(bpy.data.shape_keys) == keys and mod.settings.rest_shape_key == key
+    assert x[0][n + 3, 2] - x[-1][n + 3, 2] > .3
+    mod.settings.rest_shape_key = None
     # The same, cut finer. What lies on the loose edges goes with them.
     obj.physika_cloth.finer = 1
     x = bake(obj)
     assert np.linalg.norm(x[-1][n + 2] - x[-1][8]) < .33 and x[0][n + 2, 2] - x[-1][n + 2, 2] > .1
+
+    # An end without a face can hit the ball. Its mass alone would fall through.
+    scene, obj, mod = sheet(end=10)
+    mesh = bpy.data.meshes.new('Two loose ends')
+    mesh.from_pydata([(-.02, 0, 0), (.02, 0, 0)], [(0, 1)], [])
+    obj.data = mesh
+    x = bake(obj)
+    assert min(p[:, 2].min() for p in x) > .69 and x[-1][:, 2].max() < .715
+    rest = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [2., 0., 0.]])
+    with np.errstate(invalid='raise', divide='raise'):
+        assert cloth.pull(2 * rest, dict(rest=rest, triangle=[[0, 1, 2], [3, 3, 3]])) == 2.
 
     # A rope of edges alone, held at one end, is a pendulum.
     scene, obj, mod = sheet(end=14, ball=False)
@@ -1972,3 +2119,4 @@ if __name__ == '__main__':
         if not names or 'springs' in names:
             springs()
             print('PASS cloth springs')
+    print('PASS cloth suite', flush=True)

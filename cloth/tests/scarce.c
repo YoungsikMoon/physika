@@ -5,7 +5,7 @@
 #include "../include/physika_hair.h"
 #include <stdio.h>
 #ifndef __linux__
-int main(void) { return puts("only on Linux"), 0; }
+int main(void) { return puts("SKIP only on Linux"), 77; }
 #else
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +46,19 @@ static void hair(void) {
   if (to && hair_save(a, to, size) == size) ended(hair_load(a, to, size) == CLOTH_OK, "hair_load");
   free(to), hair_free(a);
 }
+/* A single segment needs 136 million contacts at 5 mm spacing. The
+ * 16-float stride overflows a signed index. Reject it before allocation. */
+static void enormous(void) {
+  double x[] = {0,0,0, 0,0,680000};
+  int start[] = {0,2};
+  hair_scene s = {.size = sizeof s, .hairs = 1, .points = 2, .first = start, .point = x, .fibre = {.diameter = 7e-5}};
+  hair_options o = {.size = sizeof o, .device = "cpu", .threads = 1};
+  hair_solver *a = hair_new(&s, &o);
+  if (a || !strstr(cloth_error(), "too much hair")) {
+    fprintf(stderr, "oversized contact buffer: %s\n", cloth_error());
+    _exit(5);
+  }
+}
 int main(void) {
   int bad = 0, full = 0;
   for (int i = 0; i <= N; i++)
@@ -57,8 +70,8 @@ int main(void) {
     }
   for (int h = 0; h < HAIRS; h++)
     for (int i = 0; i < EACH; i++) first[h + 1] = (h + 1) * EACH, strand[3 * (h * EACH + i)] = h * .002, strand[3 * (h * EACH + i) + 2] = -.02 * i;
-  for (int what = 0; what < 2; what++)
-    for (long more = 0; more < 100000; more += more < 4000 ? 211 : 4001) { /* kB */
+  for (int what = 0; what < 3; what++)
+    for (long more = what == 2 ? 98000 : 0; more < 100000; more += more < 4000 ? 211 : 4001) { /* kB */
       fflush(stdout);
       pid_t child = fork();
       if (!child) {
@@ -68,7 +81,9 @@ int main(void) {
         fclose(g);
         struct rlimit most = {pages * sysconf(_SC_PAGESIZE) + more * 1024, RLIM_INFINITY};
         if (setrlimit(RLIMIT_AS, &most)) _exit(4);
-        what ? hair() : cloth();
+        if (what == 2) enormous();
+        else if (what) hair();
+        else cloth();
         _exit(*cloth_error() ? 0 : 1);
       }
       int how = 0;

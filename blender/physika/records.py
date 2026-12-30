@@ -4,8 +4,9 @@ import json
 from secrets import token_hex
 
 import bpy
+from mathutils import Quaternion, Vector
 
-from . import schema
+from . import identity, intent_v2, schema
 from .schema import Error, bad, help, public, validate_rows
 
 KEY = "physika_source"
@@ -180,6 +181,49 @@ def force(targets, force, *, name="force", torque="float3(0)", inputs=None, bodi
     row = schema.force_row(rows, objects, resolve, name, force, torque, inputs, bodies)
     save(rows)
     return row
+
+
+def allocate(scene, slots, bodies, joints, extra=()):
+    return identity.registry(scene, slots, bodies, joints, lambda n: Sources(scene, n), lambda o: o.get(PARENT), bpy.types.Object, extra)
+
+
+def check_slots(scene, expected, roots):
+    owners = scene.get(OWNERS, {})
+    if (len(set(expected)) != len(expected) or len(expected) != len(roots)
+            or any(owners.get(key) != obj for key, obj in zip(expected, roots))):
+        raise Error("blender", "slot_mismatch", "Rigid body cache slots changed.",
+                    "Rebake with the current collection order.")
+
+
+class Writer(intent_v2.Writer):
+    """Blender's side of the shared writer."""
+
+    @staticmethod
+    def allocate(scene, slots, bodies, joints, extra=()):
+        return allocate(scene, slots, bodies, joints, extra)
+
+    @staticmethod
+    def liquid_source(scene, key):
+        return scene[OWNERS][key]
+
+    @staticmethod
+    def liquid_box(obj):
+        from .liquid import _box
+        return _box(obj)
+
+    @staticmethod
+    def impact_geometry(obj):
+        from .impact import impact_geometry
+        return impact_geometry(obj)
+
+    @staticmethod
+    def local_frame(pieces, identifier, anchor):
+        i = identity.row(identifier)
+        x, y, z, w = pieces["orient"][i]
+        inverse = Quaternion((w, x, y, z)).inverted()
+        p = inverse @ (Vector(anchor[:3]) - Vector(pieces["P"][i]))
+        q = inverse @ Quaternion((anchor[6], *anchor[3:6]))
+        return tuple(p), (q.x, q.y, q.z, q.w)
 
 
 def validate_targets(scene, ids, rows, emitters):

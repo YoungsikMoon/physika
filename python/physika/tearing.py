@@ -174,6 +174,21 @@ def lip_shares(faces, area, welds):
             for pair, size in group.items()}
 
 
+def cage_springs(points, faces, row):
+    """Mass by rest area. Each original spring is shared among its split copies."""
+    law = row["spring_cage"]
+    a, b, c = points[faces].transpose(1, 0, 2)
+    area = .5*np.linalg.norm(np.cross(b-a, c-a), axis=1)
+    mass = np.bincount(faces.ravel(), np.repeat(area * law["density"]/3, 3), minlength=len(points))
+    if not np.all(np.isfinite(mass) & (mass > 0)):
+        raise ValueError("Give every split point positive area and finite density")
+    edges = np.unique(np.sort(np.vstack([faces[:, [i, (i+1) % 3]] for i in range(3)]), axis=1), axis=0)
+    shares = lip_shares(faces, area, row["tear_welds"])
+    share = np.array([shares.get(tuple(edge), 1.) for edge in edges])
+    length = np.linalg.norm(points[edges[:,0]] - points[edges[:,1]], axis=1)
+    return mass, edges, length, law["stiffness"] * share, law["damping"] * share
+
+
 def write_cage(stream, mesh, row, frames, fps, origin=0):
     """Build structural springs only on the expanded surface, never across a cut."""
     law = row["spring_cage"]
@@ -182,27 +197,19 @@ def write_cage(stream, mesh, row, frames, fps, origin=0):
         raise ValueError("Use a stationary initial spring cage")
     points = rotate(mesh.orient, mesh.vertices) + mesh.position - origin
     faces = mesh.faces
-    a, b, c = points[faces].transpose(1, 0, 2)
-    area = .5*np.linalg.norm(np.cross(b-a, c-a), axis=1)
-    mass = np.bincount(faces.ravel(), np.repeat(area * law["density"]/3, 3), minlength=len(points))
-    if not np.all(np.isfinite(mass) & (mass > 0)):
-        raise ValueError("Give every split point positive area and finite density")
-    edges = np.unique(np.sort(np.vstack([faces[:, [i, (i+1) % 3]] for i in range(3)]), axis=1), axis=0)
+    mass, edges, lengths, stiffness, damping = cage_springs(points, faces, row)
     frequency = np.sqrt(2 * law["stiffness"] * np.bincount(edges.ravel()) / mass)
     steps = max(1, int(np.ceil(4 * frequency.max()/fps)))
     if steps > 512:
         raise ValueError("Reduce spring stiffness or increase cage mass")
-    print("B2", 1, len(points), len(faces), len(edges), frames, fps, steps, 512, law["plastic"], file=stream)
-    print(len(points), 1e-6, 0, 0, 0, 0, 0, 0, file=stream)
+    print("B4", 1, len(points), len(faces), len(edges), frames, fps, steps, 512, law["plastic"], file=stream)
+    print(len(points), 1e-6, 0, 0, 0, file=stream)
     pins = set(row["pins"])
     for i, p in enumerate(points):
-        print(*p, mass[i], int(i in pins), 0, 0, 0, file=stream)
+        print(*p, mass[i], int(i in pins), 0, 0, file=stream)
     np.savetxt(stream, faces, fmt="%d")
-    shares = lip_shares(faces, area, row["tear_welds"])
-    for i, j in edges:
-        share = shares.get((i, j), 1.)
-        k = law["stiffness"] * share
-        print(i, j, np.linalg.norm(points[i]-points[j]), k, k, law["damping"]*share, 1, file=stream)
+    for (i, j), rest, k, loss in zip(edges, lengths, stiffness, damping):
+        print(i, j, rest, k, k, loss, file=stream)
 
 
 def write_samples(path, samples, origin=(0, 0, 0)):

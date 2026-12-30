@@ -196,10 +196,42 @@ to the surface. Takes without phase data yield no particle layers.
 
 For existing Blender setups, see [supported modifiers and fixes](drop-in.md).
 
-Use a Metal or Vulkan GPU. Give each sheet its own triangle mesh. Pin vertices by
+If any part of the scene needs the earlier solver, it runs the whole
+bake. A failed bake never switches solvers.
+
+| What the scene needs | Solver |
+| --- | --- |
+| Sheets, solid skins, hair and elastic spring cages with finite `seam_stiffness` | Same library as the [Blender add-on](cloth.md) |
+| Moving colliders, pin paths, sewing, pressure chambers, animated rest shapes and finite links between surfaces or to prescribed targets | Same library |
+| Free rigid bodies that can push back, or rigid joints | Earlier solver |
+| Permanent folds, plastic cages or tears that grow without marked edges | Earlier solver |
+| Hard links (`scene.constraint` without `stiffness`), default tear welds, or links between a free guide point and another free point | Earlier solver |
+
+The library runs on the processor and on [supported GPUs](cloth.md#which-computer-it-needs).
+If the graphics driver reports that the card is unusable, Physika prints
+the reason and bakes on the CPU. Each take stores local float32 positions
+relative to a shared origin. If that would erase an edge at the start or
+between two hard pin targets, move distant objects closer or bake them separately.
+Small standalone takes on the earlier solver, including cloth with hard tear
+welds, can also run on the processor. The earlier solver requires a usable
+Metal or Vulkan GPU for larger meshes and some features, including analytic
+fields and its prescribed rigid colliders. For earlier-solver bakes, drive
+motion with attachments and omit `scene.collider` and `checkpoint_every`.
+The earlier solver cannot apply solid `self_friction` and rejects a nonzero
+value. A link disabled for its entire lifetime does not affect solver selection.
+
+Give each sheet its own triangle mesh. Pin vertices by
 zero-based index and specify world wind in metres per second, as a three-vector
 or as `wind_x`, `wind_y` and `wind_z`. `pk.help("cloth")` lists the six materials.
-This is an older solver than that of the [Cloth modifier in Blender](cloth.md), and its cloth moves differently.
+Choose cotton (default), denim, jersey, silk, leather or rubber. The name
+`rubber_sheet` also selects rubber. Keep Blender's Vertex Mass at the preset
+when changing resolution. For cotton, 0.3 together with the other preset
+controls selects a fabric weighing 0.081 kg/m². For the former `sail`
+preset, supply the material's SI properties or choose a listed fabric.
+To supply SI values, copy the complete
+`pk.help("cloth")["presets"]["cotton"]["profile"]` dictionary, edit it and
+pass it as `material`. The [material table](../cloth/python/physika_fabrics.py)
+identifies which leather and rubber values are estimates.
 
 ```python
 import physika as pk
@@ -208,7 +240,7 @@ scene = pk.Scene(fps=24)
 sheet = scene.mesh("Banner", [(0, 0, 1), (.2, 0, 1), (0, .2, 1), (.2, .2, 1)],
                    [(0, 1, 2), (1, 3, 2)])
 scene.cloth(sheet, material="cotton", pins=[0, 1], wind=(1, 2, 3))
-scene.bake("banner.vsim", frames=5)
+scene.bake("banner.vsim", frames=5, checkpoint_every=2)
 take = pk.Take("banner.vsim")
 for name, xyz, triangles in take.surfaces(4):
     print(name, xyz[2])
@@ -223,9 +255,19 @@ effects separately. Wind also accepts frame keys or a function of seconds.
 Each interval uses the wind at its ending frame. Frame 1 is the initial
 pose, so use frame 2 for a one-step gust. Add static boxes, spheres or
 triangle meshes as colliders. Cloth uses
-scene gravity. Pins stay at their initial world coordinates by default. Checkpoint resume
-is for rigid takes. The `cloth` table stores world `P` and `v` in declaration
-order. `take.cloth_faces()` indexes that combined array. Alembic and USD keep
+scene gravity. Pins stay at their initial world coordinates by default.
+Save checkpoints with `checkpoint_every=2` and continue with
+`pk.resume(take.path, "continued-banner.vsim", tick=2)`. The take includes
+sampled motion and native state. Resume with the same library. If the
+original card is unavailable, cloth and solids continue on the processor.
+The new take records the device used to continue. Folds can diverge after
+the switch. If the hair itself ran on the card, its checkpoint uses a
+different layout. Restore that card or bake the groom again.
+Read world positions with `take.array(k, "cloth", "P", width=3)` and
+velocities with `take.array(k, "cloth", "v", width=3)`, in declaration
+order. `take.cloth_faces()` indexes that combined array. Raw `P` bytes from
+`take.column` are relative to `take.manifest.get("cloth_origin", (0, 0, 0))`.
+Use `take.cloth_surface(k)` to retain precision far from the origin. Alembic and USD keep
 the sheets separate. VAT packs them into one fixed-topology mesh with animated
 positions and normals. All three read the take directly. For a single GLB
 see [cloth morph targets](game-engines.md#short-cloth-clips-in-one-glb).
@@ -233,22 +275,82 @@ see [cloth morph targets](game-engines.md#short-cloth-clips-in-one-glb).
 For moving anchors, pass `pin_targets[frame][pin][xyz]` in world metres.
 Include the initial sample and keep the order of `pins`. A positive
 `pin_springs` value in N/m makes an anchor elastic. Zero fixes it exactly.
-Supply one value or one per pin. For a deforming collision surface, pin every
-vertex of a separate sheet and prescribe its motion the same way.
+Supply one value or one per pin. To animate a static obstacle, call
+`scene.collider(obstacle, positions)` with a dictionary keyed by frame or
+a function of seconds. Give one world XYZ per vertex, starting at its initial
+pose. The obstacle follows that path even when hit. Finite links to the
+obstacle follow its motion too. Set `anchor` to the local coordinates of
+a unique vertex to follow it through deformation. Other offsets require
+rigid motion at each sampled frame. For an independent path use `target`.
+
+Keep free cloth outside fully pinned closed shells at the start. An initial
+containment error reports `cloth.overlap`. When the sweep detects a crossing
+between prescribed surfaces, `cloth.pin_conflict` reports the frame.
+Move the paths apart or release the conflicting pins.
+
+Use `scene.volumetric(mesh, young=30000, poisson=.45, density=1000)` with a
+closed, outward-facing triangle skin. The library fills the interior. Vertices
+inside the skin follow the material, can be pinned and keep their original
+indices in the take. They add no mass. Optional tetrahedra must use every
+vertex and have the same outward boundary as the skin.
+Use a positive Poisson ratio below .5. Young's modulus is in Pa, density in
+kg/m³ and solid damping in seconds. Set `friction` against colliders and
+`self_friction` on the skin. Sheets and solids can share one bake.
+
+Use `scene.hair("Guide", [points], root_pins=1)` for a guide in world metres.
+Each call can use its own fibre material and root mode. In the shared
+library the guides interact in one groom, even across materials. Grooms
+with up to 384 points run on the processor. Larger grooms use a supported
+GPU when available. The library uses the largest requested `steps` per
+frame and at least 384 steps per second. At 24 fps, `steps=1` therefore
+gives 16 steps per frame. Choose 0 for free roots,
+1 for a pinned point or 2 to fix the first segment. Use a radius greater
+than 0.5 micrometres and less than 5 cm. Guides can share a
+take and checkpoints with cloth and solids. The groom sees the moving
+surfaces as colliders between output frames. It exerts no force on them.
+
+Hair `drag` defaults to zero. In the shared library, like
+[Air Damping in the add-on](hair.md), it resists motion along the strand
+as well as across it. The force per metre is linear in air-relative velocity. For radius `r` in metres, its
+coefficient is `1.2 * r * drag` N·s/m², calibrated at 1 m/s. To match the
+add-on at the same radius and density, use
+`drag = coefficient * air_damping / (1.2 * r)`. The add-on uses
+`1.5e-4` in dense grooms and approaches `7.317e-5` for isolated fibres.
+Bakes on the earlier solver still
+use quadratic crossflow drag, so the same value can give a different fall speed.
+
+Use `scene.rest_shape(sheet, positions)` to drive the natural stretch and
+curvature with one world-space XYZ per vertex. Supply frame keys or a
+function of seconds. Include any shrink in those positions. Changing
+rest geometry changes the natural lengths and bend while keeping
+the original material area, mass and spring calibration. Coarse cloth can buckle or respond slowly to a bend.
+
+Use `scene.constraint` with finite `stiffness` to connect sheets, solids
+and world targets, including moving targets, scheduled releases and breaks by force or strain.
+Those links also work alongside guides. A guide can have a finite link
+to a world target, a static anchor, or a pinned point on another object.
+A pin path drives the other end. These links support keyed strength,
+scheduled release and force or strain breaks.
 
 - `shrink` reduces rest lengths by a fraction. `stretch_scale` and `bend_scale`
   multiply stiffness. Each accepts a scalar or one value per vertex.
 - `seams=[(i, j), ...]` joins pairs with zero-rest-length constraints.
   `pressure` applies constant normal pressure in Pa. Check face winding.
-- Set `thickness` and `self_distance` in metres. Zero self distance disables
-  self-contact. Set `friction`, `self_friction` and `backface_cull` per sheet.
-  `damping` controls velocity diffusion, `air_drag` controls isotropic drag
-  and `entrainment` sets how much sheet velocity enters the wind calculation.
+  For each closed shell, `scene.rest_volume(sheet, {1: .04, 40: .08}, pressure_scale=900)`
+  adds 900 Pa times the target volume divided by the current volume, less
+  900 Pa. Use cubic metres and orient every face consistently.
+- Set `thickness` and `self_distance` in metres. A sheet contributes half
+  its thickness to the gap against another sheet or body. `self_distance`
+  applies only within that sheet. Zero disables self-contact. Use `friction` for grip against bodies and `self_friction`
+  for the fabric itself. Use `air_drag` in 1/s. The library uses two-sided
+  contact and relative wind velocity. Omit `backface_cull`, `entrainment`
+  and the old sheet `damping` parameter.
 - `fields=[dict(kind="FORCE", origin=(0, 0, 0), strength=1)]` adds a field
   to the whole batch. Declare each field once. Other kinds are VORTEX, MAGNET,
   HARMONIC, DRAG and TURBULENCE. Use POINT, LINE or PLANE for `shape`, a
   nonzero direction for `axis` and SPHERE, TUBE or CONE for `falloff`.
-  On cloth, field values act per square metre of current surface. A
+  Use surface fields on sheets alone. Turbulence and noise use a deterministic
+  standalone pattern. Field values act per square metre of current surface. A
   uniform Force with weight 1, zero noise and zero falloff applies `strength / fps`
   N/m². Each triangle shares this load equally among its three vertices.
   To keep the same Force load when changing `fps`, multiply `strength`

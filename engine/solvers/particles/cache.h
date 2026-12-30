@@ -117,7 +117,7 @@ public:
 
 // The journal commits playback together with the private steering state.
 struct Bird {
-  float rotation[4],heading[3],wander[3],acceleration[3];
+  float rotation[4],heading[3],memory[6];
 };
 static_assert(sizeof(Bird)==52);
 struct Take {

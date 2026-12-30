@@ -7,6 +7,7 @@ import re
 
 import bpy
 from mathutils import Vector
+from .cache import project_path
 from .dynamics import frame_position, go_to
 
 
@@ -430,7 +431,7 @@ def _check_owner(scene, domain, kind="gas domain"):
 def install_volume(scene, domain, first_file, first, last):
     """Publish a completed world-space sequence with the original material."""
     _check_owner(scene, domain)
-    path = Path(first_file).resolve(strict=True)
+    path = Path(first_file).absolute()
     match = re.fullmatch(r"(.*?)([0-9]+)\.vdb", path.name)
     if not match or last < first:
         raise ValueError("Expected a numbered VDB sequence and a nonempty frame range")
@@ -448,7 +449,7 @@ def install_volume(scene, domain, first_file, first, last):
     data = bpy.data.volumes.new(domain.name + " Physika")
     obj = bpy.data.objects.new(data.name, data)
     try:
-        data.filepath = str(path)
+        data.filepath = project_path(path.parent, path.name)
         dust.configure(data)
         data.is_sequence = True
         data.frame_start = first
@@ -466,6 +467,8 @@ def install_volume(scene, domain, first_file, first, last):
                            and not node.inputs["Color Attribute"].default_value]
             if targets:
                 material = material.copy()
+                material["physika_generated"] = True
+                data["physika_volume_material"] = material
             data.materials.append(material)
             for name in targets:
                 node = material.node_tree.nodes[name]
@@ -518,7 +521,8 @@ def install_playback(scene, domain, obj, outputs, retire, frames=None, *, visibi
         # user has since revealed becomes ours if this rebake hides it.
         for attr, current in (("hide_render", render), ("hide_viewport", viewport)):
             prop = "physika_domain_" + attr
-            obj[prop] = current and (prior is None or prior.get(prop, True))
+            for frame in objects:
+                frame[prop] = current and (prior is None or prior.get(prop, True))
         if not frames and obj.type == 'MESH':
             # A rebake copies the source with both visibility switches off.
             obj.hide_render = obj["physika_domain_hide_render"]
@@ -527,7 +531,9 @@ def install_playback(scene, domain, obj, outputs, retire, frames=None, *, visibi
         saved = prior["physika_domain_hidden"] if prior is not None else None
         token = saved if isinstance(saved, str) else uuid4().hex
         key = _eye_key(token)
-        obj["physika_domain_hidden"] = token
+        # Any surviving liquid frame can be the one from which the user clears.
+        for frame in objects:
+            frame["physika_domain_hidden"] = token
         with dust.detached(links):
             for layer in scene.view_layers:
                 layer.update()
@@ -641,10 +647,8 @@ def sample_fields(domain, graph, frame, writer, previous, origin):
         if d.use_guide and d.guide_source == "DOMAIN":
             rows.append(parent_sample(d, writer, frame, lower, extent, fps))
         for i, row in enumerate(rows):
-            # Mantaflow velocity uses normalized domain lengths per solver time
-            # unit (2.5 per second). One frame impulse is shared across substeps.
             writer.samples[frame-writer.first, "fluid.field"].append(
-                (i, *row, origin, 1/(2.5*extent), fps))
+                (i, *row, origin, extent, fps))
     return [x*d.effector_weights.gravity for x in gravity]
 
 
@@ -679,7 +683,7 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
     from types import SimpleNamespace
     import numpy as np
     from .export import Track, mat_rows, mesh_geometry, pose_sample
-    from .intent_v2 import Writer
+    from .records import Writer
 
     scene = context.scene
     current = frame_position(scene)
@@ -875,7 +879,7 @@ def bake_domain(context, domain, engine):
                                                     disturbance=0., sharpening=0., shredding=0., vorticity=0.,
                                                     ignition=293., premixed=float(fuel_present)))
         profile = params["profile"]
-        dt = scene.render.fps_base/scene.render.fps
+        dt = float(intent_v2.tick_duration(scene.render, 1))
         # Confinement is an impulse per unscaled frame. The converted rate
         # can exceed the native UI range at high frame rates.
         params["vorticity"] = d["vorticity"]/dt
@@ -901,7 +905,8 @@ def bake_domain(context, domain, engine):
         row.update(bounds=d["bounds"], flame_range=[d["flame_ignition"], d["flame_max_temp"]],
                    buoyancy=d["alpha"]/(size*upres), heat_lift=(293/_TEMPERATURE)*d["beta"]/size,
                    closed=sum(1 << i for i, side in enumerate(sides) if d["walls"][side]=="closed"))
-        seconds = d["time_scale"]*dt
+        period = intent_v2.tick_duration(scene.render, d["time_scale"])
+        seconds = float(period)
         for key, f in zip(keys, report["flows"], strict=True):
             mode = ("INFLOW", "GEOMETRY", "OUTFLOW").index(f["flow_behavior"])
             velocity = f.get("use_initial_velocity", False)
@@ -910,7 +915,7 @@ def bake_domain(context, domain, engine):
             temp = 293+_TEMPERATURE*f.get("temperature", 0.)
             coord = f.get("velocity_coord", (0.,)*3)
             sample = [0., 0., 0., d["voxel"], *coord,
-                      0., (last-first)*seconds, density, fuel, temp, 0., float(f["use_inflow"]), mode, 1.]
+                      0., 0., density, fuel, temp, 0., float(f["use_inflow"]), mode, 1.]
             # Blender adds an authored amount per cache frame. The engine
             # integrates SI rates over the exact substep overlap.
             absolute = f.get("use_absolute", False)
@@ -950,6 +955,11 @@ def bake_domain(context, domain, engine):
                     report["blockers"].extend(current["blockers"])
                     b = current["blockers"][0]
                     raise ValueError(f"{b['object']}.{b['property']} at frame {frame} — {b['remedy']}")
+            # Match Tick::boundary: calculate each endpoint on the rational
+            # clock, then round once to double. Even a one-ulp overlap fires
+            # a full absolute source at the next pose.
+            begin = float((frame-first)*period)
+            end = float((frame-first+1)*period)
             for obj, template in zip(flows, templates, strict=True):
                 settings = next(m.flow_settings for m in obj.evaluated_get(graph).modifiers
                                 if m.type == "FLUID" and m.fluid_type == "FLOW")
@@ -973,7 +983,7 @@ def bake_domain(context, domain, engine):
                         packed = unpack("<16f", data.pack(h))
                         particles.append([*packed[:7], packed[-1]])
                     batch = dict(template, sample=template["sample"].copy(), particles=particles, tick=frame-first+1)
-                    batch["sample"][7:9] = [seconds*(frame-first), seconds*(frame-first+1)]
+                    batch["sample"][7:9] = [begin, end]
                     batch["sample"][13] = 1.
                     row["flows"].append(batch)
                     continue
@@ -985,11 +995,11 @@ def bake_domain(context, domain, engine):
                     if mask is not None:
                         active["mask"] = mask
                         report["mask_sampling"] = "Barycentric interpolation of evaluated triangle corner weights"
-                    active["sample"][7] = seconds*(frame-first)
+                    active["sample"][7] = begin
                     active["sample"][13] = 1.
                     row["flows"].append(active)
                     live[key] = active
-                live[key]["sample"][8] = seconds*(frame-first+1)
+                live[key]["sample"][8] = end
 
         report["intent"] = row
         write_report(report, report_path)

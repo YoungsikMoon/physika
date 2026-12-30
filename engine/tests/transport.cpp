@@ -354,4 +354,24 @@ int main() {
   tick[0]=0;
   predict::smoke_predict(&range,nullptr,&bounded);
   if (tick[0]!=32) return 43;
+
+  // Two outgoing Courant fractions of .45 can drain a rising front
+  // twice. The donor and both neighbours must agree on each face.
+  std::fill_n(old,1024,Q{});
+  std::fill_n(predicted,1024,Q{});
+  std::fill_n(mac,3456,0.f);
+  std::fill_n(aperture,3456,1.f);
+  std::fill_n(sink,1024,0.f);
+  p={}; p.lowX_0=-8; p.highX_0=p.highY_0=p.highZ_0=7;
+  p.items_0=1024; p.premixed_0=p.flameLow_0=p.h_0=1;
+  p.sweep_0=1;
+  size[0]=size[5]=0; size[2]=1; size[4]=0x3f800000;
+  auto center=cell(-4,3,3);
+  old[center].w=.5f;
+  old[center+1].w=old[center+8].w=1;
+  mac[center+1]=mac[512+center+8]=.45f;
+  correctSweep();
+  float sum=0;
+  for(auto value:result) sum+=value.w;
+  if(std::abs(sum-2.5f)>1e-6f || result[center+1].w<=1 || result[center+8].w<=1) return 44;
 }

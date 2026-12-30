@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Executed by Blender's Python in background mode."""
 from contextlib import nullcontext, suppress
 import errno
@@ -145,24 +146,37 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
                         path.unlink()
                 raise
 
-    def embed():
+    def embed(sheet, parked):
         """The output holds its frames itself. The files of the project's disk caches are the user's: they are neither
         written over nor, when the timeline goes to an unbaked cache's first frame, deleted by Blender."""
         found = False
-        for m in (m for obj in bpy.data.objects for m in obj.modifiers):
+        # A separate delivery needs every baked slot. In place, only replace the
+        # active slots of the objects that will participate in this bake.
+        inplace = target == Path(source)
+        group = set(map(addon.sheets.computed, addon.sheets.together(bpy.context, sheet))) if inplace else set()
+        objects = scene.objects if inplace else bpy.data.objects
+        for m in (m for obj in objects for m in obj.modifiers):
             of = m if m.type in {"CLOTH", "SOFT_BODY"} else m.particle_system if m.type == "PARTICLE_SYSTEM" else None
-            chosen = of.point_cache.point_caches.active_index if of else 0
-            for i in range(len(of.point_cache.point_caches) if of else 0):
-                of.point_cache.point_caches.active_index = i  # a list that was got from another one of them sets nothing
+            if not of:
+                continue
+            chosen = of.point_cache.point_caches.active_index
+            for i in (chosen,) if inplace else range(len(of.point_cache.point_caches)):
+                if i != of.point_cache.point_caches.active_index:
+                    of.point_cache.point_caches.active_index = i
                 c = of.point_cache
                 if c.use_disk_cache and not c.use_external:
+                    keep = inplace and m not in group
                     if not c.is_baked:
-                        c.use_external = True  # so that Blender looks for nothing there
+                        if keep:
+                            parked.append((c, c.filepath))
+                        c.use_external = True  # keep Blender away from old disk frames during sampling
                         c.filepath = os.path.join(bpy.app.tempdir, "physika-none", "")
+                    if keep:
+                        continue
                     c.use_disk_cache = False
                     c.use_external = False
                     found = True
-            if of:
+            if not inplace:
                 of.point_cache.point_caches.active_index = chosen
         folder = Path(bpy.data.filepath)
         folder = folder.with_name("blendcache_" + folder.stem)
@@ -173,9 +187,14 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
     if cloth is not None:
         sheet = scene.objects.get(cloth)
         kinds = {m.type: m for m in sheet.modifiers} if sheet else {}
-        note = embed()
         if "SOFT_BODY" in kinds or "CLOTH" in kinds:
-            save(addon.bake_cloth(sheet) | note)
+            parked = []
+            note = embed(sheet, parked)
+            result = addon.bake_cloth(sheet)
+            for cache, path in parked:
+                cache.filepath = path
+                cache.use_external = False
+            save(result | note)
         else:
             raise ValueError(f"{cloth} is no mesh with Cloth or Soft Body.")
     else:

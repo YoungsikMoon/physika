@@ -1,8 +1,8 @@
 # Constraints in five examples
 
-Standalone cloth simulations require a Metal or Vulkan GPU, even for a
-single triangle. They don't run on the CPU. The [Cloth modifier in Blender](cloth.md)
-is computed by another solver and needs [another card](cloth.md#which-computer-it-needs).
+The constraints in these examples still use the earlier solver and require
+a Metal or Vulkan GPU. They cannot run on the CPU. Plain sheets without
+these constraints use the library behind the [Cloth modifier in Blender](cloth.md).
 
 Run each block independently with the Physika wheel installed, in a directory
 where the named take does not exist. Positions are metres, loads are newtons,

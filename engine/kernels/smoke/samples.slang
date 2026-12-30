@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "sparse/probe.slang"
 #include "heat.slang"
+#include "../laws/inlet.slang"
 // One thread owns a cell and its negative faces. Bin offsets index stable
 // sample indices, including half a voxel of padding for face sampling.
 struct Window {
@@ -100,20 +101,15 @@ void smoke_samples(uint3 id : SV_DispatchThreadID) {
         } else {
             float4 amount=float4(samples[s+9],samples[s+10],samples[s+11]-293,samples[s+12]);
             float4 q=scalars[i];
-            // Blender authors a temperature difference even for additive
-            // fuel and smoke. Replenish the contrast without accumulating
-            // a fresh ignition temperature at every tick.
+            // Fuel and smoke that are added have a temperature, not heat to be
+            // added. Replenish the contrast without accumulating a fresh
+            // ignition temperature at every tick.
             float4 target=amount*a;
-            // Blender writes heatIn from the pre-emission parcel at
-            // every solver step. Overlapping flows don't successively
-            // cancel one another. The last covered input owns the target.
             if(w.flameLow>0 && a>0) {
-                float prior=beforeEmission[i];
-                // Coverage gates the heat write. Only mass targets
-                // carry the coverage multiplier in Blender.
-                q.z=prior*amount.z<0 ? prior+amount.z :
-                    (abs(amount.z)>abs(prior) ? amount.z : prior);
-                q.z=max(-292.,q.z);
+                // All inlet targets in this substep start from the same carrier.
+                // The last covering source replaces the earlier target, even across dispatches.
+                bool prescribed=w.absolute!=0 && amount.y==0;
+                q.z=max(-292.,inletHeat(beforeEmission[i],amount.z,a,dt,prescribed));
             } else if(abs(target.z)>abs(q.z)) q.z=max(-292.,target.z);
             if(mode==0 && (w.heatRate>0 || w.heatRateKs>0))
                 heating[i]+=sourceRise(w.heatRate,w.heatRateKs,a*dt,293.+beforeEmission[i]);
@@ -143,12 +139,9 @@ void smoke_samples(uint3 id : SV_DispatchThreadID) {
                 q.xy+=dt*target.xy;
                 q.w+=dt*target.w;
             }
-            // Blender seeds reaction from coverage, independently of fuel loading.
-            // Only a stronger source can refresh a partially spent parcel.
             if(w.flameLow>0 && w.premixed>0 && target.y>0 && q.y>0) {
-                float value=1.-pow(1.-saturate(a),2.);
-                float fraction=target.y*(w.absolute!=0 ? 1. : dt)/q.y;
-                mixed[i]=lerp(mixed[i],max(value,mixed[i]),saturate(fraction));
+                float fresh=saturate(target.y*(w.absolute!=0 ? 1. : dt)/q.y);
+                mixed[i]=saturate(inletReaction(mixed[i],fresh,saturate(a)));
             } else if(w.flameLow==0 && w.premixed>0) mixed[i]+=w.premixed*max(0.,q.y-scalars[i].y);
             // Only newly deposited mass changes the local mixture.
             float added=q.x-scalars[i].x;

@@ -319,6 +319,34 @@ def free_contacts(root):
     np.testing.assert_allclose(take.array(3, "anchors", "P")[2], -.012, atol=.0001)
 
 
+def slider_contact(root):
+    gaps = []
+    for disabled in True, False:
+        scene = pk.Scene(fps=30, gravity=(0, 0, 0))
+        triangle(scene, fixed=True)
+        a = scene.box("A", position=(0, 0, 3), velocity=(1, 0, 0))
+        b = scene.box("B", position=(1.1, 0, 3), velocity=(-1, 0, 0))
+        scene.joint("slide", a, b, kind="SLIDER", disable_collisions=disabled)
+        take = scene.bake(root / f"slide-{disabled}.vsim", frames=6)
+        x = take.array(5, "anchors", "P", width=3)[:, 0]
+        gaps.append(x[1] - x[0])
+    assert gaps[0] < .85 and gaps[1] > .98, gaps
+
+
+def mixed_vat(root):
+    scene = pk.Scene(gravity=(0, 0, 0))
+    triangle(scene)
+    scene.box("weight", position=(0, 0, 3))
+    take = scene.bake(root / "mixed-vat.vsim", frames=3)
+    assert take.manifest["anchors"]
+    try:
+        take.export(root / "mixed.vat")
+    except pk.Error as error:
+        assert "Alembic" in str(error) and "USD" in str(error)
+    else:
+        raise AssertionError("VAT dropped the rigid body")
+
+
 def rigid_feedback(root):
     # The triangle weighs 90 g with 30 g at the attached corner.
     # The box weighs 90 g. The initial impulse at its centre gives
@@ -527,8 +555,10 @@ def mixed(root):
         body = scene.mesh("wall", [(-1,-1,0),(2,-1,0),(-1,2,0)], [(0,1,2)])
         scene.cloth(body, pins=[0,1,2])
 
-    # A remote strand switches the input to M1. Crease rows still belong
-    # to the panel, including when its owner index is nonzero.
+    # The free corner swings about the diagonal. At tick 34, refining from
+    # 128 to 256 steps/frame changes its height by 0.15 micrometres.
+    # The card's 16/32/64-step phase errors are 3.13/1.63/0.84 mm.
+    # Bound that integration error and separately check modifier parity.
     for first in (False, True):
         heights = []
         for plastic in (False, True):
@@ -540,8 +570,15 @@ def mixed(root):
             if not first:
                 guide(scene)
             take = scene.bake(root/f"crease-{first}-{plastic}.vsim",frames=35)
+            if not plastic:
+                surface, _ = take.manifest["cloth_device"]
             heights.append(take.array(34,"cloth","P",width=3)[6 if first else 3,2])
-        assert heights[1] < -.0001 < heights[0], heights
+        np.testing.assert_allclose(heights[0], -.11059908, atol=.0035, rtol=0)
+        # The remote guide cannot move the sheet. Blender stores the rest
+        # points and gravity as floats, costing less than a micrometre here.
+        expected = -.11054192 if surface == "cpu" else -.11372663
+        np.testing.assert_allclose(heights[0], expected, atol=1e-6, rtol=0)
+        assert heights[1] < -.0001, heights
 
         # A fully prescribed shell remains a collider in either order.
         scene = pk.Scene(fps=60)
@@ -611,16 +648,27 @@ def reactions(root):
     # Each endpoint carries half of the rod mass. The first implicit
     # step has an exact scalar solution for parallel springs.
     mass = .1 * 1300 * np.pi * .0005**2
-    for k in (None, 400):
-        scene = pk.Scene()
+    weight = mass*9.81
+
+    def pair(k, fps, frames):
+        scene = pk.Scene(fps=fps)
         guide = scene.hair("pair", [[(0,0,0), (.2,0,0)]], radius=.0005, steps=1)
-        weight = mass*9.81
         for limit in (.6, .7):
             scene.constraint("attach", (guide,0), target=(0,0,0), stiffness=k, break_force=limit*weight)
-        take = scene.bake(root/f"reaction-{k}.vsim", frames=2)
-        assert not take.constraint_events(1)
-        expected = weight / (2 + (mass*24**2/k if k else 0))
-        np.testing.assert_allclose(take.array(1, "constraints", "load"), expected, rtol=2e-5)
+        take = scene.bake(root/f"reaction-{k}-{fps}.vsim", frames=frames)
+        assert not take.constraint_events(frames-1)
+        return take
+
+    hard = pair(None, 24, 2)
+    np.testing.assert_allclose(hard.array(1, "constraints", "load"), weight/2, rtol=2e-5)
+    # Finite guide springs take at least 384 steps/s. Resolve the first
+    # step analytically, then compare the two recordings at exactly 1/24 s.
+    fine = pair(400, 384, 17)
+    expected = weight / (2 + mass*384**2/400)
+    np.testing.assert_allclose(fine.array(1, "constraints", "load"), expected, rtol=2e-5)
+    frame = pair(400, 24, 2)
+    np.testing.assert_allclose(frame.array(1, "constraints", "load"),
+                               fine.array(16, "constraints", "load"), rtol=2e-5)
 
     for reverse in (False, True):
         scene = pk.Scene()
@@ -671,26 +719,36 @@ def reactions(root):
     take = scene.bake(root/"opposing.vsim", frames=2)
     np.testing.assert_allclose(take.array(1, "cloth", "P")[2], .01, atol=1e-7)
 
-    # A below-ulp position change must still contribute to velocity.
-    scene = pk.Scene(gravity=(0,0,0))
-    guide = scene.hair("weak", [[(1,0,0), (1.25,0,0)]], radius=.001, steps=1)
-    for _ in range(2):
-        scene.constraint("attach", (guide,0), target=(0,0,0), stiffness=5e-9)
-    take = scene.bake(root/"subulp.vsim", frames=2)
-    m = .125*1300*np.pi*.001**2
-    np.testing.assert_allclose(take.array(1, "cloth", "v")[0], -1e-8/(24*m+1e-8/24), rtol=2e-5)
+    # An axial force accelerates the whole inextensible rod. Even when
+    # its tip moves by less than one float ulp, both ends carry momentum.
+    m = .25*1300*np.pi*.001**2
+    for fps in (384, 24):
+        scene = pk.Scene(fps=fps, gravity=(0,0,0))
+        guide = scene.hair("weak", [[(1,0,0), (1.25,0,0)]], radius=.001, steps=1)
+        for _ in range(2):
+            scene.constraint("attach", (guide,0), target=(0,0,0), stiffness=5e-9)
+        take = scene.bake(root/f"subulp-{fps}.vsim", frames=2)
+        x, v, h = 1., 0., 1/384
+        for _ in range(384//fps):
+            v = (m*v - h*1e-8*x)/(m + h*h*1e-8)
+            x += h*v
+        np.testing.assert_allclose(take.array(1, "cloth", "v", width=3)[:,0], v, rtol=2e-5)
 
-    # Stiffness times initial gap overflows, but the solved load is finite.
+    # The hard support must take the opposite impulse. The product of
+    # stiffness and initial extension overflows, but the solved load is finite.
     scene = pk.Scene(gravity=(0,0,0))
     guide = scene.hair("translation", [[(0,0,0), (.25,0,0)]], radius=.1, steps=1)
+    support = scene.hair("reaction", [[(25.5,0,0), (25.75,0,0)]], radius=.001, steps=1)
     for i in range(2):
         for _ in range(2):
-            scene.constraint("attach", (guide,i), target=(25+.25*i,0,0),
+            scene.constraint("strut", (guide,i), (support,i), rest=.5,
                              stiffness=1e30, strength=1e10)
+    for i in range(2):
+        scene.constraint("attach", (support,i), target=(25.5+.25*i,0,0))
     take = scene.bake(root/"translate.vsim", frames=2)
-    np.testing.assert_allclose(take.array(1, "cloth", "v", width=3)[:,0], 600, rtol=2e-5)
-    np.testing.assert_allclose(take.array(1, "constraints", "load"),
-                               .125*1300*np.pi*.1**2*600*24/2, rtol=2e-5)
+    np.testing.assert_allclose(take.array(1, "cloth", "v", width=3)[:,0], [600,600,0,0], rtol=2e-5)
+    reaction = .125*1300*np.pi*.1**2*600*24
+    np.testing.assert_allclose(take.array(1, "constraints", "load"), [reaction/2]*4 + [reaction]*2, rtol=2e-5)
 
     def network(reverse):
         scene = pk.Scene()
@@ -712,11 +770,32 @@ def reactions(root):
     assert [o["name"] for o in take.manifest["anchors"]] == ["linked", "support", "free"]
 
 
+def static_rail(root):
+    scene = pk.Scene(gravity=(0, 0, 0))
+    mesh = triangle(scene)
+    rail = scene.box("rail", static=True, position=(0, 0, 3))
+    scene.constraint("attach", (mesh, 0), rail, anchor=(0, 0, -2))
+    scene.constraint("stitch", (mesh, 1), target={1: (0, 0, 0), 2: (1000, 0, 0)}, rest=2000)
+    other = scene.mesh("other", mesh.vertices, mesh.faces, position=(0, 0, -1))
+    scene.cloth(other, self_distance=0)
+    scene.constraint("glue", (mesh, 2), (other, 2), stiffness=100, rest=.95)
+    scene.constraint("strut", (mesh, 1), rail, stiffness=20)
+    rail.position[2] = 2
+    take = scene.bake(root/"mixed.vsim", frames=3)
+    loads = take.array(1, "constraints", "load")
+    assert loads[1] == 0 and loads[2] > 0
+    assert loads[3] < 1
+    np.testing.assert_allclose(take.array(2, "cloth", "P", width=3)[0], 0, atol=1e-6)
+
+
 def checks(root):
     from physika.fabric import failure
     absent = failure(77, b'ERROR {"module":"gpu","code":"gpu.absent","message":"No device","fix":"Install a driver"}')
     assert absent.code == "cloth.gpu" and absent.report["fix"] == "Install a driver"
-    assert str(absent) == "No device Install a driver"
+    requirement = "This cloth bake needs a usable Metal or Vulkan GPU."
+    assert absent.report["message"] == f"{requirement} No device"
+    assert str(absent) == f"{requirement} No device Install a driver"
+    assert str(failure(77, b"")) == requirement
     scene = pk.Scene(fps=30)
     sheet = triangle(scene)
     centroid = (sheet, (0, 1, 2), (1/3,)*3)
@@ -788,6 +867,28 @@ def checks(root):
     assert abs(support-weight) < weight * .001
     np.testing.assert_allclose(held.array(3, "cloth", "P", width=3), mesh.vertices, atol=1e-6)
 
+    # At frame one the notch is still a shared corner for clearance, but
+    # there is no weld force keeping the lips together on the first step.
+    from physika.tearing import propagate
+    points = np.array([(i*.1, (j-1)*.1, 0) for j in range(3) for i in range(3)])
+    faces = [face for a in (0,1,3,4) for face in ([a,a+1,a+3], [a+3,a+1,a+4])]
+    pins = [0,1,2,6,7,8]
+    targets = np.stack([points[pins], points[pins]*(1,1.02,1)])
+    propagate(root/"notch.npz", points, faces, [3,4], frames=2, fps=100, modulus=2000,
+              width=.2, toughness=1, rayleigh=5, pins=pins, pin_targets=targets,
+              gravity=(0,0,0), thickness=.001)
+    with np.load(root/"notch.npz") as data:
+        assert data["p1"][9,1] > data["p1"][3,1]
+
+    # A frame-one release cannot conflict with a pin even if another hard link is active.
+    scene = pk.Scene(gravity=(0,0,0))
+    mesh = scene.mesh("panel", [(0,0,0), (1,0,0), (0,1,0)], [(0,1,2)])
+    scene.cloth(mesh, pins=[0])
+    scene.constraint("attach", (mesh,0), target=(0,0,5), release_frame=1)
+    scene.constraint("attach", (mesh,1), target=(1,0,0))
+    take = scene.bake(root/"inactive.vsim", frames=2)
+    assert [e["id"] for e in take.constraint_events(1)] == [0]
+
     scene = pk.Scene(gravity=(0, 0, 0))
     mesh = triangle(scene)
     scene.rest_shape(mesh, {1: mesh.vertices, 10: mesh.vertices*.8})
@@ -803,24 +904,11 @@ def checks(root):
     folded[3] = (0, -.8, .6)
     scene.rest_shape(panel, {1: panel.vertices, 8: folded})
     take = scene.bake(root/"fold.vsim", frames=12)
-    assert take.array(11, "cloth", "P", width=3)[3, 2] > 0.05
-
-    scene = pk.Scene(gravity=(0, 0, 0))
-    mesh = triangle(scene)
-    rail = scene.box("rail", static=True, position=(0, 0, 3))
-    scene.constraint("attach", (mesh, 0), rail, anchor=(0, 0, -2))
-    scene.constraint("stitch", (mesh, 1), target={1: (0, 0, 0), 2: (1000, 0, 0)}, rest=2000)
-    other = scene.mesh("other", mesh.vertices, mesh.faces, position=(0, 0, -1))
-    scene.cloth(other, self_distance=0)
-    scene.constraint("glue", (mesh, 2), (other, 2), stiffness=100, rest=.95)
-    scene.constraint("strut", (mesh, 1), rail, stiffness=20)
-    rail.position[2] = 2
-    take = scene.bake(root/"mixed.vsim", frames=3)
-    loads = take.array(1, "constraints", "load")
-    assert loads[1] == 0 and loads[2] > 0
-    assert loads[3] < 1
-    np.testing.assert_allclose(take.array(2, "cloth", "P", width=3)[0], 0, atol=1e-6)
-
+    # A metre of cotton responds slowly to its measured bending moment.
+    # 128 and 256 steps/frame give .7330 and .7331 um. The default
+    # integration moves the tip up to .04 um further on either device.
+    np.testing.assert_allclose(take.array(11, "cloth", "P", width=3)[3, 2],
+                               .7331e-6, atol=.05e-6, rtol=0)
 
     # Two triangles share a split edge. Their linked corners must not
     # repel one another, while unrelated overlapping faces still fail.
@@ -885,8 +973,20 @@ def checks(root):
     scene.cloth(shell, material="rubber_sheet", pressure=1, self_distance=0)
     scene.rest_volume(shell, {1: 4/3, 8: 2}, pressure_scale=200)
     inflated = scene.bake(root/"inflate.vsim", frames=10)
-    radius = np.linalg.norm(inflated.array(9, "cloth", "P", width=3), axis=1).mean()
-    assert 1.01 < radius < 1.3, radius
+    # At equilibrium pressure work P dV balances the two yarn directions
+    # on the eight faces. The modifier gives K = 4490.73 N/m on this mesh.
+    equilibrium = 1.
+    for _ in range(8):
+        pressure = 1 + 200*(1.5/equilibrium**3 - 1)
+        equilibrium = 1 + 4*equilibrium**2*pressure/(8*np.sqrt(3)*4490.73)
+    radii = np.array([np.linalg.norm(inflated.array(i, "cloth", "P", width=3), axis=1)
+                      for i in (8, 9)])
+    # The last two samples bracket equilibrium. At 128 and 256 steps
+    # the crest is 1.007043 and 1.007047 m. Default damping takes up to
+    # .45 mm off that crest. The midpoint stays within .05 mm.
+    assert np.all(radii[0] < equilibrium) and np.all(radii[1] > equilibrium)
+    np.testing.assert_allclose(radii.mean(0), equilibrium, atol=.00005, rtol=0)
+    np.testing.assert_allclose(radii[1], 1.007047, atol=.0005, rtol=0)
 
 
 if __name__ == "__main__":
@@ -894,7 +994,10 @@ if __name__ == "__main__":
         reactions(Path(tmp))
         surfaces_and_joints(Path(tmp))
         supported_joints(Path(tmp))
+        static_rail(Path(tmp))
         free_contacts(Path(tmp))
+        slider_contact(Path(tmp))
+        mixed_vat(Path(tmp))
         rigid_feedback(Path(tmp))
         mixed(Path(tmp))
         checks(Path(tmp))

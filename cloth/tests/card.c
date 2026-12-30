@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
- * A card, NVIDIA's or Apple's, and the processor side by side: a sheet held at one edge falls over a block. Passes without a card. */
+ * A card, NVIDIA's or Apple's, and the processor side by side: a sheet held at one edge falls over a block. Skipped without a card. */
 #include "../include/physika_cloth.h"
 #include <math.h>
 #include <stdio.h>
@@ -28,9 +28,12 @@ static cloth_solver *start(const cloth_scene *s, const char *device, int steps) 
   if (!a) printf("     %s\n", cloth_error());
   return a;
 }
-int main(void) {
-  printf("%s", cloth_devices());
-  if (strncmp(cloth_devices(), CARD_, strlen(CARD_))) return puts("no card here"), 0;
+static const char *both[] = {CARD_, "cpu"};
+static cloth_scene s;
+static cloth_motion m;
+static cloth_fabric f;
+static cloth_report r;
+static void setup(void) {
   for (int i = 0; i <= N; i++)
     for (int j = 0; j <= N; j++) {
       double *p = rest + 3 * (i * (N + 1) + j);
@@ -44,15 +47,20 @@ int main(void) {
     }
   for (int i = 0; i < 8; i++)
     block[3 * i] = i & 1 ? .33 : .15, block[3 * i + 1] = i & 2 ? .4 : .08, block[3 * i + 2] = i & 4 ? .9 : .7;
-  cloth_fabric f = {.density = .2, .warp = 1000, .weft = 1000, .shear = 30, .bend_warp = 1e-5, .bend_weft = 1e-5,
+  f = (cloth_fabric){.density = .2, .warp = 1000, .weft = 1000, .shear = 30, .bend_warp = 1e-5, .bend_weft = 1e-5,
                     .friction = .4, .thickness = 1e-3, .drag = 5};
-  cloth_scene s = {.size = sizeof s, .points = P, .triangles = T, .fabrics = 1, .rest = rest, .triangle = tri, .fabric = &f,
+  s = (cloth_scene){.size = sizeof s, .points = P, .triangles = T, .fabrics = 1, .rest = rest, .triangle = tri, .fabric = &f,
                    .hold = hold, .body = block, .body_points = 8, .body_triangle = side, .body_triangles = 12, .body_thickness = 1e-3};
-  cloth_motion m = {.size = sizeof m, .seconds = 1 / 24., .gravity = {0, 0, -9.81}};
-  cloth_report r = {.size = sizeof r};
+  m = (cloth_motion){.size = sizeof m, .seconds = 1 / 24., .gravity = {0, 0, -9.81}};
+  r = (cloth_report){.size = sizeof r};
+}
+
+static int fall(void) {
+  int failed = 1;
+  void *state = NULL;
   cloth_solver *a = start(&s, "cpu", 0), *b = start(&s, NULL, 0), *c = start(&s, "cpu", 48);
   check(a && b && c && !strcmp(cloth_device(b), CARD_) && !strcmp(cloth_device(a), "cpu"), "left open it is the card");
-  if (!a || !b || !c) return 1;
+  if (!a || !b || !c) goto done;
   for (int k = 0, crossed = 0, unsolved = 0; k < F; k++) {
     check(cloth_step(a, &m, NULL) == CLOTH_OK && cloth_step(b, &m, &r) == CLOTH_OK && cloth_step(c, &m, NULL) == CLOTH_OK, "a frame");
     crossed += r.crossed + r.through, unsolved += r.unsolved;
@@ -70,7 +78,7 @@ int main(void) {
   /* the same once more is the same to the last bit */
   cloth_solver *d = start(&s, CARD_, 0);
   check(d != NULL, "a second one on the card");
-  if (!d) return 1;
+  if (!d) goto done;
   for (int k = 0; k < F; k++) cloth_step(d, &m, NULL);
   cloth_read(b, x, NULL), cloth_read(d, y, NULL), cloth_free(d);
   check(!memcmp(x, y, sizeof x), "the same bake twice is the same cloth");
@@ -80,7 +88,8 @@ int main(void) {
   limit = 1 << 30, cloth_read(b, y, NULL);
   check(!memcmp(x, y, sizeof x), "a stopped step leaves nothing");
   size_t size = cloth_save(b, NULL, 0);
-  void *state = malloc(size);
+  state = malloc(size);
+  if (!state) goto done;
   cloth_save(b, state, size);
   check(cloth_load(a, state, size) == CLOTH_OK && cloth_step(a, &m, &r) == CLOTH_OK && !r.crossed && !r.through, "the processor goes on from the card");
   cloth_save(a, state, size);
@@ -91,12 +100,16 @@ int main(void) {
   cloth_scene t = s;
   t.shrink = shrunk, t.body_points = t.body_triangles = 0, t.body = NULL, t.body_triangle = NULL;
   cloth_solver *two[2] = {start(&t, "cpu", 0), start(&t, CARD_, 0)};
+  if (!two[0] || !two[1]) {
+    cloth_free(two[0]), cloth_free(two[1]);
+    goto done;
+  }
   cloth_motion jump = m;
   unsigned char all[P];
   memset(all, 1, P);
   memcpy(jump.gravity, still, sizeof still), jump.settle = all;
   for (int k = 0; k < 2; k++) {
-    check(two[k] && cloth_step(two[k], &jump, &r) == CLOTH_OK && !r.unsolved && !r.crossed, k ? "shrinks on the card" : "shrinks on the processor");
+    check(cloth_step(two[k], &jump, &r) == CLOTH_OK && !r.unsolved && !r.crossed, k ? "shrinks on the card" : "shrinks on the processor");
     cloth_read(two[k], x, v), cloth_free(two[k]);
     double most = 0;
     for (int i = 0; i < P; i++) most = fmax(most, x[3 * i]), fast[k] = fmax(fast[k], sqrt(v[3 * i] * v[3 * i] + v[3 * i + 1] * v[3 * i + 1] + v[3 * i + 2] * v[3 * i + 2]));
@@ -107,8 +120,16 @@ int main(void) {
   /* what the kernels don't know is an error, also if the device was left open */
   cloth_free(b), t = s, f.damping = .01, b = start(&t, NULL, 0);
   check(!b && strstr(cloth_error(), "damping"), cloth_error());
-  b = start(&t, "cpu", 0), check(b && cloth_step(b, &m, &r) == CLOTH_OK, "the processor does it if it is named"), cloth_free(b), b = NULL;
+  cloth_free(b);
+  b = start(&t, "cpu", 0), check(b && cloth_step(b, &m, &r) == CLOTH_OK, "the processor does it if it is named");
   f.damping = 0;
+  failed = 0;
+done:
+  cloth_free(a), cloth_free(b), cloth_free(c), free(state);
+  return failed;
+}
+
+static int slope(void) {
   /* down a plane of two triangles, without friction: g sin(20) t t / 2, and nothing across. Their diagonal is no wall */
   double tilt = 20 * acos(-1.) / 180, plane[12], on = cos(tilt), up = sin(tilt), way[3] = {0}, smooth[4] = {0};
   int floor_[6] = {0, 1, 2, 0, 2, 3};
@@ -131,7 +152,6 @@ int main(void) {
   printf("     slid %.1f mm of %.1f, %.2f mm across\n", 1e3 * down, 1e3 * exact, 1e3 * way[0]);
   check(fabs(down - exact) < .01 * exact && fabs(way[0]) < 1e-3, "slides as it should");
   /* the same one at rest: tan(20) is 73 % of what friction holds, so it stays, and doesn't creep either */
-  const char *both[] = {CARD_, "cpu"};
   f.friction = 0, f.drag = 1;
   for (int i = 0; i < 4; i++) smooth[i] = .5;
   for (int d = 0; d < 2; d++) {
@@ -139,8 +159,20 @@ int main(void) {
     cloth_solver *g = start(&s, both[d], 0);
     check(g != NULL, both[d]);
     if (!g) return 1;
-    for (int k = 0; k < 72; k++) {
-      cloth_step(g, &m, NULL);
+    cloth_motion frame = m;
+    for (int k = 0; k < 264; k += k < 144 ? 1 : 2) {
+      /* After restart one frame takes two trips to the card. */
+      frame.seconds = k < 144 ? 1 / 24. : 1 / 12.;
+      if (cloth_step(g, &frame, &r) != CLOTH_OK || r.unsolved) return puts("unsolved on the slope"), 1;
+      if (k == 143) { /* Start another solver halfway through, with the contact springs still loaded. */
+        size_t bytes = cloth_save(g, NULL, 0);
+        void *saved = malloc(bytes);
+        if (!saved || !bytes || cloth_save(g, saved, bytes) != bytes) return 1;
+        cloth_free(g);
+        g = start(&s, both[d], 0);
+        if (!g || cloth_load(g, saved, bytes) != CLOTH_OK) return 1;
+        free(saved);
+      }
       if (k == 23) cloth_read(g, then, NULL);
     }
     cloth_read(g, x, NULL), cloth_free(g);
@@ -148,14 +180,22 @@ int main(void) {
       double u = x[3 * i] - then[3 * i], v = x[3 * i + 1] - then[3 * i + 1], w = x[3 * i + 2] - then[3 * i + 2];
       creep = fmax(creep, sqrt(u * u + v * v + w * w));
     }
-    printf("     crept %.3f mm in two seconds\n", 1e3 * creep);
-    /* 1 mm without memory from step to step. What is left on the card: so light a cloth rests on the last micrometre of
-       the layer, where the card's pressure flickers from step to step, and friction with it */
-    check(creep < (d ? 1e-4 : 8e-4), "stays where friction holds it");
+    printf("     crept %.3f mm in ten seconds\n", 1e3 * creep);
+    check(creep < 1e-4, "stays where friction holds it");
   }
+  return 0;
+}
+
+static void level(void) {
+  f.drag = 1;
+  for (int i = 0; i < P; i++) rest[3 * i + 2] = 0;
+}
+
+static int press(void) {
+  level();
+  s.hold = NULL;
   /* between two plates that close to less than the cloth is thick, and part again: touches pressed below their core */
   static double press_[48]; static int sides[72];
-  for (int i = 0; i < P; i++) rest[3 * i] = i / (N + 1) * .02, rest[3 * i + 1] = i % (N + 1) * .02, rest[3 * i + 2] = 0;
   for (int i = 0; i < 16; i++) press_[3 * i] = i & 1 ? .4 : .1, press_[3 * i + 1] = i & 2 ? .4 : .1, press_[3 * i + 2] = i < 8 ? (i & 4 ? -.004 : -.1) : (i & 4 ? .1 : .004);
   for (int i = 0; i < 72; i++) sides[i] = side[i % 36] + i / 36 * 8;
   f.friction = .4, f.drag = 1, s.body = press_, s.body_friction = NULL, s.body_points = 16, s.body_triangle = sides, s.body_triangles = 24;
@@ -172,6 +212,11 @@ int main(void) {
   }
   m.body = NULL, cloth_free(p);
   check(fine && !crossed, "pressed thinner than it is, and let go");
+  return 0;
+}
+
+static int band_test(void) {
+  level();
   /* a band held at every point, and a body that the scene moves up through it and down again: the band gives way, nothing crosses, and it is back at the end */
   static double band[P], under[24];
   for (int i = 0; i < P; i++) band[i] = i < 4 * (N + 1) ? -1 : 0;
@@ -190,6 +235,11 @@ int main(void) {
     check(ok && !through && most > .02 && end < 1e-3, "a held band that a body is moved through gives way and comes back");
     cloth_free(e);
   }
+  return 0;
+}
+
+static int solids(void) {
+  level();
   /* a soft bar held at both ends: its middle falls freely until the ends pull on it, g t t / 2 */
   enum { L = 16, B = 4 * (L + 1) };
   static double bar[3 * B], grab[B], q[2][3 * B]; static int skin[3 * (8 * L + 4)], of[8 * L + 4];
@@ -241,7 +291,25 @@ int main(void) {
   }
   printf("     %.3g mm from the middle, processor and card %.3g mm apart\n", 1e3 * strays, 1e3 * mean(x, y));
   check(strays < .00225 && mean(x, y) < 1e-4, "it stays between them");
-  cloth_free(a), cloth_free(b), cloth_free(c), free(state);
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  setvbuf(stdout, NULL, _IOLBF, 4096);
+  printf("%s", cloth_devices());
+  if (strncmp(cloth_devices(), CARD_, strlen(CARD_))) return puts("SKIP no card here"), 77;
+  const struct { const char *name; int (*test)(void); } cases[] = {
+    {"fall", fall}, {"slope", slope}, {"press", press}, {"band", band_test}, {"solids", solids}
+  };
+  int ran = 0;
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+    if (argc > 1 && strcmp(argv[1], cases[i].name)) continue;
+    setup();
+    printf("running %s\n", cases[i].name);
+    if (cases[i].test()) bad++;
+    ran++;
+  }
+  if (!ran || argc > 2) return puts("FAIL unknown card test"), 1;
   puts(bad ? "FAIL" : "pass");
-  return bad;
+  return bad != 0;
 }

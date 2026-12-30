@@ -348,9 +348,10 @@ struct Kernels {
 #define S3(name) kernel void name(GIVEN, SHARED) { ON; ME.name(W(0), W(1), W(2), sh); }
 #define S4(name) kernel void name(GIVEN, SHARED) { ON; ME.name(W(0), W(1), W(2), W(3), sh); }
 K3(begin) K1(blow) K2(boxes) K1(roomy) K1(refit) K2(raise) K1(clean) K1(search) K2(spans) K1(caught) K1(stays) K2(ties) K1(crammed) K3(place) K1(owners) K1(ownersFill)
-K1(touchUp) K1(stick) K1(tally) K1(tallyFill) K1(settle) K2(merge) K1(bunches) K1(rubPoints) K1(rubTouches) K4(shortenFirst) K4(shortenAgain) K1(settleAllow) K1(plots) K1(finish) K1(places) K1(strains)
+K1(touchUp) K1(remember) K1(stick) K1(tally) K1(tallyFill) K1(settle) K2(merge) K1(bunches) K1(rubPoints) K1(rubTouches) K4(shortenFirst) K4(shortenAgain) K1(settleAllow) K1(plots) K1(finish) K1(testLinks) K1(places) K1(strains)
 K1(means) K1(tensions) K1(volumes) K1(flocks) K1(cubes) K1(handed) K1(forces) K1(meetings) K0(wake) K1(unstick) K1(turn) K0(inner) K0(innerMany) K0(hung) K0(acrossCorner) K2(downCorner) K1(forcesCorner) K3(go) K0(judged) K2(easeStart) K2(easePull) K3(easeMove) K2(easeEnd) K0(drift) K0(drifted)
 S0(tallyBlocks) S0(tallyStarts) S0(waken) K1(across) K2(between) S3(line) K2(rest) K2(up) S4(left) S1(drifting)
+K1(fasten)
 kernel void top(GIVEN) { ON; ME.top(w); }
 kernel void pace(GIVEN) { ON; ME.pace(W(0), W(1), W(2), W(3), W(4), W(5), W(6)); }
 kernel void note(GIVEN) { ON; ME.note(W(0), W(1), W(2), W(3), W(4), W(5), W(6), W(7), W(8), W(9), W(10)); }

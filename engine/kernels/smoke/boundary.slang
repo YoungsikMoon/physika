@@ -22,7 +22,7 @@ void smoke_boundary(uint3 tid:SV_DispatchThreadID) {
     inlet[i]=0;
     if(c.sinks!=0) sink[i]=0;
     if(c.burn>0) heating[i]=0;
-    expansionRate[i]=c.burn>0 ? beforeEmission[i].z : 0;
+    expansionRate[i]=(c.burn>0 || c.flameLow>0) ? beforeEmission[i].z : 0;
     int3 x=key(keys,i/512)+local(i);
     for(uint a=0;a<3;++a)
         for(uint side=0;side<2;++side) {

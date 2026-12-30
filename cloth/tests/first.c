@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
  * A card that the library brings no machine code for: its driver compiles, for up to a minute. That can be stopped at once, who comes next waits
- * for the same one, and the program may end meanwhile. Passes without a card. LEAVE as an argument: ends right after the stop. */
+ * for the same one, and the program may end meanwhile. Skipped without a card. LEAVE as an argument: ends right after the stop. */
 #include "../include/physika_cloth.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +19,7 @@ static void check(int ok, const char *what) { printf("%s %s\n", ok ? "ok  " : "F
 int main(int count, char **word) {
   (void)word;
   setenv("CUDA_CACHE_DISABLE", "1", 1); /* as on the first day. The driver looks at it once */
-  if (strncmp(cloth_devices(), "cuda", 4)) return puts("no card from NVIDIA here"), 0;
+  if (strncmp(cloth_devices(), "cuda", 4)) return puts("SKIP no card from NVIDIA here"), 77;
   double rest[] = {0, 0, 1, 1, 0, 1, 0, 1, 1}, x[9];
   int tri[] = {0, 1, 2};
   cloth_fabric f = {.density = .2, .warp = 1000, .weft = 1000, .shear = 30, .bend_warp = 1e-5, .bend_weft = 1e-5, .friction = .4, .thickness = 1e-3};

@@ -12,6 +12,7 @@ Names and units are those of the header. A call gives up Python's lock while it 
 so that other threads go on."""
 import atexit
 import ctypes as C
+import re
 import numpy as np
 
 _i, _d, _p, _s = C.c_int, C.c_double, C.c_void_p, C.c_size_t
@@ -38,21 +39,21 @@ Scene = _struct('Scene', ('size', _s), *((k, _i) for k in (
     *((k, _p) for k in 'strut strut_length strut_pull strut_push ghost body body_triangle body_friction'.split()),
     ('body_thickness', _d), ('blown', _p), ('between', _p), ('body_number', _i),
     *((k, _p) for k in 'seam_break hold_break strut_break solid'.split()), ('solids', _i),
-    *((k, _p) for k in 'solid_of body_layer mass drag strut_damping hold_damping times away same'.split()))
+    *((k, _p) for k in 'solid_of body_layer mass drag strut_damping hold_damping times away same velocity body_grip interior strut_crush strut_lip mass_area self_contact'.split()))
 Press = _struct('Press', ('push', _d * 3), ('pressure', _d), ('gas', _d), ('filling', _d), ('more', _d))
 Options = _struct('Options', ('size', _s), ('device', C.c_char_p), ('threads', _i), ('steps', _i), ('count', _i), ('go_on', _GO_ON), ('user', _p))
 Motion = _struct('Motion', ('size', _s), ('seconds', _d), ('target', _p), ('body', _p), ('gravity', _d * 3), ('wind', _d * 3),
-                 ('air', _d), ('press', _p), ('presses', _i), ('pull', _p), ('settle', _p))
-Report = _struct('Report', ('size', _s), *((k, _i) for k in 'steps unsolved crossed through'.split()), ('gap', _d), ('seconds', _d), ('parted', _i))
+                 ('air', _d), ('press', _p), ('presses', _i), ('pull', _p), ('settle', _p), ('stream', _p), ('magnetic', _p))
+Report = _struct('Report', ('size', _s), *((k, _i) for k in 'steps unsolved crossed through'.split()), ('gap', _d), ('seconds', _d), ('parted', _i), ('conflict', _i))
 
 # Shape of each array, and which count it gives.
-_SCENE = dict(rest=('f8', 3, 'points'), start=('f8', 3, 'points'), triangle=('i4', 3, 'triangles'), grain=('f8', 3, 'triangles'),
+_SCENE = dict(mass_area=('f8', 1, 'triangles'), strut_lip=('u1', 1, 'struts'), strut_crush=('f8', 1, 'struts'), interior=('i4', 1, 'points'), velocity=('f8', 3, 'points'), rest=('f8', 3, 'points'), start=('f8', 3, 'points'), triangle=('i4', 3, 'triangles'), grain=('f8', 3, 'triangles'),
               fabric_of=('i4', 1, 'triangles'), shrink=('f8', 1, 'triangles'), hold=('f8', 1, 'points'), seam=('i4', 2, 'seams'), seam_force=('f8', 1, 'seams'), seam_break=('f8', 1, 'seams'), hold_break=('f8', 1, 'points'), strut_break=('f8', 1, 'struts'),
               strut=('i4', 2, 'struts'), strut_length=('f8', 1, 'struts'), strut_pull=('f8', 1, 'struts'), strut_push=('f8', 1, 'struts'),
               ghost=('u1', 1, 'triangles'), body=('f8', 3, 'body_points'), body_triangle=('i4', 3, 'body_triangles'),
               body_friction=('f8', 1, 'body_points'), body_layer=('f8', 1, 'body_points'), blown=('f8', 1, 'triangles'), solid_of=('i4', 1, 'triangles'),
               mass=('f8', 1, 'points'), drag=('f8', 1, 'points'), strut_damping=('f8', 1, 'struts'), hold_damping=('f8', 1, 'points'), times=('f8', 3, 'triangles'), same=('i4', 1, 'points'))
-_MOTION = dict(target='points', body='body_points', pull='points')
+_MOTION = dict(target='points', body='body_points', pull='points', stream='points', magnetic='points')
 
 
 class Error(RuntimeError):
@@ -73,11 +74,11 @@ def _scene(fabric, scene):
             continue
         if key == 'solid': # a dict or some of them
             solids = [value] if isinstance(value, dict) else list(value)
-            keep.append((Solid * len(solids))(*(Solid(**k) for k in solids)))
+            keep.append((Solid * len(solids))(*(Solid(**{k: v for k, v in row.items() if k != 'name'}) for row in solids)))
             s.solids, value = len(solids), C.addressof(keep[-1])
-        if key in ('between', 'away'): # a row for each fabric and solid
+        if key in ('between', 'away', 'self_contact', 'body_grip'): # a row for each fabric and solid
             a, n = np.ascontiguousarray(value, 'f8'), len(fabrics) + (1 if isinstance(solid, dict) else len(solid))
-            if a.shape != (n, n if key == 'between' else 2):
+            if a.shape != {'between': (n, n), 'away': (n, 2), 'self_contact': (n, 2), 'body_grip': (n,)}[key]:
                 raise ValueError(f'{key}: {a.shape} for {n} fabrics and solids')
             keep.append(a)
             value = a.ctypes.data
@@ -101,7 +102,9 @@ class Library:
         q = self.q = C.CDLL(str(path))
         for name, gives, *takes in (
                 ('new', _p, C.POINTER(Scene), C.POINTER(Options)), ('step', _i, _p, C.POINTER(Motion), C.POINTER(Report)),
-                ('read', None, _p, _p, _p), ('save', _s, _p, _p, _s), ('load', _i, _p, _p, _s), ('free', None, _p),
+                ('breaks', None, _p, _p), ('read', None, _p, _p, _p), ('save', _s, _p, _p, _s), ('load', _i, _p, _p, _s), ('free', None, _p),
+                ('enclosed', _i, _i, _p, _i, _p, _i, _p),
+                ('loose', None, _p, _p),
                 ('cuts', _i, C.POINTER(Scene)), ('full', _i, _i, _p, _i, _p, _p, _p), ('tangled', _i, _p, _p), ('volume', _d, _p, _i), ('crossed', _i, _p, _i, _p, _i, _p, _i), ('error', C.c_char_p), ('version', C.c_char_p), ('device', C.c_char_p, _p), ('devices', C.c_char_p), ('trouble', C.c_char_p), ('preparing', _i), ('leave', None),
                 ('gate_expect', None, _i), ('gate_open', None), ('gate_shut', _i, _d), ('gate_worker', None), ('gate_turn', C.c_longlong), ('gate_rest', None, C.c_longlong, _d),
                 ('gate_pause', None, _d), ('gate_last', None, _p)):
@@ -139,6 +142,15 @@ class Library:
         return full.astype(bool), volume.value
 
 
+    def enclosed(self, points, triangle, query):
+        x = np.ascontiguousarray(points, 'f8').reshape(-1, 3)
+        t = np.ascontiguousarray(triangle, 'i4').reshape(-1, 3)
+        p = np.ascontiguousarray(query, 'f8').reshape(-1, 3)
+        found = self.q.cloth_enclosed(len(x), x.ctypes.data, len(t), t.ctypes.data, len(p), p.ctypes.data)
+        if found < 0:
+            raise Error(self.error())
+        return bool(found)
+
     def crossed(self, x, triangle, other):
         """How many pairs of a triangle and one of the others go through each other."""
         x, a, b = np.ascontiguousarray(x, 'f8'), np.ascontiguousarray(triangle, 'i4'), np.ascontiguousarray(other, 'i4')
@@ -154,12 +166,17 @@ class Cloth:
     def __init__(self, lib, fabric, device, threads, steps, count, go_on, scene):
         self.lib = lib
         s, sizes, keep = _scene(fabric, scene) # keep: what s points at
-        self.count = {k: sizes.get(k, 0) for k in ('points', 'body_points')}
+        self.count = {k: sizes.get(k, 0) for k in ('points', 'body_points', 'struts')}
         self.go_on = go_on, asked(go_on, lib.q) # lives as long as the solver
         o = Options(size=C.sizeof(Options), device=device.encode() if device else None, threads=threads, steps=steps, count=count, **self.go_on[1])
         self.solver = lib.q.cloth_new(C.byref(s), C.byref(o))
         if not self.solver:
             text = lib.error()
+            if grid := re.fullmatch(r'solid (\d+) at point \d+: (Cell Size .+)', text):
+                solids = scene['solid']
+                row = solids if isinstance(solids, dict) else solids[int(grid[1]) - 1]
+                if name := row.get('name'):
+                    text = f'{name} — {grid[2]}'
             raise Stopped() if text == 'stopped' else Error(text)
 
     def step(self, seconds, **motion):
@@ -201,6 +218,11 @@ class Cloth:
         """What does the work: a key of Library.devices."""
         return self.lib.q.cloth_device(self.solver).decode(errors='replace')
 
+    def breaks(self):
+        events = np.empty((self.count['struts'], 3))
+        self.lib.q.cloth_breaks(self.solver, events.ctypes.data)
+        return events
+
     def read(self):
         x, v = np.empty((2, self.count['points'], 3))
         self.lib.q.cloth_read(self.solver, x.ctypes.data, v.ctypes.data)
@@ -212,6 +234,12 @@ class Cloth:
         if self.lib.q.cloth_tangled(self.solver, is_.ctypes.data) < 0:
             raise Error(self.lib.error())
         return is_ > 0
+
+    def loose(self):
+        """Skin points on solids where the grid misses a thin connection."""
+        points = np.empty(self.count['points'], 'u1')
+        self.lib.q.cloth_loose(self.solver, points.ctypes.data)
+        return points > 0
 
     def volume(self, solid=0):
         """How much room a solid takes now, over that at rest. Below 0: there is no such solid."""

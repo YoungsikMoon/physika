@@ -3,6 +3,9 @@
 #include "forces.h"
 #include "force_eval.h"
 #include "force_eval.cpp"
+#include "field_bound.h"
+#include "kernels/laws/fluid.h"
+#include <cfloat>
 
 namespace physika::world {
 using namespace core;
@@ -144,9 +147,9 @@ FluidFields fluid_fields(const Tables &inputs, const Assets &assets, int64_t tic
   out.records.reserve(128ull*t.count());
   out.payload.reserve(fluidPayloadLimit);
   auto origin=t.get<float>("grid_origin",3);
-  float scale=*t.get<float>("velocity_scale"), rate=*t.get<float>("impulse_rate");
-  require(scale>0 && rate>0 && rate<=10000);
-  float header[]{origin[0],origin[1],origin[2],scale,rate};
+  float extent=*t.get<float>("domain_extent"), rate=*t.get<float>("frame_rate"), push=0;
+  require(extent>0 && rate>0 && rate<=10000);
+  float header[]{origin[0],origin[1],origin[2],extent,rate};
   append(out.payload,header,sizeof(header));
   for (uint32_t row=0;row<t.count();++row) {
     auto f=decode_field(t,assets,row);
@@ -163,24 +166,27 @@ FluidFields fluid_fields(const Tables &inputs, const Assets &assets, int64_t tic
         for (auto component:f.geometry[j])
           out.maxGuideSpeed=std::max(out.maxGuideSpeed,std::abs(component));
     } else {
-      // Bound the sum before Blender's component clamp. Positive Flow
-      // is limited to stopping the cell in the field evaluator.
-      // Singular and unbounded fields still have the component clamp.
-      float cap=rate*rate;
-      float weight=f.weight*(f.points() ? f.geometry.size()/2 : 1);
-      float magnitude=(std::abs(f.strength)+std::abs(f.noise))/f.fps;
-      if (f.type=="WIND") {
-        float axis=std::max({1.f,std::abs(f.axis[0]),std::abs(f.axis[1]),std::abs(f.axis[2])});
-        if (f.points()) for (size_t i=1;i<f.geometry.size();i+=2)
-          for (float x:f.geometry[i]) axis=std::max(axis,std::abs(x));
-        magnitude*=axis;
-      } else if (f.type=="TURBULENCE") magnitude*=2;
-      else if (f.type=="CHARGE" || f.type=="LENNARDJ") magnitude=0;
-      else if (f.type!="FORCE" || f.inverse_square) magnitude=INFINITY;
-      if (f.flow<0 || f.distance.power<0 || f.radial.power<0 || !std::isfinite(magnitude))
-        out.maxAcceleration=cap;
-      else {
-        out.maxAcceleration=std::min(cap,out.maxAcceleration+.2f*cap*weight*magnitude);
+      // Bound the push of all fields for the time step. A single one
+      // without a bound leaves the limit of the law itself.
+      // No cell is further from a place than from the corner, plus the diagonal.
+      float reach=0;
+      auto include=[&](std::array<float,3> x) {
+        for (int k=0;k<3;++k) x[k]-=origin[k];
+        reach=std::max(reach,std::sqrt(x[0]*x[0]+x[1]*x[1]+x[2]*x[2]));
+      };
+      include({f.origin[0],f.origin[1],f.origin[2]});
+      for (size_t j=0;j<f.geometry.size();j+=f.points() ? 2 : 1) include(f.geometry[j]);
+      float sources=f.points() ? float(f.geometry.size()/2) : 1.f;
+      push+=field_bound(f,reach+1.74f*extent)*sources;
+      out.maxAcceleration=fluidAcceleration(std::min(push,FLT_MAX),extent,rate);
+      if (f.type=="TURBULENCE") {
+        // Typical component acceleration acting through one eddy, v² = 2 a L.
+        // Sum the kinetic energies of independent fields over all three axes.
+        float length=std::min(extent,f.size>0 ? f.size : 1.f);
+        float rms=stirringRms*f.weight*std::hypot(f.strength+noiseMean*f.noise,noiseWidth*f.noise/std::sqrt(3.f));
+        // Points of a single field use the same phase and can reinforce.
+        float acceleration=fluidAcceleration((rms/f.fps)*sources,extent,rate);
+        out.stirringSpeed=std::hypot(out.stirringSpeed,std::sqrt(6.f*acceleration*length));
       }
     }
     require(out.payload.size()+12ull*f.geometry.size()+256<=fluidPayloadLimit);

@@ -34,17 +34,21 @@ typedef struct hair_scene {
   hair_fibre fibre;
   const double *thick;         /* a point: times the diameter. NULL: 1 */
   const double *stands_for;    /* a hair: how many real ones. NULL: 1 */
-  double hold;                 /* 1: the drawn groom is what is seen with its weight on. 0: without weight, it sinks */
+  double hold;                 /* 1: stiffen the lock and balance the drawn groom under gravity. 0: fibre alone, drawn without weight */
   double gravity[3];           /* m/s2, the weight that `hold` means */
   const double *stay;          /* a point, 1/s2: a spring to its drawn place on the skin, N a kg and m. NULL: 0 */
-  const double *body;          /* 3 a point, at the start. Closed pieces, or with normals to the side where hair is */
+  const double *body;          /* 3 a point, at the start. Closed pieces, faces outwards, or open ones, whose faces may look either way */
   const int *body_triangle;    /* 3 each */
   double gap;                  /* m, kept from bodies. Hair drawn closer stays as close. 0: .001 */
+  int root_condition;          /* 0: groom, 1: free, 2: position only, 3: first segment follows the skin exactly */
+  const hair_fibre *fibres;    /* a hair in caller order. NULL: fibre for all */
+  const int *conditions;       /* a hair. NULL: root_condition for all */
 } hair_scene;
 
 typedef struct hair_options {
   size_t size;
-  const char *device;          /* as in cloth_options */
+  const char *device;          /* a name from cloth_devices, or NULL to choose by the work in a step.
+                                  The choice stays fixed. An unavailable named device is an error. */
   int threads;
   int steps;                   /* a call at least, 0: 384 a second */
   double tolerance;            /* m: a step is solved when nothing moves further in a round. 0: a hundredth of `gap` */
@@ -63,6 +67,10 @@ typedef struct hair_motion {
   double wind[3];              /* m/s */
   const double *pull;          /* m/s2, 3 a point, on top of gravity: any other field. NULL: none */
   const double *breeze;        /* m/s, 3 a point, on top of wind: air that doesn't move alike everywhere. NULL: none */
+  int springs;
+  const int *spring_point;     /* a guide point per spring */
+  const double *spring;        /* 9 a spring: pull and push (N/m per fibre), length (m), world XYZ at start and end */
+  const double *spring_limit;  /* 2 a spring: maximum force (N) and extension (m), zero means unlimited */
 } hair_motion;
 
 typedef struct hair_report {
@@ -72,14 +80,23 @@ typedef struct hair_report {
   int through;                 /* points inside a body at the end */
   double rounds;               /* a step, mean */
   double seconds;              /* of work */
+  int turned;                  /* segments times steps that were turned to keep them out of a body, after the solve */
+  int caught;                  /* distinct hairs caught at any check during this call, including those that started inside */
+  int caught_hair;             /* one of these hairs, -1: none */
+  double longest_command_ms;   /* Metal GPU time of the longest buffer in this call, zero elsewhere */
 } hair_report;
 
 typedef struct hair_solver hair_solver;
+/* Checkpoints require the same row layout (processor or card). */
 /* NULL if it can't, cloth_error() says why. The calls give CLOTH_OK, CLOTH_FAILED or CLOTH_STOPPED. */
 CLOTH_API hair_solver *hair_new(const hair_scene *, const hair_options *);
 CLOTH_API int hair_step(hair_solver *, const hair_motion *, hair_report *);
+/* 3 a spring in caller order: first rejected step (1-based), start fraction and signed extension in m.
+ * Zero if intact. Supply zero stiffness for failed links on subsequent calls. */
+CLOTH_API void hair_breaks(const hair_solver *, double *events);
 CLOTH_API void hair_read(const hair_solver *, double *position, double *velocity); /* 3 a point, either may be NULL */
 CLOTH_API size_t hair_save(const hair_solver *, void *to, size_t room);            /* as cloth_save */
+/* Resume with identical guide offsets, initial point coordinates and ordered collider faces. */
 CLOTH_API int hair_load(hair_solver *, const void *from, size_t bytes);
 CLOTH_API const char *hair_device(const hair_solver *);
 CLOTH_API void hair_free(hair_solver *);

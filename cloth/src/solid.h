@@ -6,14 +6,20 @@
 #pragma once
 #include "cloth.h"
 #include "lids.h"
+#include "part.h"
 #include <climits>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
 namespace cloth {
+inline double gridRows(double length, double width) {
+  return std::max(1., std::ceil(length / width - 1e-6));
+}
+
 class Fill {
 public:
   // What is inside of `skin`, whose cubes get sides of about `size`. Parts may overlap.
@@ -25,7 +31,10 @@ public:
         for (int a = 0; a < 3; a++)
           lo[a] = std::min(lo[a], rest[k][a]), hi[a] = std::max(hi[a], rest[k][a]);
     for (int a = 0; a < 3; a++) {
-      n[a] = std::max(1., std::ceil((hi[a] - lo[a]) / h - 1e-6));
+      double rows = gridRows(hi[a] - lo[a], h);
+      if (rows > 1e8)
+        throw std::runtime_error("the cubes in a solid are too small for its size");
+      n[a] = int(rows);
       from[a] = (lo[a] + hi[a]) / 2 - n[a] * h / 2;
     }
     if (double(n[0]) * n[1] * n[2] > 1e8)
@@ -45,6 +54,7 @@ public:
   int broken = 0; // lines that find the skin open
   int loose = 0;  // pieces of more than a cube that hang on nothing, though the skin around them is one: what joins them is too thin for these cubes
 
+  struct Unsupported : std::runtime_error { using std::runtime_error::runtime_error; };
   // The corners of the cube that holds the matter next to p, a point of the skin whose outside is along `out`.
   std::array<double, 8> hang(V3 p, V3 out, std::array<int, 8> &to) const {
     V3 q = (p - from) * (4 / h), in = q - out * .5;
@@ -62,7 +72,7 @@ public:
               least = l, best = c;
           }
     if (best < 0)
-      throw std::runtime_error("a point of a solid's skin has nothing inside next to it");
+      throw Unsupported("a point of a solid's skin has nothing inside next to it");
     to = cell[best];
     V3 u = (p - node[to[0]]) * (1 / h);
     return shape(&u.x);
@@ -428,7 +438,7 @@ private:
 
 // Which body each triangle is the skin of, from 0 on. One body is what hangs together, what cuts it and what lies in it: the wall of a hollow
 // belongs to the skin around it. The letters of a word are several.
-inline std::vector<int> bodies(const std::vector<V3> &x, const std::vector<Tri> &tri, const std::vector<int> &same) {
+inline std::vector<int> bodies(const std::vector<V3> &x, const std::vector<Tri> &tri, const std::vector<int> &same, std::map<int, int> *within = nullptr) {
   std::vector<int> root(x.size());
   std::iota(root.begin(), root.end(), 0);
   auto find = [&](int i) {
@@ -498,6 +508,22 @@ inline std::vector<int> bodies(const std::vector<V3> &x, const std::vector<Tri> 
   number.clear();
   for (size_t t = 0; t < tri.size(); t++)
     of[t] = number.insert({find(tri[t][0]), int(number.size())}).first->second;
+  // The same winding trees that group nested skins tell which material
+  // encloses a requested point. Opposite windings cancel in a hollow.
+  if (within)
+    for (auto &[i, body] : *within) {
+      std::map<int, double> winding;
+      for (auto &part : skin)
+        if (part.box.holds(x[i])) {
+          look(part);
+          winding[of[part.tri.front()]] += part.wind(x[i]);
+        }
+      for (auto [id, turns] : winding)
+        if (std::abs(turns) > .5)
+          body = id;
+      if (body < 0)
+        throw std::runtime_error("interior: point " + std::to_string(i) + " is outside its solid");
+    }
   return of;
 }
 
@@ -570,11 +596,37 @@ inline std::vector<std::pair<double, double>> thickness(const std::vector<V3> &x
 // Fills the skins that the last Scene::skin triangles are. Adds the cubes and their corners, which go between
 // the cloth's points and the body's. `stuff` of each of these triangles; those of the same stuff that
 // make one body are filled together, each body with cubes of its own size.
-inline void fill(Scene &s, const std::vector<int> &stuff) {
+inline void fill(Scene &s, const std::vector<int> &stuff, const int *interior = nullptr,
+                 std::vector<V3> *velocity = nullptr, const std::vector<double> &seamBreak = {},
+                 size_t pointLimit = cardPoints) {
   if (int(stuff.size()) != s.skin)
     throw std::runtime_error("stuff: wrong count");
   const int c = s.cloth, first = s.sheet.size() - s.skin;
   s.weld.resize(c), std::iota(s.weld.begin(), s.weld.end(), 0);
+  struct Body {
+    int stuff = 0;
+    int loose = 0; // pieces already separate at the last accepted size
+    std::vector<Tri> tri;
+    std::vector<int> inside;
+    std::vector<std::pair<int, int>> weld;
+    size_t bare = 0, actual = 0;
+    Box box;
+    double area = 0, room = 0, longest = 0, size = 0, previous = 0;
+    bool limited = false;
+    double estimate(double h) const { return (std::abs(room) / h + area / 2) / (h * h); }
+    double even(double h) const { return longest / gridRows(longest, h); }
+    std::pair<double, double> grid(double minimum) const {
+      const V3 d = box.hi - box.lo;
+      double h = even(std::max(size, minimum));
+      if (actual && h == size)
+        return {0, double(actual)};
+      double x = gridRows(d.x, h), y = gridRows(d.y, h), z = gridRows(d.z, h);
+      return {x * y * z, (x + 1) * (y + 1) * (z + 1)};
+    }
+  };
+  constexpr double most = 1.5e7; // places in a grid
+  std::vector<Body> pieces;
+  std::vector<V3> points = s.rest; // followed by the extra points of all lids
   std::vector<V3> more, begin; // the corners of the cubes at rest, and where they start
   for (int m = 0; m < int(s.stuffs.size()); m++) {
     auto &q = s.stuffs[m];
@@ -584,47 +636,49 @@ inline void fill(Scene &s, const std::vector<int> &stuff) {
     for (int t = 0; t < s.skin; t++)
       if (stuff[t] == m)
         whole.push_back(s.sheet[first + t]);
-    if (whole.empty())
+    std::map<int, int> within;
+    if (interior)
+      for (int i = 0; i < c; i++)
+        if (interior[i] == m) within.emplace(i, -1);
+    if (whole.empty()) {
+      if (!within.empty()) throw std::runtime_error("interior: solid has no skin");
       continue;
+    }
     Lids lids(s.rest, whole, true);
     for (size_t t = 0, k = 0; t < stuff.size(); t++)
-      if (stuff[t] == m) {
+      if (stuff[t] == m)
         whole[k] = s.sheet[first + t] = lids.tri[k], k++;
-        for (int i : s.sheet[first + t])
-          s.weld[i] = lids.same[i];
-      }
     // Its bodies: the triangles that are seen, with their lids behind them.
-    struct Body { std::vector<Tri> tri; size_t bare = 0; double area = 0, room = 0; Box box; };
     std::vector<Body> body;
-    auto of = bodies(lids.x, lids.tri, lids.same);
+    auto of = bodies(lids.x, lids.tri, lids.same, &within);
     for (size_t t = 0; t < of.size(); t++) {
       body.resize(std::max<size_t>(body.size(), of[t] + 1));
       auto &e = body[of[t]];
       auto &[i, j, k] = lids.tri[t];
       e.tri.push_back(lids.tri[t]), e.room += dot(lids.x[i] - lids.x[0], cross(lids.x[j] - lids.x[0], lids.x[k] - lids.x[0])) / 6;
-      if (t < whole.size())
+      if (t < whole.size()) {
         e.bare++, e.area += norm(cross(lids.x[j] - lids.x[i], lids.x[k] - lids.x[i])) / 2;
+        for (int a : lids.tri[t])
+          if (lids.same[a] != a)
+            e.weld.emplace_back(a, lids.same[a]);
+      }
       for (int k : lids.tri[t])
         e.box.add(lids.x[k]);
     }
-    double room = 0, area = 0;
-    for (auto &e : body)
-      room += std::abs(e.room), area += e.area;
+    for (auto [i, id] : within)
+      body[id].inside.push_back(i);
     for (auto &e : body) {
-      const std::vector<Tri> skin(e.tri.begin(), e.tri.begin() + e.bare);
       const V3 wide = e.box.hi - e.box.lo;
       const double longest = std::max({wide.x, wide.y, wide.z});
-      if (skin.empty())
+      if (!e.bare)
         continue;
-      auto even = [&](double h) { return longest / std::ceil(longest / h - 1e-6); };
-      const double most = 1.5e7; // places in a grid
       // As large as the triangles, but three across where it is thin (a tenth of the matter may be thinner). Many are slow and
       // hardly truer, and how finely a skin is cut says nothing about what is in it (the rounded edge of a letter): 4,000 are enough
       // where that leaves three across, and 10,000 unless they'd be wider than one and a half times what is thin. A strip that hangs by its
       // end is .9 to 1.2 times as stiff as a beam with those, .8 to 1.1 with such as it is thick, but 2 and 6 with 2 and 3 times that.
       double h = q.size;
       if (!(h > 0)) {
-        h = std::max(sqrt(4 / sqrt(3.) * e.area / skin.size()), longest / 200);
+        h = std::max(sqrt(4 / sqrt(3.) * e.area / e.bare), longest / 200);
         double sum = 0, all = 0, thin = 0;
         auto thick = thickness(lids.x, e.tri, e.bare);
         for (auto &[w, l] : thick) // by the matter that is there: a fin has much skin, but it's little of the whole
@@ -635,41 +689,287 @@ inline void fill(Scene &s, const std::vector<int> &stuff) {
             break;
           }
         h = std::max(h, std::cbrt(wide.x * wide.y * wide.z / most));
-        for (double n; (n = room / (h * h * h) + area / 2 / (h * h)) > 70000 || (n > 10000 && h < 1.5 * thin) || (n > 4000 && h < thin / 3);)
+        for (double n; (n = e.estimate(h)) > 70000 || (n > 10000 && h < 1.5 * thin) || (n > 4000 && h < thin / 3);)
           h *= 1.02;
       }
-      h = even(h);
-      auto in_ = std::make_unique<Fill>(lids.x, e.tri, h);
-      // Did they find all there is? A wire is easily missed, and what joins two lumps. Then finer ones, if that helps.
-      for (double l = h; !(q.size > 0) && (in_->loose || in_->volume < std::abs(e.room) / 4);) {
-        l = even(l * .6);
-        if (in_->cell.size() * std::pow(h / l, 3) > 100000 || wide.x * wide.y * wide.z / (l * l * l) > most)
-          break;
-        if (auto finer = std::make_unique<Fill>(lids.x, e.tri, l); !finer->loose && finer->volume >= std::abs(e.room) / 4)
-          in_ = std::move(finer), h = l;
+      for (size_t t = e.bare; t < e.tri.size(); t++)
+        for (int &i : e.tri[t])
+          if (i >= int(s.rest.size()))
+            i += int(points.size() - s.rest.size());
+      e.stuff = m, e.longest = longest, e.size = h;
+      pieces.push_back(std::move(e));
+    }
+    points.insert(points.end(), lids.x.begin() + s.rest.size(), lids.x.end());
+  }
+
+  auto drawnPoints = [&] {
+    Parting parts(s);
+    if (!s.seams.empty()) {
+      // The same grids must still fit when the tearable edges open.
+      parts.seam = seamBreak;
+      parts.start();
+      for (int i = 0; i < int(parts.edge.size()); i++)
+        parts.gone[i] = parts.canOpen(i);
+    }
+    return size_t(parts.joined().count());
+  };
+  auto weld = [&](const Body &e) {
+    // A point shared by materials can have a twin in just one of them.
+    for (size_t k = 0; k < e.bare; k++)
+      for (int i : e.tri[k])
+        s.weld[i] = i;
+    for (auto [i, j] : e.weld)
+      s.weld[i] = j;
+  };
+  // An explicit grid cannot be coarsened. Bound it before even the first
+  // scan line is allocated. Count each island in its own box, with space
+  // for at least one cell per automatic island (cut to fit below).
+  size_t drawn = c;
+  std::vector<const Body *> manual;
+  for (auto &e : pieces)
+    if (s.stuffs[e.stuff].size > 0)
+      manual.push_back(&e);
+  auto checkGrid = [&](size_t other) {
+    double largest = 0;
+    for (auto e : manual)
+      largest = std::max(largest, e->longest);
+    auto fits = [&](double minimum) {
+      double points = drawn + other;
+      for (auto e : manual) {
+        auto [places, corners] = e->grid(minimum);
+        if (places > most)
+          return false;
+        points += corners;
       }
+      return points <= pointLimit;
+    };
+    if (!fits(0)) {
+      double low = 0, high = largest;
+      // The smallest common floor on the requested widths. Round up to
+      // the six significant digits read back from the Blender panel.
+      for (int i = 0; i < 64; i++) {
+        double mid = (high + low) * .5;
+        (fits(mid) ? high : low) = mid;
+      }
+      double unit = std::pow(10., std::floor(std::log10(high)) - 5);
+      double minimum = std::ceil(high / unit) * unit;
+      auto show = [](double x) {
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text << x;
+        return text.str();
+      };
+      auto worst = manual.front();
+      for (auto e : manual)
+        if (e->size < minimum && (worst->size >= minimum || e->grid(0).second > worst->grid(0).second))
+          worst = e;
+      throw std::runtime_error("solid " + std::to_string(worst->stuff + 1) + " at point " +
+          std::to_string(worst->tri.front()[0]) + ": Cell Size " + show(s.stuffs[worst->stuff].size) +
+          " m exceeds the grid budget. " + (fits(largest) ? "Use at least " + show(minimum) +
+          " m for each manual Cell Size." : "Even one cell per solid won't fit. Reduce the scene."));
+    }
+  };
+  if (!manual.empty()) {
+    for (auto &e : pieces)
+      weld(e);
+    drawn = drawnPoints();
+    checkGrid(8 * (pieces.size() - manual.size()));
+  }
+
+  auto attach = [&](const Body &e, const std::vector<Tri> &skin, const Fill &in, double h) {
+    const int base = c + more.size(), hung = s.hangs.size();
+    const auto &q = s.stuffs[e.stuff];
+    // The skin hangs on the cubes at its points, by springs that give a tenth as much as the cube behind them does
+    // when pressed, with no way out to the sides: measured by how it stretches, a ball that hits the floor sank into its own skin. Where a
+    // triangle is larger than a cube, what presses on the middle of it has to arrive there, too. It does so as softly as
+    // matter under a patch of that size: the cubes bend between the corners, which a flat triangle doesn't show.
+    // A corner of triangles hangs on one cube only, that behind most of what is around it: from two it would tie those together.
+    std::map<int, std::vector<std::pair<double, Scene::Hang>>> corner;
+    const double press = q.young * (1 - q.poisson) / (1 + q.poisson) / (1 - 2 * q.poisson), firm = 10 * press / h, held = 3 * press / h;
+    // Where the skin is held the cubes feel its springs: three times as firm as a cube is enough there, a bar hangs as far to 1 % and takes half the rounds.
+    for (auto &t : skin) {
+      V3 p[3] = {s.rest[t[0]], s.rest[t[1]], s.rest[t[2]]}, z = cross(p[1] - p[0], p[2] - p[0]) * .5;
+      double l = norm(z); // the area
+      if (!(l > 0))
+        continue;
+      auto hold = [&](std::array<double, 3> w, double k) {
+        Scene::Hang e{};
+        std::array<int, 8> to;
+        auto g = in.hang(p[0] * w[0] + p[1] * w[1] + p[2] * w[2], z * (1 / l), to);
+        for (int k = 0; k < 3; k++)
+          e.v[k] = s.weld[t[k]], e.w[k] = w[k];
+        for (int k = 0; k < 8; k++)
+          e.v[3 + k] = base + to[k], e.w[3 + k] = -g[k];
+        e.k = 0;
+        for (int j = 0; j < 3; j++)
+          if (w[j] == 1) {
+            const int i = s.weld[t[j]];
+            e.v[0] = e.v[1] = e.v[2] = i, e.w[0] = 1, e.w[1] = e.w[2] = 0;
+            for (auto &[sum, other] : corner[i])
+              if (std::equal(e.v.begin() + 3, e.v.end(), other.v.begin() + 3))
+                return void(sum += k);
+            return void(corner[i].push_back({k, e}));
+          }
+        e.k = k, s.hangs.push_back(e);
+      };
+      int a = 0; // the longest side is that from a to b
+      double most = 0;
+      for (int k = 0; k < 3; k++) {
+        double e = norm(p[k] - p[(k + 1) % 3]);
+        if (e > most)
+          most = e, a = k;
+        hold({double(k == 0), double(k == 1), double(k == 2)}, (!s.pinned.empty() && s.pinned[t[k]] ? held : firm) * l / 3);
+      }
+      const bool still = !s.pinned.empty() && s.pinned[t[0]] && s.pinned[t[1]] && s.pinned[t[2]]; // held flat: nothing bends
+      int b = (a + 1) % 3, d = (a + 2) % 3, rows = std::max(1., std::ceil(2 * l / most / h - .5)), long_ = std::ceil(most / h - .5);
+      for (int j = 0; long_ > 1 && j < rows; j++) {
+        double up = (j + .5) / rows, wide = 1 - up;
+        int many = std::max(1., std::ceil(long_ * wide - .5));
+        for (int i = 0; i < many; i++) {
+          std::array<double, 3> w;
+          w[d] = up, w[a] = wide * (i + .5) / many, w[b] = wide - w[a];
+          hold(w, (still ? held : press / most) * l * 2 * wide / rows / many);
+        }
+      }
+    }
+    // A material point is supported by the same trilinear cell basis
+    // as a skin corner. All inertia remains on the integration cells.
+    for (int i : e.inside) {
+      Scene::Hang link{};
+      std::array<int, 8> nodes;
+      auto weights = in.hang(s.rest[i], {}, nodes);
+      link.v[0] = link.v[1] = link.v[2] = i;
+      link.w[0] = 1;
+      for (int j = 0; j < 8; j++)
+        link.v[3+j] = base + nodes[j], link.w[3+j] = -weights[j];
+      corner[i].push_back({firm * h * h, link});
+    }
+    // The ordered map has exactly the original points bound to this body,
+    // including interior material points and only one copy of welded ones.
+    s.skins.push_back({base, base + int(in.node.size()), {}, in.loose});
+    for (auto &[i, all] : corner) {
+      s.skins.back().points.push_back(i);
+      auto most = std::max_element(all.begin(), all.end(), [](auto &a, auto &b) { return a.first < b.first; });
+      for (auto &q : all)
+        most->second.k += q.first;
+      most->second.k = std::min(most->second.k, (!s.pinned.empty() && s.pinned[i] ? held : firm) * h * h); // not more than on a whole side of that cube, or it is firm for nothing
+      s.hangs.push_back(most->second);
+    }
+    for (size_t k = hung; k < s.hangs.size(); k++)
+      s.hangs[k].k *= q.shrink; // areas against lengths
+  };
+
+  // Only one grid's cutting tables need to be in memory at once.
+  const size_t cells = s.cells.size(), hangs = s.hangs.size(), skins = s.skins.size(), speeds = velocity ? velocity->size() : 0;
+  size_t keep = pointLimit;
+  for (bool firstCut = true;; firstCut = false) {
+    size_t fixed = 0, corners = 0, automatic = 0;
+    for (auto &e : pieces) {
+      const int m = e.stuff;
+      auto &q = s.stuffs[m];
+      const std::vector<Tri> skin(e.tri.begin(), e.tri.begin() + e.bare);
+      weld(e);
+      const V3 wide = e.box.hi - e.box.lo;
+      const double longest = e.longest;
+      const double initial = e.even(e.size);
+      double h = initial;
+      // A missing neck leaves two pieces. A missing tail can leave just
+      // one, so also check that every point can be attached.
+      const size_t hung = s.hangs.size();
+      auto in_ = std::make_unique<Fill>(points, e.tri, h);
+      const size_t initialCells = in_->cell.size();
+      const double volume = wide.x * wide.y * wide.z;
+      auto bind = [&] {
+        if (in_->cell.empty())
+          return false;
+        try {
+          attach(e, skin, *in_, h);
+          return true;
+        } catch (const Fill::Unsupported &) {
+          s.hangs.resize(hung);
+          return false;
+        }
+      };
+      auto support = [&] {
+        while (!(q.size > 0) && (firstCut || (e.previous > 0 && h > e.previous))) {
+          if (in_->loose <= e.loose && in_->volume >= std::abs(e.room) / 4 && bind())
+            return true;
+          if (firstCut) {
+            double next = e.even(h * .6);
+            // Estimate from the original cut and keep it if finer grids
+            // run out. A missed neck needn't strand any skin.
+            if (initialCells * std::pow(initial / next, 3) > 100000 || volume / (next * next * next) > most) {
+              if (h != initial) {
+                h = initial;
+                in_ = std::make_unique<Fill>(points, e.tri, h);
+              }
+              break;
+            }
+            h = next;
+          } else {
+            // Restore rows one at a time up to the last successful cut.
+            // The other bodies share the remaining space.
+            e.limited = true;
+            h = std::max(e.previous, longest / (std::round(longest / h) + 1));
+          }
+          in_ = std::make_unique<Fill>(points, e.tri, h);
+        }
+        return bind();
+      };
+      if (!support())
+        throw std::runtime_error("solid " + std::to_string(m + 1) + " at point " +
+            std::to_string(skin.front()[0]) + ": the grid cannot support the whole skin");
+      e.size = h, e.loose = in_->loose;
       const Fill &in = *in_;
-      if (in.cell.empty())
-        throw std::runtime_error("a solid has no inside");
-      const int base = c + more.size(), hung = s.hangs.size();
+      if (q.size > 0)
+        e.actual = in.node.size();
+      else
+        automatic += in.node.size();
+      if (q.size > 0 || e.limited)
+        fixed += in.node.size();
+      // Once this cut cannot fit, finish counting without storing the
+      // remaining cells and attachments. After the first pass we also
+      // know the exact space taken by the welded skin.
+      corners += in.node.size();
+      if (corners > keep) {
+        s.hangs.resize(hung);
+        s.skins.pop_back();
+        continue;
+      }
+      const int base = c + more.size();
       more.insert(more.end(), in.node.begin(), in.node.end());
-      if (!s.start.empty()) { // as the skin does, by the affine map that is nearest to what it does
+      // Fit the skin's affine motion separately for each connected solid.
+      // A rotating body has v = translation + omega x p even between corners.
+      if (!s.start.empty() || velocity) {
         std::vector<char> seen(c, 0);
-        V3 from, to;
-        double n = 0;
+        std::vector<int> surface;
+        V3 from;
         for (auto &t : skin)
           for (int i : t)
             if (!seen[i])
-              seen[i] = 1, from += s.rest[i], to += s.start[i], n++;
-        from = from * (1 / n), to = to * (1 / n);
-        M3 a = eye(1e-12 * longest * longest * n), b = eye(0), back;
-        for (int i = 0; i < c; i++)
-          if (seen[i])
-            a += outer(s.rest[i] - from, s.rest[i] - from), b += outer(s.start[i] - s.rest[i] - (to - from), s.rest[i] - from);
+              seen[i] = 1, surface.push_back(i), from += s.rest[i];
+        double n = surface.size();
+        from = from * (1 / n);
+        M3 a = eye(1e-12 * longest * longest * n), back;
+        for (int i : surface)
+          a += outer(s.rest[i] - from, s.rest[i] - from);
         if (!inverse(a, back))
           throw std::runtime_error("a solid has no inside");
-        for (V3 p : in.node)
-          begin.push_back(p + (to - from) + b * (back * (p - from)));
+        auto extend = [&](auto value, auto put) {
+          V3 mean;
+          for (int i : surface)
+            mean += value(i);
+          mean = mean * (1 / n);
+          M3 b = eye(0);
+          for (int i : surface)
+            b += outer(value(i) - mean, s.rest[i] - from);
+          for (V3 p : in.node)
+            put(p, mean + b * (back * (p - from)));
+        };
+        if (!s.start.empty())
+          extend([&](int i) { return s.start[i] - s.rest[i]; }, [&](V3 p, V3 d) { begin.push_back(p + d); });
+        if (velocity)
+          extend([&](int i) { return (*velocity)[i]; }, [&](V3, V3 v) { velocity->push_back(v); });
       }
       for (size_t k = 0; k < in.cell.size(); k++) {
         auto v = in.cell[k];
@@ -677,69 +977,35 @@ inline void fill(Scene &s, const std::vector<int> &stuff) {
           i += base;
         s.cells.push_back({v, m, h, in.place[k]});
       }
-      // The skin hangs on the cubes at its points, by springs that give a tenth as much as the cube behind them does
-      // when pressed, with no way out to the sides: measured by how it stretches, a ball that hits the floor sank into its own skin. Where a
-      // triangle is larger than a cube, what presses on the middle of it has to arrive there, too. It does so as softly as
-      // matter under a patch of that size: the cubes bend between the corners, which a flat triangle doesn't show.
-      // A corner of triangles hangs on one cube only, that behind most of what is around it: from two it would tie those together.
-      std::map<int, std::vector<std::pair<double, Scene::Hang>>> corner;
-      const double press = q.young * (1 - q.poisson) / (1 + q.poisson) / (1 - 2 * q.poisson), firm = 10 * press / h, held = 3 * press / h;
-      // Where the skin is held the cubes feel its springs: three times as firm as a cube is enough there, a bar hangs as far to 1 % and takes half the rounds.
-      for (auto &t : skin) {
-        V3 p[3] = {s.rest[t[0]], s.rest[t[1]], s.rest[t[2]]}, z = cross(p[1] - p[0], p[2] - p[0]) * .5;
-        double l = norm(z); // the area
-        if (!(l > 0))
-          continue;
-        auto hold = [&](std::array<double, 3> w, double k) {
-          Scene::Hang e{};
-          std::array<int, 8> to;
-          auto g = in.hang(p[0] * w[0] + p[1] * w[1] + p[2] * w[2], z * (1 / l), to);
-          for (int k = 0; k < 3; k++)
-            e.v[k] = s.weld[t[k]], e.w[k] = w[k];
-          for (int k = 0; k < 8; k++)
-            e.v[3 + k] = base + to[k], e.w[3 + k] = -g[k];
-          e.k = 0;
-          for (int j = 0; j < 3; j++)
-            if (w[j] == 1) {
-              const int i = s.weld[t[j]];
-              e.v[0] = e.v[1] = e.v[2] = i, e.w[0] = 1, e.w[1] = e.w[2] = 0;
-              for (auto &[sum, other] : corner[i])
-                if (std::equal(e.v.begin() + 3, e.v.end(), other.v.begin() + 3))
-                  return void(sum += k);
-              return void(corner[i].push_back({k, e}));
-            }
-          e.k = k, s.hangs.push_back(e);
-        };
-        int a = 0; // the longest side is that from a to b
-        double most = 0;
-        for (int k = 0; k < 3; k++) {
-          double e = norm(p[k] - p[(k + 1) % 3]);
-          if (e > most)
-            most = e, a = k;
-          hold({double(k == 0), double(k == 1), double(k == 2)}, (!s.pinned.empty() && s.pinned[t[k]] ? held : firm) * l / 3);
-        }
-        const bool still = !s.pinned.empty() && s.pinned[t[0]] && s.pinned[t[1]] && s.pinned[t[2]]; // held flat: nothing bends
-        int b = (a + 1) % 3, d = (a + 2) % 3, rows = std::max(1., std::ceil(2 * l / most / h - .5)), long_ = std::ceil(most / h - .5);
-        for (int j = 0; long_ > 1 && j < rows; j++) {
-          double up = (j + .5) / rows, wide = 1 - up;
-          int many = std::max(1., std::ceil(long_ * wide - .5));
-          for (int i = 0; i < many; i++) {
-            std::array<double, 3> w;
-            w[d] = up, w[a] = wide * (i + .5) / many, w[b] = wide - w[a];
-            hold(w, (still ? held : press / most) * l * 2 * wide / rows / many);
-          }
-        }
-      }
-      for (auto &[i, all] : corner) {
-        auto most = std::max_element(all.begin(), all.end(), [](auto &a, auto &b) { return a.first < b.first; });
-        for (auto &q : all)
-          most->second.k += q.first;
-        most->second.k = std::min(most->second.k, (!s.pinned.empty() && s.pinned[i] ? held : firm) * h * h); // not more than on a whole side of that cube, or it is firm for nothing
-        s.hangs.push_back(most->second);
-      }
-      for (size_t k = hung; k < s.hangs.size(); k++)
-        s.hangs[k].k *= q.shrink; // areas against lengths
     }
+    // Only an actual overflow can change another solid's grid. The new
+    // corners are all distinct, but seams and split skin vertices can weld.
+    if (firstCut && manual.empty() && c + corners > pointLimit)
+      drawn = drawnPoints();
+    if (drawn + corners <= pointLimit)
+      break;
+    bool changed = false;
+    if (drawn + fixed < pointLimit) {
+      const double by = std::cbrt(double(corners - fixed) / (pointLimit - drawn - fixed));
+      for (auto &e : pieces)
+        if (!(s.stuffs[e.stuff].size > 0) && !e.limited && e.size < e.longest) {
+          e.previous = e.size;
+          e.size = e.longest / std::max(1., std::floor(e.longest / e.size / by));
+          changed = true;
+        }
+    }
+    // Pieces sharing a grid location without touching need distinct nodes.
+    // Recheck the measured counts before building solver arrays.
+    if (!changed && !manual.empty())
+      checkGrid(automatic);
+    // An automatic scene too large even at its coarsest still runs on the processor.
+    if (!changed && corners == more.size())
+      break;
+    keep = changed ? pointLimit - drawn : corners;
+    more.clear(), begin.clear(), s.cells.resize(cells), s.hangs.resize(hangs), s.skins.resize(skins);
+    s.cells.shrink_to_fit();
+    if (velocity)
+      velocity->resize(speeds);
   }
   for (auto &k : s.cells) {
     const double z = s.stuffs[k.stuff].shrink;

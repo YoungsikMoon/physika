@@ -4,6 +4,13 @@
 // forgotten to ask. Two places where it once did count: a saved state that is met with more distance around the body, so that room is made
 // before anything else, and cloth between two sides that leave it no room just there, by which skin gives way.
 #include "../src/cloth.h"
+#ifdef CARD
+#ifdef __APPLE__
+#include "../src/card/apple.h"
+#else
+#include "../src/card/cuda.h"
+#endif
+#endif
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -45,7 +52,49 @@ static void box(Scene &s, V3 low, V3 top) {
     s.body.push_back({m + t[0], m + t[1], m + t[2]});
 }
 
+// The first three steps press a sheet sideways against a floor. Take away
+// the sideways load, and pull a separate strut past its limit. Discard that
+// trial as in api.cpp. The replay must begin with the old slip, neither
+// zero nor the slip found at the end of the trial.
+static void replay(int card) {
+  Scene s;
+  s.cloth = 5;
+  s.rest = {{0, 0, .001}, {.02, 0, .001}, {0, .02, .001}, {1, 0, 1}, {1, 0, 2},
+            {-.04, -.04, 0}, {.12, -.04, 0}, {-.04, .12, 0}};
+  s.sheet = {{0, 1, 2}}, s.fabrics = {Fabric{}}, s.grain = {{1, 0, 0}}, s.body = {{5, 6, 7}};
+  s.pinned = {0, 0, 0, 1, 1}, s.gravity.x = 2;
+  s.struts = {{3, 4, 1, 100, 100}}, s.limits = {{0, 0, 1.7}};
+  Options o;
+  o.card = card;
+  Solver q(s, o), direct(s, o);
+  double dt = 1. / 384;
+  for (auto p : {&q, &direct}) {
+    for (int j = 0; j < 3; j++)
+      p->step(dt, s.rest);
+    p->gravity().x = 0;
+    p->options().rounds = 1, p->options().halvings = 1;
+  }
+  auto to = s.rest;
+  to[4].z = 3;
+  std::ostringstream before, after;
+  q.save(before);
+  auto undo = q.rollback();
+  auto trial = q.step(dt, to);
+  check(trial.arrived && trial.over.size() == 1 && trial.until >= .5 && trial.until < 1, "overload in the second half");
+  undo();
+  q.save(after);
+  check(before.str() == after.str(), "all checkpoint fields restored after overload");
+  to[4].z = 2 + trial.until;
+  auto a = q.step(dt * trial.until, to), b = direct.step(dt * trial.until, to);
+  double delta = 0;
+  for (int i = 0; i < 3; i++)
+    delta = std::max(delta, norm(q.velocity()[i] - direct.velocity()[i]));
+  printf("     replay differs by %.9g m/s\n", delta);
+  check(a.solved && b.solved && !delta, "a rejected trial leaves no trace on a rubbing sheet");
+}
+
 static void on(int card, const char *name) {
+  replay(card);
   Scene s;
   const int N = 6;
   for (int i = 0; i <= N; i++)
@@ -85,16 +134,19 @@ static void on(int card, const char *name) {
   };
   Solver a(s, o);
   if (const char *why = card ? a.beyond() : nullptr)
-    return void(printf("     no card: %s\n", why));
+    throw std::runtime_error(why);
   for (int k = 0; k < 4; k++)
-    a.step(1e-4, to);
+    if (a.step(1e-4, to).interrupted)
+      printf("     %s: retried warmup %d\n", name, k + 1);
   auto l = lists(state(a));
   const size_t points = l[OF].size() / 12;
   for (int i = 0; i < s.cloth; i++) { // down to where the side is near enough, too
     V3 &x = ((V3 *)l[X].data())[i];
     x.z = .012, ((V3 *)l[V].data())[i] = {};
   }
-  take(a, whole(l)), a.step(1e-4, to);
+  take(a, whole(l));
+  if (a.step(1e-4, to).interrupted)
+    printf("     %s: retried the cut\n", name);
   l = lists(state(a));
   std::vector<char> skin(l[OF].size() / 12);
   for (size_t t = 0; t < l[TRI].size() / 4; t++)
@@ -126,16 +178,43 @@ static void on(int card, const char *name) {
     int differ = 0, first = 0, unsolved = 0, soft = 0;
     double moved = 0, apart = 0;
     const auto start = q.position();
-    auto goal = to;
-    for (int k = 1; k <= steps; k++) {
+    auto goalAt = [&](int k) {
+      auto goal = to;
       for (int j = roof; j < roof + 6; j++)
         goal[j].z = to[j].z + (.06 + up) * std::min(1., 1.5 * k / steps);
+      return goal;
+    };
+    for (int k = 1; k <= steps; k++) {
+      auto goal = goalAt(k);
       Report r = q.step(1 / 96., goal), g = p.step(1 / 96., goal);
+      if (r.interrupted || g.interrupted)
+        printf("     %s: step %d of %d, retried %d/%d times (original/moved point)\n", name, k, steps, r.interrupted, g.interrupted);
       unsolved += !r.solved || r.unfinished, soft += r.soft;
       bool same = r.soft == g.soft && r.solved == g.solved;
+      int point = -1;
       for (int i = 0; i < s.cloth; i++) {
         const V3 u = q.position()[i], v = p.position()[i];
-        same &= !std::memcmp(&u, &v, sizeof u), apart = std::max(apart, norm(u - v)), moved = std::max(moved, norm(u - start[i]));
+        if (point < 0 && std::memcmp(&u, &v, sizeof u)) point = i;
+        apart = std::max(apart, norm(u - v)), moved = std::max(moved, norm(u - start[i]));
+      }
+      same &= point < 0;
+      if (!same && !first) {
+        printf("     %s first difference at step %d: soft %d/%d solved %d/%d unfinished %d/%d, retried %d/%d\n",
+               name, k, r.soft, g.soft, r.solved, g.solved, r.unfinished, g.unfinished, r.interrupted, g.interrupted);
+        if (point >= 0)
+          printf("     position[%d] differs by %.9g m\n", point, norm(q.position()[point] - p.position()[point]));
+        // Replay exactly the original state, without moving the unused point.
+        Solver replay(scene, o);
+        take(replay, whole(l));
+        Report last;
+        for (int step = 1; step <= k; step++)
+          last = replay.step(1 / 96., goalAt(step));
+        auto matches = [&](const Solver &other, const Report &report) {
+          return last.soft == report.soft && last.solved == report.solved &&
+                 !std::memcmp(replay.position().data(), other.position().data(), s.cloth * sizeof(V3));
+        };
+        printf("     original replay %s\n", matches(q, r) ? "matches original only" :
+               matches(p, g) ? "matches moved point only (original differs)" : "differs from both");
       }
       differ += !same, first = !same && !first ? k : first;
     }
@@ -156,14 +235,22 @@ static void on(int card, const char *name) {
   both(flat(.00264, .00941, .02, -.015, -.00196), .0023, 6, -.00091, tight);
 }
 
-int main() {
+int main(int argc, char **argv) try {
   setvbuf(stdout, nullptr, _IOLBF, 1024);
-  on(0, "processor");
-  try {
-    on(1, "card");
-  } catch (std::exception &e) {
-    printf("     no card: %s\n", e.what());
+  if (argc == 2 && !strcmp(argv[1], "processor")) {
+    on(0, "processor");
+  } else {
+#ifdef CARD
+    auto devices = card::cards();
+    if (devices.empty()) return puts("SKIP no card here"), 77;
+    on(devices.front().first + 1, "card");
+#else
+    return puts("SKIP built without card support"), 77;
+#endif
   }
   puts(bad ? "FAIL" : "pass");
   return bad != 0;
+} catch (const std::exception &e) {
+  printf("FAIL %s\n", e.what());
+  return 1;
 }

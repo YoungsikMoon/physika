@@ -10,6 +10,57 @@ import numpy as np
 import physika as pk
 
 
+def seam_surfaces():
+    """USD and Alembic consume the same topology as discrete tear playback."""
+    take = object.__new__(pk.Take)
+    row = dict(name="Banner", vertices=8, triangles=4, tear_welds=[(2, 6, 0), (3, 7, 1)])
+    take.manifest = dict(intent=[], cloth=[row])
+    take._cloth_faces = np.array([(0, 2, 1), (1, 2, 3), (6, 4, 7), (7, 4, 5)])
+    points = np.array([(i, j, 0) for i in range(3) for j in range(2)], dtype='<f4')
+    expanded = np.vstack((points, points[2:4]))
+    take.column = lambda tick, table, key: expanded.tobytes() if key == "P" else np.full(2, tick, '<u4').tobytes()
+    for tick, count in enumerate((6, 8)):
+        (name, vertices, faces), = take.surfaces(tick)
+        assert name == "Banner" and len(vertices) == count
+        expected = take.cloth_surface(tick)
+        np.testing.assert_array_equal(vertices, expected[0])
+        np.testing.assert_array_equal(faces, expected[1])
+
+
+def reusable_arrays():
+    scene = pk.Scene()
+    p = np.zeros(3)
+    a = scene.box("A", position=p, velocity=p, angular_velocity=p)
+    p[0] = 2
+    scene.box("B", position=p)
+    assert not any(v.any() for v in (a.position, a.velocity, a.angular_velocity))
+    vertices = np.eye(3)
+    faces = np.array([[0, 1, 2]])
+    floor = scene.mesh("Floor", vertices, faces, static=True, convex=False)
+    vertices += 1
+    faces[:] = 0
+    np.testing.assert_array_equal(floor.vertices[floor.faces].ravel(), floor.data)
+
+
+def free_spin(root):
+    """A free sphere turns by angular speed times elapsed time, including across whole turns."""
+    fps, rate = 24, 7.0
+    time = np.arange(40 * fps + 1) / fps
+    half = rate * time / 2
+    expected = np.zeros((len(time), 4))
+    expected[:, 2], expected[:, 3] = np.sin(half), np.cos(half)
+    for steps in (1, 4, 16):
+        scene = pk.Scene(fps=fps, gravity=(0, 0, 0), substeps=steps)
+        scene.sphere("Spin", angular_velocity=(0, 0, rate), material=pk.Material(linear_damping=0, angular_damping=0))
+        take = scene.bake(root / f"spin-{steps}.vsim", frames=len(time), threads=1)
+        actual = np.array([take.array(i, "pieces", "orient", width=4)[0] for i in range(len(time))], dtype=float)
+        actual /= np.linalg.norm(actual, axis=1, keepdims=True)
+        # Choose the nearer sign of the quaternion. Chord length resolves tiny errors near zero.
+        actual[(actual * expected).sum(axis=1) < 0] *= -1
+        error = 4 * np.arcsin(np.linalg.norm(actual - expected, axis=1) / 2)
+        assert error.max() < 2e-4, (steps, time[error.argmax()], error.max())  # 0.4 pixels at a 2000 px radius
+
+
 def force_programs(root):
     assert "scene.bake(" in pk.help("bake")["example"]
     for module in ("rigid", "box", "float_box", "force", "fire", "smoke", "fracture", "debris", "cloth", "liquid"):
@@ -43,10 +94,23 @@ def force_programs(root):
             expected = one.column(tick, "pieces", col)
             assert expected == many.column(tick, "pieces", col) == restart.column(tick, "pieces", col)
     assert scene.remove("force", "drag")
+    for hinge in (False, True):
+        scene = pk.Scene(fps=120, substeps=1)
+        top = scene.box("Top", position=(0, 0, .5), mass=1)
+        support = scene.box("Base", position=(0, 0, -.5), static=True)
+        scene.joint("Bond", top, support, break_force=1)
+        if hinge:
+            a = scene.box("A", position=(10, 0, 0))
+            b = scene.box("B", position=(12, 0, 0))
+            scene.joint("Hinge", a, b, kind="HINGE", break_torque=10)
+        take = scene.bake(root / f"compressed-{hinge}.vsim", frames=3, threads=1)
+        assert take.array(2, "links", "broken", "<i8")[0] < 0
+
     joint = pk.Scene(gravity=(0, 0, 0))
     support = joint.box("support", static=True, position=(0, 0, -2))
     rotor = joint.box("rotor", angular_velocity=(0, 0, 2))
     joint.joint("bearing", support, rotor, position=(0, 0, 0), break_torque=1)
+    joint.debris(rotor)
     take = joint.bake(root / "torque.vsim", frames=2, threads=1)
     assert take.array(1, "links", "broken", "<i8")[0] == 1
     assert abs(take.array(1, "events", "angular_impulse", width=3)[0,2]) > .3
@@ -279,6 +343,7 @@ def check_vat(take, root):
 
 
 def test(root):
+    free_spin(root)
     force_programs(root)
     # A one-metre box can sit a long way from its local origin. Its two
     # x coordinates coincide in float32 until the local offset is removed.
@@ -714,16 +779,17 @@ def cloth_take(root):
             raise AssertionError("Invalid wind sample accepted")
     scene.cloth(mesh, pins=[0, 1], wind=(1, 2, 3))
     assert scene.intent()[0]["pins"] == [0, 1]
-    try:
-        scene.bake(root / "banner.vsim", frames=5)
-    except pk.Error as exc:
-        if exc.code != "cloth.gpu":
-            raise
-        print("Skipping cloth device test", exc)
-        return
+    # An ordinary sheet is a required processor check on hosts without a card.
+    scene.bake(root / "banner.vsim", frames=5)
     tear["coupon"](root, tear["cloth"])
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
-        constraints["supported_joints"](Path(tmp))
+    for case in ("supported_joints", "static_rail"):
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            try:
+                constraints[case](Path(tmp))
+            except pk.Error as exc:
+                if exc.code != "cloth.gpu":
+                    raise
+                print(f"SKIP {case} (device unavailable)", flush=True)
     constraints["checks"](root)
     take = pk.Take(root / "banner.vsim")
     report = take.inspect()
@@ -848,13 +914,28 @@ def compare_blender(root):
         assert sorted(len(o.data.polygons) for o in imported) == sorted(len(data[f"f{i}"]) for i in range(12))
 
 
+def licences():
+    """What ran above is ours to give under MIT or Apache-2.0, and the pattern of Turbulence hasn't changed."""
+    from physika.fabric import PERMUTATION
+
+    assert PERMUTATION[:8] == (207, 3, 229, 226, 40, 31, 176, 75) and sorted(PERMUTATION) == list(range(256))
+    loaded = {Path(m.__file__) for name, m in sys.modules.items() if name.partition(".")[0] in ("physika", "physika_cli", "physika_vsim")}
+    assert len(loaded) > 12
+    for path in loaded:
+        assert path.read_text(encoding="utf8").startswith("# SPDX-License-Identifier: MIT OR Apache-2.0\n"), path
+
+
 if "bpy" in sys.modules:
     compare_blender(Path(sys.argv[-1]))
 else:
     with tempfile.TemporaryDirectory() as tmp:
+        seam_surfaces()
+        reusable_arrays()
         liquid_layers(Path(tmp))
         liquid_take(Path(tmp))
         cloth_take(Path(tmp))
         if os.environ.get("BLENDER"):
             parity(Path(tmp))
         test(Path(tmp))
+        licences()
+    print("PASS standalone", flush=True)

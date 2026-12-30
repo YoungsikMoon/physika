@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
-"""Blender's column declarations and host-to-tick mapping for Physika intent 2."""
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Column declarations and host-to-tick mapping for Physika intent 2, shared by Blender and plain Python."""
 from collections import defaultdict
 from fractions import Fraction
 from struct import Struct
@@ -59,9 +59,9 @@ SCHEMAS = {
                            "payload:u32x4 fps:f32 weight:f32 strength:f32 damping:f32 flow:f32 size:f32 noise:f32"),
 }
 SCHEMAS["fluid.field"] = SCHEMAS["rigid.field"] + columns(
-    0, "grid_origin:f32x3:m velocity_scale:f32 impulse_rate:f32")
+    0, "grid_origin:f32x3:m domain_extent:f32:m frame_rate:f32")
 TYPES = {"u8": "u1", "u32": "<u4", "u64": "<u8", "i32": "<i4", "i64": "<i8", "f32": "<f4"}
-LINKS = ("FIXED", "POINT", "HINGE", "SLIDER", "PISTON", "GENERIC", "GENERIC_SPRING", "MOTOR")
+LINKS = ("FIXED", "POINT", "HINGE", "SLIDER", "PISTON", "GENERIC", "GENERIC_SPRING", "MOTOR", "GLUE")
 UNIT = (0, 0, 0, 1)
 
 
@@ -84,45 +84,25 @@ PIECE = Struct("<" + "".join(FORMATS[dtype] * (shape[0] if shape else 1)
 assert PIECE.size == PIECES.itemsize
 
 
-def clock(render, scales, last):
+def tick_duration(render, scale):
     # Recover Blender's decimal fps_base (notably 1.001) from its binary32 storage.
     base = Fraction(str(np.float32(render.fps_base)))
+    return Fraction(scale) * base / render.fps
+
+
+def clock(render, scales, last):
     spans = []
     for k in range(1, last + 1):
         if k in scales or k == 1:
-            dt = str(Fraction(scales.get(k, scales[0])) * base / render.fps)
+            dt = str(tick_duration(render, scales.get(k, scales[0])))
             if not spans or dt != spans[-1]["dt"]:
                 spans.append(dict(ticks=0, dt=dt))
         spans[-1]["ticks"] += 1
     return dict(t0="0", spans=spans)
 
 
-def local_frame(pieces, identifier, anchor):
-    from mathutils import Quaternion, Vector
-    i = identity.row(identifier)
-    x, y, z, w = pieces["orient"][i]
-    inverse = Quaternion((w, x, y, z)).inverted()
-    p = inverse @ (Vector(anchor[:3]) - Vector(pieces["P"][i]))
-    q = inverse @ Quaternion((anchor[6], *anchor[3:6]))
-    return tuple(p), (q.x, q.y, q.z, q.w)
-
-
 class Writer:
-    @staticmethod
-    def allocate(scene, slots, bodies, joints, extra=()):
-        return identity.allocate(scene, slots, bodies, joints, extra)
-
-    @staticmethod
-    def liquid_source(scene, key):
-        from .records import OWNERS
-        return scene[OWNERS][key]
-
-    @staticmethod
-    def liquid_box(obj):
-        from .liquid import _box
-        return _box(obj)
-
-    local_frame = staticmethod(local_frame)
+    """Each host's subclass supplies allocate, liquid_source, liquid_box, impact_geometry and local_frame."""
 
     def __init__(self, scene, slots, bodies, joints, records, first, last):
         from . import physika_vsim
@@ -295,11 +275,6 @@ class Writer:
             data[f"frame_{end}_P"][i], data[f"frame_{end}_orient"][i] = p, q
         for spec, value in zip(SCHEMAS["rigid.joint"][1:], settings, strict=True):
             data[spec["name"]][i] = value
-
-    @staticmethod
-    def impact_geometry(obj):
-        from .impact import impact_geometry
-        return impact_geometry(obj)
 
     def write(self, path, pose_sample):
         self.manifest["clock"] = clock(self.render, self.scales, self.last)

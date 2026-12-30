@@ -1,61 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Shared analytic evaluator. Only particle receivers use host callbacks and owner IDs.
+// Walks the records of the force fields, finds the nearest place of each source and adds up what laws/fields.slang makes of it.
+// Only particle receivers use host callbacks and owner IDs.
 float3 triple(uint i) { return asfloat(uint3(records[i],records[i+1],records[i+2])); }
 float3 vertex(uint i) { return asfloat(uint3(payload[i],payload[i+1],payload[i+2])); }
 float3 unit(float3 v) { float l = length(v); return l > 0 ? v/l : float3(0); }
-float attenuation(float3 r, float x) {
-    if (r.y >= 0 && x > r.y) return 0;
-    return pow(1 + max(0., x-r.x), -r.z);
-}
-float fieldWeight(uint r,float weight,uint falloff,int side,float3 n,float3 offset,float z,float dist) {
-    if (z*side<0) return 0;
-    float w=weight*attenuation(triple(r+21),falloff==0 ? dist : abs(z));
-    if (falloff==1) w*=attenuation(triple(r+24),length(offset-n*z));
-    if (falloff==2) w*=attenuation(triple(r+24),acos(clamp(dot(n,unit(offset)),-1.,1.))*57.29578);
-    return w;
-}
-// 48-bit Blender LCG, in three limbs to avoid requiring shaderInt64.
-uint draw(inout uint3 s) {
-    uint a = s.x*0xe66du + 11;
-    uint b = s.y*0xe66du + s.x*0xdeecu + (a>>16);
-    uint carry = (b < s.y*0xe66du ? 65536u : 0u) + (b>>16);
-    uint c = s.z*0xe66du + s.y*0xdeecu + s.x*5 + carry;
-    s = uint3(a,b,c) & 65535u;
-    return (s.z<<15) | (s.y>>1);
-}
-#ifdef PARTICLE_DYNAMICS
-// Jump ahead in the same 48-bit stream without serializing the workgroup.
-// Each limb is 16 bits. Multiplication discards terms above bit 47.
-uint3 compose48(uint3 x,uint3 m,uint3 c) {
-    uint a=x.x*m.x+c.x;
-    uint b=x.y*m.x+(a>>16)+c.y;
-    uint d=b+x.x*m.y;
-    uint e=x.z*m.x+x.y*m.y+x.x*m.z+c.z+(d>>16);
-    return uint3(a,d,e)&65535u;
-}
-uint3 randomAt(uint seed,uint skip) {
-    uint3 value=uint3(0x330e,seed&65535u,seed>>16);
-    uint3 scale=uint3(0xe66d,0xdeec,5),offset=uint3(11,0,0);
-    while(skip>0) {
-        if((skip&1)!=0) value=compose48(value,scale,offset);
-        offset=compose48(offset,scale,offset);
-        scale=compose48(scale,scale,uint3(0));
-        skip>>=1;
-    }
-    return value;
-}
-float3 randomVector(inout uint3 rng) {
-    uint x=draw(rng);
-    uint y=draw(rng);
-    uint z=draw(rng);
-    return float3(x,y,z)/2147483648.;
-}
-#endif
-float jitter(inout uint3 s, float amplitude) {
-    int r = int((draw(s)+1)%128);
-    float divisor = 1 + float(draw(s))/2147483648.;
-    return float(r>64 ? r : -r)/divisor*amplitude/128;
-}
+#include "laws/random.slang"
+// Improved noise (Perlin 2002) over the lattice of a permutation of 256 numbers, about -1 to 1.
 float perlin(uint permutation, float3 p) {
     if (!isfinite(dot(p,p))) return asfloat(0x7fc00000u);
     float3 base = floor(p), d = p-base;
@@ -78,8 +28,29 @@ float perlin(uint permutation, float3 p) {
     }
     return sum;
 }
-float octaves(uint perm, float3 p) {
-    return (4*perlin(perm,p)+2*perlin(perm,p*2)+perlin(perm,p*4))/7;
+#include "laws/fields.slang"
+FieldSettings fieldAt(uint field) {
+    uint r=32*field,flags=records[r+6];
+    FieldSettings f;
+    f.kind=records[r]; f.shape=records[r+1]; f.falloff=records[r+2]; f.side=asint(records[r+5]);
+    f.inverseSquare=(flags&1)!=0; f.flat=(flags&2)!=0;
+    f.seed=records[r+7];
+    f.rate=asfloat(records[r+8]); f.weight=asfloat(records[r+9]);
+    f.strength=asfloat(records[r+10]); f.damping=asfloat(records[r+11]); f.flow=asfloat(records[r+12]);
+    f.size=asfloat(records[r+13]); f.noise=asfloat(records[r+14]);
+    f.distance=triple(r+21); f.radial=triple(r+24); f.permutation=records[r+27];
+    return f;
+}
+// How the source of a field with one place lies to p.
+FieldPlace placeOf(uint field,float3 p) {
+    uint r=32*field;
+    FieldPlace place;
+    place.at=p; place.centre=p-triple(r+15); place.axis=triple(r+18);
+    place.reach=place.centre; place.normal=place.axis; place.sourceSize=0; place.source=0; place.looked=0;
+    float3 along=place.axis*dot(place.axis,place.reach);
+    if(records[r+1]==shapeLine) place.reach-=along;
+    if(records[r+1]==shapePlane) place.reach=along;
+    return place;
 }
 float3 segment(float3 a, float3 b) {
     float3 ab = b-a;
@@ -96,34 +67,28 @@ float3 triangle(float3 a,float3 b,float3 c) {
 }
 float3 evaluateFields(uint fieldCount,float3 p,float3 v,float3 total,
                       uint mode,uint i,uint count,float dt) {
-#if defined(PARTICLE_RECEIVERS) && !defined(PARTICLE_DYNAMICS)
-    float3 magnetic=0;
-    float resistance=0;
-#endif
+    Push sum={float3(0),float3(0),0,0};
 #ifndef PARTICLE_RECEIVERS
     float3 guided=0;
     float coupling=0;
     float guideWeight=0, coverage=0;
-    float3 velocity=v;
-    float flowDamping=0;
     p+=vertex(0);
-    v*=asfloat(payload[3]);
 #endif
     for (uint field=0;field<fieldCount;++field) {
         uint r=field*32;
-        uint type=records[r], shape=records[r+1], falloff=records[r+2];
+        uint type=records[r], shape=records[r+1];
 #if defined(PARTICLE_RECEIVERS) && !defined(PARTICLE_DYNAMICS)
         uint lo=records[r+3], hi=records[r+4];
-        if ((lo|hi)!=0 && ids[2*i]==lo && ids[2*i+1]==hi) { total=0; break; }
+        if ((lo|hi)!=0 && ids[2*i]==lo && ids[2*i+1]==hi) {
+            total=0;
+            sum.force=sum.magnetic=0; sum.resistance=0;
+            break;
+        }
 #endif
         if (type==0) continue;
-        int side=asint(records[r+5]);
-        uint flags=records[r+6], seed=records[r+7];
-        uint3 rng=uint3(0x330e,seed&65535,seed>>16);
-        float fps=asfloat(records[r+8]), weight=asfloat(records[r+9]);
-        float flow=asfloat(records[r+12]), size=asfloat(records[r+13]), noise=asfloat(records[r+14]);
+        float weight=asfloat(records[r+9]), size=asfloat(records[r+13]);
         float3 origin=triple(r+15), axis=triple(r+18);
-        uint perm=records[r+27], geo=records[r+28], vertices=records[r+29];
+        uint geo=records[r+28], vertices=records[r+29];
 #ifndef PARTICLE_RECEIVERS
         if (type==10 && shape==7) {
             // Surface guide. Triangle positions alternate with vertex velocities.
@@ -196,155 +161,83 @@ float3 evaluateFields(uint fieldCount,float3 p,float3 v,float3 total,
             }
             continue;
         }
-        bool points=shape>=3 && shape<=6, curve=shape==8 || shape==10;
-        bool pointForce=shape==0 || shape==4;
-        uint sources=points ? vertices/2 : 1;
-        if (shape==3 && type==5) sources=min(sources,1u);
-        uint first=0;
+        FieldSettings settings=fieldAt(field);
+        bool points=shape>=shapePoints && shape<=shapeParticlePlane;
 #ifdef PARTICLE_DYNAMICS
-        if(points) {
-            sources=vertices/3;
-            if(sources>0 && type==5 && asfloat(payload[geo+8])!=0) {
-                first=i%sources;
-                sources=first+1;
-            }
-        }
-        if(noise>0) {
-            uint stage=cfg[5]==2 ? i : 2*drawIndex(i)+uint(mode==3);
-            uint draws=type==5 || type==9 ? 4 : 2;
-            rng=randomAt(seed,stage*(sources-first)*draws);
-        }
-#endif
-        for (uint j=first;j<sources;++j) {
-            float3 n=axis, delta=p-origin;
-            float sourceRadius=0;
-            if (points) {
-#ifdef PARTICLE_DYNAMICS
-                uint row=geo+9*j;
-                if(asfloat(payload[row+7])==0) continue;
-                sourceRadius=asfloat(payload[row+6]);
+        const uint stride=9;
+        Receiver receiver={v,sizes[i],i,uint(mode==3)};
 #else
-                uint row=geo+6*j;
+        const uint stride=6;
+#ifdef PARTICLE_RECEIVERS
+        Receiver receiver={v,0,ids[2*i],0};
+#else
+        Receiver receiver={v*(fluidSight/asfloat(payload[3])),0,0,0};
 #endif
-                delta=p-vertex(row);
-                n=vertex(row+3);
-            } else if (shape>=7) {
+#endif
+        uint sources=points ? 3*vertices/stride : 1, first=0;
+        bool paired=type==fieldHarmonic && shape==shapePoints;
+#ifdef PARTICLE_DYNAMICS
+        paired=points && sources>0 && type==fieldHarmonic && asfloat(payload[geo+8])!=0;
+#endif
+        if(paired && sources>0) {
+            first=min(pairedSource(receiver.number,sources),sources-1);
+            sources=first+1;
+        }
+        for (uint j=first;j<sources;++j) {
+            FieldPlace place=placeOf(field,p);
+            place.source=j;
+            if (points) {
+                uint row=geo+stride*j;
+#ifdef PARTICLE_DYNAMICS
+                if(asfloat(payload[row+7])==0) continue;
+                place.sourceSize=asfloat(payload[row+6]);
+#endif
+                place.reach=p-vertex(row);
+                place.normal=vertex(row+3);
+            } else if (shape>=shapeSurface) {
                 float best=3.402823466e38;
-                bool edge=shape>=9;
+                bool edge=shape>=shapeEdges;
                 for (uint h=0;h<vertices;h+=edge ? 2 : 3) {
                     uint a0=geo+3*h;
                     float3 a=vertex(a0)-p,b=vertex(a0+3)-p,c=edge ? a : vertex(a0+6)-p;
-                    float3 d=edge ? -segment(a-v,b-v) : -triangle(a-v,b-v,c-v);
+                    float3 d=edge ? -segment(a,b) : -triangle(a,b,c);
                     if (dot(d,d)<best) {
                         best=dot(d,d);
-                        delta=d-v;
-                        n=unit(edge ? a-b : cross(b-a,c-a));
+                        place.reach=d;
+                        place.normal=unit(edge ? a-b : cross(b-a,c-a));
                     }
                 }
-            } else if (shape==1 || (shape==2 && type==3)) delta-=n*dot(n,delta);
-            else if (shape==2) delta=n*dot(n,delta);
-            float3 offset=curve ? delta : p-origin;
-            float z=dot(n,offset), dist=length(delta);
-            float w=fieldWeight(r,weight,falloff,side,n,offset,z,dist);
-            if (!(w>0)) continue;
+            }
+            float share=fieldShare(settings,place);
+            if (!(share>0)) continue;
 #ifdef PARTICLE_RECEIVERS
             if (mode==1) {
-                float3 query=(flags&4)!=0 ? p-n*dot(n,p) : p;
+                float3 query=(records[r+6]&4)!=0 ? p-axis*dot(axis,p) : p;
                 uint a=4*(i*sources+j);
                 result[a]=query.x; result[a+1]=query.y; result[a+2]=query.z; result[a+3]=1;
                 continue;
             }
-#endif
-            float strength=asfloat(records[r+10]), damping=asfloat(records[r+11]);
-            if (noise>0) {
-                strength+=jitter(rng,noise);
-                if (type==5 || type==9) damping+=jitter(rng,noise);
-            }
-            float k=strength*w/fps;
-            float3 force=0;
-#ifdef PARTICLE_RECEIVERS
-            if (type==11 || type==12) {
+            if (type==fieldTexture || type==fieldFluidFlow) {
                 uint s=4*(mode==2 ? i*sources+j : field*count+i);
-                force=float3(samples[s],samples[s+1],samples[s+2]);
-                if (type==12) force=(force/fps-v*flow)*samples[s+3];
-                else if ((flags&2)!=0) force-=n*dot(n,force);
-                total+=force*(w*strength);
-                continue;
+                place.looked=float4(samples[s],samples[s+1],samples[s+2],samples[s+3]);
             }
 #endif
-            if (type==10) force=delta/fps;
-            if (type==2) force=n*k;
-            if (type==1 && dist>0) {
-                if ((flags&1)!=0) k=dist<1.192093e-7 ? 0 : k/(dist*dist);
-                force=delta*(k/dist);
-            }
-            if (type==3) {
-                if (pointForce) force=unit(cross(n,delta))*(k*dist);
-                else {
-                    float3 a=curve ? n : axis, tangent=cross(a,offset)*k;
-                    force=tangent+cross(a,tangent)*(strength*w)-v;
-                }
-            }
-            if (type==4) {
-                float3 direction=unit(pointForce || shape==1 || shape==5 ? cross(n,delta) : n);
-#if defined(PARTICLE_RECEIVERS) && !defined(PARTICLE_DYNAMICS)
-                if (mode==4) magnetic+=direction*(strength*w);
-                else
-#endif
-                force=cross(v,direction)*(strength*w);
-            }
-            if (type==5) {
-                total+=(unit(delta)*size-delta)*k-v*(2*damping*sqrt(abs(strength)));
-                continue;
-            }
-#ifdef PARTICLE_DYNAMICS
-            if (type==7 && dist>0) {
-                float ratio=(sizes[i]+sourceRadius)/dist;
-                float cube=ratio*ratio*ratio;
-                float sixth=cube*cube;
-                force=delta*(strength*min(2.,sixth*(sixth-1)/dist));
-            }
-#endif
-            if (type==9) {
-                float rate=w*(min(strength,2.)*length(v)*fps+min(damping,2.));
-#if defined(PARTICLE_RECEIVERS) && !defined(PARTICLE_DYNAMICS)
-                if (mode==4 && rate>0) resistance+=rate;
-                else
-#endif
-                total-=v*rate;
-                continue;
-            }
-            if (type==8) {
-                float3 a=(flags&2)!=0 ? p : offset+(curve ? n : axis);
-                if (size!=0) a/=size;
-                force=float3(octaves(perm,a),octaves(perm,a.yzx),octaves(perm,a.zxy))*k;
-            }
-#ifdef PARTICLE_RECEIVERS
-            total+=force-v*(w*flow);
-#else
-            total+=force;
-            flowDamping+=w*flow;
-#endif
+            Push push=fieldPush(settings,place,receiver,share);
+            sum.force+=push.force; sum.resistance+=push.resistance; sum.quadratic+=push.quadratic; sum.magnetic+=push.magnetic;
         }
     }
 #ifdef PARTICLE_RECEIVERS
 #ifndef PARTICLE_DYNAMICS
     if (mode==4) {
         uint b=3*(count+i);
-        result[6*count+i]=resistance;
-        result[b]=magnetic.x; result[b+1]=magnetic.y; result[b+2]=magnetic.z;
+        result[6*count+i]=sum.resistance;
+        result[b]=sum.magnetic.x; result[b+1]=sum.magnetic.y; result[b+2]=sum.magnetic.z;
+        return total+sum.force;
     }
 #endif
-    return total;
+    return total+sum.force-v*sum.resistance+cross(v,sum.magnetic);
 #else
-    // Blender limits the sum to one world unit per frame on each axis.
-    // Distribute that impulse over the solver's subdivisions.
-    float fps=asfloat(payload[4]);
-    // Limit the step to the local Flow relaxation time. Scale the whole
-    // residual so a cell at terminal speed stays in equilibrium.
-    float relaxation=.2*fps*fps*dt*asfloat(payload[3])*flowDamping;
-    total=(total-v*flowDamping)/max(1.,relaxation);
-    float3 kick=clamp(.2*total,-1.,1.)*(fps*fps*dt);
-    return lerp(kick,guided-velocity,coupling);
+    float3 kick=fluidKick(sum,v,dt,asfloat(payload[3]),asfloat(payload[4]));
+    return lerp(kick,guided-v,coupling);
 #endif
 }

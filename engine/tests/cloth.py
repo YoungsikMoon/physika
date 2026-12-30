@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+from refusal import refused
+
 
 def solve(text, valid=True, remedy=None):
     with tempfile.TemporaryDirectory() as tmp:
@@ -116,14 +118,14 @@ for frame in range(16):
 
 # A continuation pose can be far from the bind origin. An untouched
 # frame-zero sample must retain the authored float through localization.
-assert solve("B2 1 1 1 0 1 30 10 50 0\n1 .001 0 0 0 0 0 0\n"
-             "1024 0 0 1 0 0 0 0\n0 0 0\nX 1e-5 0 0 0 0 0\n") == [
+assert solve("B4 1 1 1 0 1 30 10 50 0\n1 .001 0 0 0\n"
+             "1024 0 0 1 0 0 0\n0 0 0\nX 1e-5 0 0 0 0 0\n") == [
                  struct.unpack("<3f", struct.pack("<3f", 1e-5, 0, 0))]
 
 # A fixed plane clips the apex of a shallow tet. Separating the
 # surface alone would push the apex through its pinned base.
 solve("""B3 2 7 5 1 1 60 4 32 0
-4 .001 0 0 0 0 0 0
+4 .001 0 0 0 0
 3 .001 0 0
 0 0 0 1 0 0
 1 0 0 1 0 0
@@ -143,16 +145,16 @@ solve("""B3 2 7 5 1 1 60 4 32 0
 
 # Tiny positive strength must leave a hard attachment hard. Its product
 # with dt squared underflows in binary32 at this sampling rate.
-assert solve("B2 1 1 1 0 2 1920 32 512 0\n1 .000001 0 0 0 0 0 0\n"
-             "0 0 0 1 0 0 0 0\n0 0 0\nL 1\n0 4294967295 0 4294967295 0 0\n"
+assert solve("B4 1 1 1 0 2 1920 32 512 0\n1 .000001 0 0 0\n"
+             "0 0 0 1 0 0 0\n0 0 0\nL 1\n0 4294967295 0 4294967295 0 0\n"
              "1e-37 0 0 0 0 0 0\n0 0 0 0 0 -9.81\n1e-37 0 0 0 0 0 0\n") == [(0, 0, 0)] * 2
 
 
-# A welded B2 singleton has one shared point, despite three index slots.
-assert solve("""B2 2 2 2 0 2 30 10 50 0
-1 .001 0 0 0 0 0 0
+# A welded B4 singleton has one shared point, despite three index slots.
+assert solve("""B4 2 2 2 0 2 30 10 50 0
+1 .001 0 0 0
 1 .001 0 0
-0 0 0 1 0 0 0 0
+0 0 0 1 0 0 0
 0 0 0
 0 0 0
 1 1 1
@@ -614,8 +616,8 @@ with tempfile.TemporaryDirectory() as tmp:
 # triangle. Segment endpoints and the face perimeter miss it entirely.
 def drop(points, query):
     n = len(points)
-    text = f"B2 2 {n+3} 2 0 5 10 10 300 0\n{n} .001 0 0 0 0 0 0\n3 .005 0 0\n"
-    text += "".join(f"{a} {b} .08 1 0 0 0 0\n" for a,b in points)
+    text = f"B4 2 {n+3} 2 0 5 10 10 300 0\n{n} .001 0 0 0\n3 .005 0 0\n"
+    text += "".join(f"{a} {b} .08 1 0 0 0\n" for a,b in points)
     floor = "-.1 -.1 0\n.1 -.1 0\n0 .1 0\n"
     text += floor + f"{query}\n{n} {n+1} {n+2}\n"
     return text + ("0 0 0 0 0 -9.81 0 0 0 0 0 0\n" + floor)*4
@@ -660,8 +662,8 @@ solve(head + floor + tail.replace(floor, floor.replace(" 0\n", " -.1\n")))
 
 
 def pair(plastic=0, mass=1, damping=0, k=1000):
-    return (f"B2 1 2 1 1 31 30 12 100 {plastic}\n2 .001 0 0 0 0 0 0\n"
-            f"0 0 0 1 1 0 0 0\n1 0 0 {mass} 0 0 0 0\n0 1 1\n0 1 .7 {k} {k} {damping} 1\n" +
+    return (f"B4 1 2 1 1 31 30 12 100 {plastic}\n2 .001 0 0 0\n"
+            f"0 0 0 1 1 0 0\n1 0 0 {mass} 0 0 0\n0 1 1\n0 1 .7 {k} {k} {damping}\n" +
             "".join(f"0 0 0 0 0 0 {min(i,8)*.01} 0 0\n" for i in range(1,31)))
 
 
@@ -678,8 +680,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 def pulse(rate, plastic):
     # Each frame covers an integral number of fixed elastic steps.
-    text = (f"B2 1 2 1 1 {rate+1} {rate} {360//rate} 100 {plastic}\n2 .001 0 0 0 0 0 0\n"
-            "0 0 0 1 1 0 0 0\n1 0 0 1 0 0 0 0\n0 1 1\n0 1 1 10000 10000 10 1\n")
+    text = (f"B4 1 2 1 1 {rate+1} {rate} {360//rate} 100 {plastic}\n2 .001 0 0 0\n"
+            "0 0 0 1 1 0 0\n1 0 0 1 0 0 0\n0 1 1\n0 1 1 10000 10000 10\n")
     for i in range(rate):
         text += f"0 0 0 {1100 if i<rate//30 else 0} 0 0 0 0 0\n"
     return solve(text)[1::2]
@@ -709,60 +711,25 @@ with tempfile.TemporaryDirectory() as tmp:
 
 
 # Substeps much smaller than a world-coordinate ULP still accumulate.
-fall = ("B2 1 1 1 0 11 30 256 512 0\n1 .000001 0 0 0 0 0 0\n"
-        "0 0 10000 1 0 0 0 0\n0 0 0\n" + "0 0 0 0 0 -9.81\n"*10)
+fall = ("B4 1 1 1 0 11 30 256 512 0\n1 .000001 0 0 0\n"
+        "0 0 10000 1 0 0 0\n0 0 0\n" + "0 0 0 0 0 -9.81\n"*10)
 assert abs(10000-solve(fall)[-1][2]-9.81/18) < .001
 for mass in (.001, .009998, .009999, .01, .010001):
     assert solve(fall.replace("10000 1 ", f"10000 {mass} ")) == solve(fall)
 solve(fall.replace("10000 1 ", "10000 0 "), False, b"positive mass")
 
 # Free translation without a contact surface needs no collision sweeps.
-flight = ("B2 1 2 1 1 3 30 1 512 0\n2 .001 0 0 0 0 0 0\n"
-          "0 0 0 1 0 0 0 0\n.001 0 0 1 0 0 0 0\n0 1 1\n0 1 .001 10 10 0 1\n"
+flight = ("B4 1 2 1 1 3 30 1 512 0\n2 .001 0 0 0\n"
+          "0 0 0 1 0 0 0\n.001 0 0 1 0 0 0\n0 1 1\n0 1 .001 10 10 0\n"
           + "0 0 0 0 0 100\n"*2)
 assert abs(solve(flight)[-1][2] - 1/3) < 1e-6
-
-# The integral of the radial spring force bounds the kinetic energy
-# even at deep overlap. Damping cannot shift the centre of mass.
-for damping in (0, 7.9):
-    balls = ("B2 1 2 2 0 6 30 10 512 0\n"
-             f"2 .000001 0 0 0 0 500 {damping}\n"
-             "0 0 0 1 0 0 0 .5\n.001 0 0 100 0 0 0 .5\n0 0 0\n1 1 1\n"
-             + "0 0 0 0 0 0\n"*5)
-    points = solve(balls)
-    potential = 500*(math.log(1000)-1.5+.002-.0000005)
-    assert points[2][0] < 0
-    for i in range(2, len(points), 2):
-        a, b = points[i][0], points[i+1][0]
-        assert abs(a+100*(b-.001)) < .001
-        assert 450*((a-points[i-2][0])**2+100*(b-points[i-1][0])**2) <= potential*1.01
-
-
-# The remaining compression is smaller than one ULP of the radius.
-for r, gap, stiffness in ((2**-25, 2**-25, 512), (.5, .99, 1e38)):
-    stiff = (f"B2 1 2 2 0 2 1 1 512 0\n2 .000001 0 0 0 0 {stiffness} 0\n"
-             f"0 0 0 1 0 0 0 {r}\n{gap} 0 0 1 0 0 0 {r}\n0 0 0\n1 1 1\n0 0 0 0 0 0\n")
-    opened = solve(stiff)
-    assert abs(opened[-1][0]-opened[-2][0]-2*r) < 1e-5*r
-
-# After one acceleration pulse, ten stationary balls give total drag
-# 15/s. Backward Euler should retain 1/(1+15/10) of each displacement.
-pins = "1 0 0\n"*10
-cluster = ("B2 1 11 11 0 6 10 1 512 0\n11 .000001 0 0 0 0 0 1.5\n"
-           "0 0 0 1 0 0 0 1\n" + "1 0 0 1 1 0 0 1\n"*10 +
-           "".join(f"{i} {i} {i}\n" for i in range(11)) +
-           "0 0 0 0 0 1\n" + pins + ("0 0 0 0 0 0\n" + pins)*4)
-heights = [x[2] for x in solve(cluster)[::11]]
-for k, (z0, z1) in enumerate(zip(heights, heights[1:])):
-    assert abs(z1-z0-.01*.4**k) < 1e-7
-
 
 # A step in goal position excites the free mode at sqrt(k/m)/(2*pi).
 # Interpolate successive upward crossings to remove the frame quantization.
 for mass, k in ((1, 400), (2, 100)):
     fps = 120
-    shot = (f"B2 1 1 1 0 481 {fps} 4 100 0\n1 .001 0 0 0 0 0 0\n"
-            f"0 0 0 {mass} 0 {k} 0 0\n0 0 0\n" + "0 0 0 0 0 0 .1 0 0\n"*480)
+    shot = (f"B4 1 1 1 0 481 {fps} 4 100 0\n1 .001 0 0 0\n"
+            f"0 0 0 {mass} 0 {k} 0\n0 0 0\n" + "0 0 0 0 0 0 .1 0 0\n"*480)
     x = [point[0]-.1 for point in solve(shot)]
     crossings = [i-a/(b-a) for i,(a,b) in enumerate(zip(x,x[1:])) if a < 0 <= b]
     frequency = fps*(len(crossings)-1)/(crossings[-1]-crossings[0])
@@ -775,9 +742,9 @@ for mass, k in ((1, 400), (2, 100)):
 # The first sample yields only beyond 5% recoverable compression. At
 # critical damping the small release velocity cannot trigger a second yield.
 def dent(depth, plastic):
-    return (f"B2 1 2 1 1 181 120 1 100 {plastic}\n2 .001 0 0 0 0 0 0\n"
-            f"0 0 0 1 1 0 0 0\n{1-depth} 0 0 1 0 0 0 0\n0 1 1\n"
-            "0 1 1 100 100 20 1\n" + "0 0 0 0 0 0 0 0 0\n"*180)
+    return (f"B4 1 2 1 1 181 120 1 100 {plastic}\n2 .001 0 0 0\n"
+            f"0 0 0 1 1 0 0\n{1-depth} 0 0 1 0 0 0\n0 1 1\n"
+            "0 1 1 100 100 20\n" + "0 0 0 0 0 0 0 0 0\n"*180)
 
 
 for depth, plastic in ((.2, 1), (.2, .5), (.04, 1), (.2, 0)):
@@ -789,24 +756,8 @@ for depth, plastic in ((.2, 1), (.2, .5), (.04, 1), (.2, 0)):
     assert abs(residual-expected) < .0001
 
 
-# Self balls repel non-neighbors only. Overlap at rest is intentional.
-balls = ("B2 1 2 1 0 2 30 10 50 0\n2 .001 0 0 0 0 100 1\n"
-         "0 0 0 1 0 0 0 .5\n.9 0 0 1 0 0 0 .5\n0 1 1\n0 0 0 0 0 0\n")
-assert solve(balls)[2][0] < 0
-assert solve(balls.replace("2 1 0 2", "2 1 1 2").replace("0 1 1\n", "0 1 1\n0 1 .9 1 1 0 1\n"))[2][0] == 0
-# Transverse drag acts only on structural edges. A generated chord
-# joining the same points has no independent wind exposure.
-def moving_edge(aero, structural):
-    return (f"B2 1 2 1 1 10 30 12 100 0\n2 .001 0 0 0 {aero} 0 0\n"
-            "0 0 0 1 0 0 0 0\n1 0 0 1 0 0 0 0\n0 1 1\n"
-            f"0 1 1 500 500 1 {structural}\n" + "0 0 0 0 0 -9.81\n"*9)
-
-
-free = solve(moving_edge(0, 1))
-assert free == solve(moving_edge(.1, 0))
-assert solve(moving_edge(.1, 1))[-1][2] > free[-1][2]
-solve(pair().replace("B2", "B1"), False, b"Re-export")
-solve("B2", False, b"Invalid Soft Body")
+solve(pair().replace("B4", "B2"), False, b"Re-export")
+solve("B4", False, b"Invalid Soft Body")
 solve(pair().split("0 1 .7")[0], False, b"spring")
 solve(pair().replace("12 100", "12 11"), False, b"substep limits")
 solve(pair().replace("0 1 .7", "0 2 .7"), False, b"spring")
@@ -861,7 +812,7 @@ for i, (x, y, z) in enumerate(fall):
 # Stretch length is sqrt(2) R. The hinge lever is sqrt(3/8), gap
 # R/sqrt(2), and compliance .1 * 3 sqrt(3)/16. Balance the twelve
 # pairs' elastic energy derivative against P d(4 R^3 / 3)/dR.
-def membrane(target=-1, uniform=1, scale=30, density=0, quality=1,
+def membrane(target=-1, uniform=1, scale=30, quality=1,
              frames=90, gravity=0, second=False, opened=False, drag=8, radius=1):
     points = [(1,0,0), (0,1,0), (-1,0,0), (0,-1,0), (0,0,1), (0,0,-1)]
     faces = [(i, (i+1)%4, 4) for i in range(4)] + [((i+1)%4, i, 5) for i in range(4)]
@@ -873,7 +824,7 @@ def membrane(target=-1, uniform=1, scale=30, density=0, quality=1,
         faces.pop()
     text = f"0 0 1 {len(points)} 0 0 {len(faces)} {frames} 0 30 {quality}\n"
     text += f"{len(points)} 1 .01 .1 .5 .006 0 0 0 {uniform} 0 0 {gravity} 0 0 {drag}\n"
-    text += f"P {target} {scale} {density}\n"
+    text += f"P {target} {scale}\n"
     text += "".join(f"{x} {y} {z} 0 0 0 0 0 1 1 1\n" for x,y,z in points)
     text += "".join(f"{a} {b} {c}\n" for a,b,c in faces)
     return text + f"0 0 0 0 0 {gravity}\n"*(frames-1)
@@ -902,12 +853,6 @@ for sign in (-1, 0, 1):
         assert bake("split", 11, 8) == reference
 
 
-# Mixed streams only encode uniform chamber loads. A hydrostatic
-# chamber must report a remedy before remapping its face indices.
-solve("M1 1 0 0\n" + membrane(density=1, frames=2, gravity=-9), False,
-      b'"fix":"Set Fluid Density to zero or bake the inflatable separately."')
-
-
 # An unloaded flap touches the chamber at the opposite corner of its
 # curved hinge. Reversing face order exchanges the hinge's two arms.
 for reverse in (False,True):
@@ -925,17 +870,17 @@ for reverse in (False,True):
 # preferred axial step count must not reject a lower cap on another owner.
 shell = membrane(frames=2, uniform=0).rsplit("0 0 0 0 0 0\n", 1)[0]
 shell = shell.replace("6 1 .01 .1", "6 1 4e-7 .1")
-rest = solve("M1 2 0 0\nB2 1 1 1 0 2 30 1 32 0\n1 .001 0 0 0 0 0 0\n"
-             "5 0 0 1 0 0 0 0\n0 0 0\n" + shell + "0 0 0 0 0 0\n"*2 + "5 0 0\n")
+rest = solve("M1 2 0 0\nB4 1 1 1 0 2 30 1 32 0\n1 .001 0 0 0\n"
+             "5 0 0 1 0 0 0\n0 0 0\n" + shell + "0 0 0 0 0 0\n"*2 + "5 0 0\n")
 assert rest[:7] == rest[7:]
 
 
 # Even fully prescribed motion must stop at the minimum owner step cap.
-# Reverse the chamber through its equator beside a distant B2 singleton.
+# Reverse the chamber through its equator beside a distant B4 singleton.
 shell = membrane(frames=2, uniform=0).rsplit("0 0 0 0 0 0\n", 1)[0]
 shell = shell.replace(".006 ", ".1 ").replace(" 0 0 0 0 0 1 1 1\n", " 0 0 0 1 0 1 1 1\n")
-solve("M1 2 0 0\nB2 1 1 1 0 2 30 1 32 0\n1 .001 0 0 0 0 0 0\n"
-      "5 0 0 1 0 0 0 0\n0 0 0\n" + shell + "0 0 0 0 0 0\n"*2 +
+solve("M1 2 0 0\nB4 1 1 1 0 2 30 1 32 0\n1 .001 0 0 0\n"
+      "5 0 0 1 0 0 0\n0 0 0\n" + shell + "0 0 0 0 0 0\n"*2 +
       "1 0 0 0 1 0 -1 0 0 0 -1 0 0 0 -1 0 0 1\n", False, b"Pressure chamber inverted")
 
 
@@ -980,20 +925,18 @@ solve("\n".join(driven)+"\n", False, b"requires 513 substeps")
 # an inversion. A resting chamber still has zero gauge pressure.
 resting = solve(membrane(uniform=0, scale=5000000, frames=2))
 assert resting[:6] == resting[6:]
-# Both targets keep the gas on the constant-pressure plateau throughout.
-assert solve(membrane(target=1e12, frames=2)) == solve(membrane(target=1e15, frames=2))
 # Zero ambient pressure also removes the offset. Compare a deformed
 # shell, not just a motionless equilibrium, with the feature off.
 for opened in (True, False):
     active = membrane(uniform=4, scale=0, opened=opened, frames=6).replace(
         "1 0 0 0 0 0 0 0 1 1 1\n", "1 0 0 2 0 0 0 0 1 1 1\n", 1)
-    off = active.replace("P -1 0 0\n", "").replace("0 4 0 0 0 0 0 8", "0 0 0 0 0 0 0 8")
+    off = active.replace("P -1 0\n", "").replace("0 4 0 0 0 0 0 8", "0 0 0 0 0 0 0 8")
     unloaded = solve(off)
     assert unloaded[:6] != unloaded[-6:]
-    assert solve(active) == solve(active.replace("P -1 0 0", "P -1 0 1e-8")) == unloaded
-# Custom volume at Blender's cutoff leaves prescribed normal pressure.
-constant = membrane(target=1e-6, uniform=4, scale=3, opened=True, frames=3)
-assert solve(constant) == solve(constant.replace("P 1e-06 3 0\n", "").replace(
+    assert solve(active) == unloaded
+# Where volume doesn't count, the pressure is a prescribed load.
+constant = membrane(target=0, uniform=4, scale=3, opened=True, frames=3)
+assert solve(constant) == solve(constant.replace("P 0 3\n", "").replace(
     "0 4 0 0 0 0 0 8", "0 12 0 0 0 0 0 8"))
 solve(membrane(opened=True), False, b"Seal open edges")
 solve(membrane().replace("0 1 4\n", "1 0 4\n"), False)
@@ -1013,7 +956,7 @@ for target, uniform in [(-1,1), (0,1), (2,0)]:
 # Translated 2 m cube. Each corner receives 1 m² from each adjacent
 # panel, regardless of the collision diagonal. The target doubles the
 # rest volume, so 300 Pa on a 3 kg corner gives 100 m/s² per axis.
-def box_input(rotation, density, kick=False, panel=False):
+def box_input(rotation, kick=False, panel=False):
     points = [(x, y, z) for z in (-1, 1) for x, y in
               [(-1,-1), (1,-1), (1,1), (-1,1)]]
     panels = [(3,2,1,0), (4,5,6,7)] + [
@@ -1023,7 +966,7 @@ def box_input(rotation, density, kick=False, panel=False):
     if kick:
         text += f"{n} 1 .00001 .001 0 .006 0 0 0 0 0 0 0 0 0 0\n"
     else:
-        text += f"{n} 1 1 1 0 .006 0 0 0 0 0 0 0 0 0 0 P 16 300 {density}\n"
+        text += f"{n} 1 1 1 0 .006 0 0 0 0 0 0 0 0 0 0 P 16 300\n"
     for i,(x,y,z) in enumerate(points):
         text += f"{x+3} {y-2} {z} {75 if kick and i == 0 else 0} 0 0 0 0 1 1 1\n"
     if panel:
@@ -1035,8 +978,8 @@ def box_input(rotation, density, kick=False, panel=False):
     return text, points
 
 
-def box(rotation, density):
-    text, points = box_input(rotation, density)
+def box(rotation):
+    text, points = box_input(rotation)
     sample = solve(text + "0 0 0 0 0 0\n")
     for start, end, direction in zip(sample, sample[8:], points):
         target = [v + d*100/720**2 for v,d in zip(start,direction)]
@@ -1046,19 +989,18 @@ def box(rotation, density):
 
 # A collision diagonal shared by two existing triangles needs the
 # same non-manifold diagnosis as a third ordinary face.
-invalid, _ = box_input(0, 0)
+invalid, _ = box_input(0)
 invalid = invalid.replace("12 2 0 720", "14 2 0 720").replace(
     "Q 3 2 1 0", "3 1 4\n1 3 5\nQ 3 2 1 0")
 solve(invalid + "0 0 0 0 0 0\n", False, b"Split non-manifold edges")
 
-# With no gravity, the first hydrostatic step has the same uniform load.
-assert box(0, 0) == box(1, 0) == box(0, 1)
+assert box(0) == box(1)
 
 
 # Add a disconnected open panel with the same area per vertex.
 # Kicking one corner must still exercise the same closed-shell rows.
 def kick_box(panel):
-    text, _ = box_input(0, 0, kick=True, panel=panel)
+    text, _ = box_input(0, kick=True, panel=panel)
     n = 11 if panel else 8
     return solve(text + "0 0 0 0 0 0\n")[n:n+8]
 
@@ -1089,7 +1031,7 @@ assert solve(wide)[-3:] == [(0,0,0), (1,0,0), (0,1,0)]
 def quad_fans(sectors):
     rim = 2 * sectors
     text = f"0 0 1 {rim+2} 0 0 {2*rim} 2 0 30 5\n"
-    text += f"{rim+2} 1 .01 .1 0 .006 0 0 0 1 0 0 0 0 0 0 P -1 1 0\n"
+    text += f"{rim+2} 1 .01 .1 0 .006 0 0 0 1 0 0 0 0 0 0 P -1 1\n"
     for i in range(rim):
         t = math.tau*i/rim
         text += f"{math.cos(t)} {math.sin(t)} 0 0 0 0 0 0 1 1 1\n"
@@ -1117,36 +1059,7 @@ assert max(math.dist(p,q) for p,q in zip(pair[:6],pair[-12:-6])) < 1e-5
 assert math.dist(pair[-6],pair[-4]) > 1.01
 assert solve(membrane(scale=0))[-6:] == pair[:6]
 
-# Water in free fall has no weight relative to its shell, even at high mass ratios.
-def fall(density, quality=24):
-    return solve(membrane(uniform=0, scale=0, density=density, gravity=-9.81,
-                          frames=10, quality=quality, drag=0))
-
-
-def pinned_bipyramid():
-    # Only the top apex can move. It receives 1/4 of the hydrostatic
-    # force, despite accounting for only 1/12 of the surface points.
-    ring = [(math.cos(i*math.pi/5), math.sin(i*math.pi/5), 0) for i in range(10)]
-    points = ring + [(0, 0, 1), (0, 0, -1)]
-    faces = [(i, (i+1)%10, 10) for i in range(10)] + [((i+1)%10, i, 11) for i in range(10)]
-    text = "0 0 1 12 0 0 20 20 0 30 24\n12 .1 .01 .1 .5 .006 0 0 0 0 0 0 0 0 0 0\nP -1 0 1000\n"
-    text += "".join(f"{x} {y} {z} 0 0 0 {int(i != 10)} 0 1 1 1\n" for i, (x,y,z) in enumerate(points))
-    text += "".join(f"{a} {b} {c}\n" for a,b,c in faces)
-    pins = "".join(f"{x} {y} {z}\n" for x,y,z in ring + [points[-1]])
-    return text + ("0 0 0 0 0 -.0001\n" + pins)*19
-
-
-apex = solve(pinned_bipyramid())[10::12]
-assert min(z for x,y,z in apex) > .999 and max(z for x,y,z in apex) <= 1.
-empty = fall(0)
-water = fall(1000)
-assert max(math.dist(p, q) for p, q in zip(empty, water)) < .002
-# The octahedron has area 4 sqrt(3) and volume 4/3. External fluid
-# at the same bulk density must balance gravity in the mean.
-neutral_fluid = fall(-3*math.sqrt(3))
-assert abs(sum(z for _,_,z in neutral_fluid[-6:])/6) < .002
-
-plain = membrane(density=.5, gravity=-1, frames=12)
+plain = membrane(gravity=-1, frames=12)
 for fixture in (plain, sprung(plain, 500, 250, "40 20")):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1215,13 +1128,12 @@ for weights in ("1 .5 .25", "1 0 1"):
     assert all(abs(h*720**2-a)<1e-4 for h,a in zip(heights, expected)), heights
 solve(painted(pressure_patch, "0 1 2", "1 1 2"), False, b"pressure weight")
 solve(painted(pressure_patch, "0 1 2", "1 1 1 2"), False, b"pressure weight count")
-for rho in (0, 1):
-    shell = sprung(membrane(frames=4, density=rho), 12, 12)
-    assert solve(painted(shell, "0 1 4", "1 "*6)) == solve(shell)
-    assert solve(painted(shell, "0 1 4", ".5 "*6)) != solve(shell)
-    solve(painted(shell, "0 1 4", "0 1 1 1 1 1"), False, b"closed manifold")
-    off = solve(painted(shell, "0 1 4", "0 "*6))
-    assert off[:6] == off[-6:]
+shell = sprung(membrane(frames=4), 12, 12)
+assert solve(painted(shell, "0 1 4", "1 "*6)) == solve(shell)
+assert solve(painted(shell, "0 1 4", ".5 "*6)) != solve(shell)
+solve(painted(shell, "0 1 4", "0 1 1 1 1 1"), False, b"closed manifold")
+off = solve(painted(shell, "0 1 4", "0 "*6))
+assert off[:6] == off[-6:]
 
 
 # Signed pressure on an open sheet must survive without volume feedback.
@@ -1848,53 +1760,22 @@ assert all(.0059 < z < .0061 for x,y,z in points[-4:])
 assert points == solve(scene)
 
 
-def chamber_and_soft_body():
+def chamber_device():
     # The symmetric, area-lumped octahedron has equal point masses on
     # both clocks. Exercise the same chamber on the actual device.
-    for density in (0, -.1, .1):
-        for springs in (False, True):
-            def fixture(quality):
-                plain = membrane(density=density, gravity=-1, frames=12, quality=quality)
-                return sprung(plain, 500, 250, "40 20") if springs else plain
-            cpu, gpu = solve(fixture(24)), solve(fixture(0))
-            assert max(math.dist(p,q) for p,q in zip(cpu,gpu)) < 1e-4
-            assert solve(fixture(0)) == gpu
-
-    assert max(math.dist(p,q) for p,q in zip(water,fall(1000, 0))) < .002
-
-    # Odd heap, sparse overlaps, and a pair spanning the old point ceiling.
-    nball = 4097
-    large = f"B2 1 {nball} {nball} 0 3 30 2 50 0\n{nball} .001 0 0 0 0 100 1\n"
-    large += "".join(f"{2*(i%64)} {2*(i//64)} 0 1 0 0 0 .5\n" for i in range(nball-1))
-    large += ".9 0 0 1 0 0 0 .5\n"
-    large += "".join(f"{i} {i} {i}\n" for i in range(nball)) + "0 0 0 0 0 0\n"*2
-    result = solve(large)
-    assert result == solve(large)
-    assert result[-nball][0] < 0 and result[-1][0] > .9 and result[-nball+1][0] == 2
-
-    # One free query visits all 8193 nodes, spanning three traversal rounds.
-    # The last leaf alone contributes force. Restart must rebuild the heap.
-    same = "0 0 0\n"*(nball-2) + ".9 0 0\n"
-    dense = (f"B2 1 {nball} {nball} 0 3 30 1 50 0\n{nball} .001 0 0 0 0 1 0\n"
-             "0 0 0 1 0 0 0 .5\n" + "0 0 0 1 1 0 0 .5\n"*(nball-2) +
-             ".9 0 0 1 1 0 0 .5\n" + "".join(f"{i} {i} {i}\n" for i in range(nball)) +
-             ("0 0 0 0 0 0\n" + same)*2)
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        src, raw = root/"input", root/"positions"
-        src.write_text(dense)
-        subprocess.run([sys.argv[1], src, raw], check=True)
-        full = raw.read_bytes()
-        assert struct.unpack_from("<f", full, nball*12)[0] < 0
-        for tick in (1, 2):
-            subprocess.run([sys.argv[1], src, root/"split", root/"checkpoint", str(tick), str(tick)], check=True)
-            assert (root/"split").read_bytes() == full[:(tick+1)*nball*12]
+    for springs in (False, True):
+        def fixture(quality):
+            plain = membrane(gravity=-1, frames=12, quality=quality)
+            return sprung(plain, 500, 250, "40 20") if springs else plain
+        cpu, gpu = solve(fixture(24)), solve(fixture(0))
+        assert max(math.dist(p,q) for p,q in zip(cpu,gpu)) < 1e-4
+        assert solve(fixture(0)) == gpu
 
 
 # The first device bake above handles unsupported hosts. Overlap independent
 # processes on software Vulkan, keeping each replay and restart in order.
 pool = ThreadPoolExecutor(max_workers=1)
-device_checks = pool.submit(chamber_and_soft_body)
+device_checks = pool.submit(chamber_device)
 
 solve(scene.replace("1 3 2", "1 4 2"), False)
 pinned = "4 2 2 0 24 .18 .00008 .08 .45 .006\n" + mesh.replace("0 0 0 0\n","0 0 0 1\n",1)
@@ -2062,11 +1943,13 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     src = root/"scene"
     src.write_text(scene)
-    def run(name, tick, threads, folder, valid=True):
+    def run(name, tick, threads, folder, error=None):
         dst = root/name
-        rc = subprocess.run([sys.argv[1], src, dst, root/folder, str(tick), str(threads)]).returncode
-        assert (rc == 0) == valid
-        if valid:
+        command = [sys.argv[1], src, dst, root/folder, str(tick), str(threads)]
+        if error:
+            refused(command, error, dst, root/folder)
+        else:
+            subprocess.run(command, check=True)
             return dst.read_bytes()
     uninterrupted = run("all",8,1,"one")
     first = run("partial",4,8,"many")
@@ -2074,10 +1957,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (root/"partial").write_bytes(first+b"interrupted")
     assert run("partial",8,2,"many") == uninterrupted
     (root/"partial").write_bytes(bytes(len(uninterrupted)))
-    run("partial",8,2,"many",False)
+    run("partial",8,2,"many",b"cloth input or capacity error at line ")
     assert (root/"one/checkpoint.json").read_bytes() == (root/"many/checkpoint.json").read_bytes()
     src.write_text(scene.replace(".18 ", ".19 "))
-    run("bad",8,1,"many",False)
+    run("bad",8,1,"many",b'"code":"world.checkpoint"')
 
 # The interiors of two perpendicular edges meet halfway through a step.
 # All six vertices and both endpoints of the sweep miss the opposing face.
@@ -2124,12 +2007,12 @@ assert solve(late)[n:n+3] == isolated
 # The larger tree needs a continuation, so replay must restore plastic history.
 def retry(count):
     tri = [(-1,-1),(.1,-1),(-1,.1)]
-    rows = [f"B2 2 {2+3*count} {1+count} 1 2 30 12 100 .6",
-            "2 .001 0 0 0 0 0 0", f"{3*count} .001 0 0",
-            "0 0 0 1 1 0 0 0","1 0 0 1 0 0 0 0"]
+    rows = [f"B4 2 {2+3*count} {1+count} 1 2 30 12 100 .6",
+            "2 .001 0 0 0", f"{3*count} .001 0 0",
+            "0 0 0 1 1 0 0","1 0 0 1 0 0 0"]
     rows += [f"{x} {y} -.006" for x,y in tri]*count
     rows += ["0 1 1"]+[f"{i} {i+1} {i+2}" for i in range(2,2+3*count,3)]
-    rows += ["0 1 1 10000 10000 10 1","0 0 0 1100 0 0","0 0 0 0 0 0","0 0 0"]
+    rows += ["0 1 1 10000 10000 10","0 0 0 1100 0 0","0 0 0 0 0 0","0 0 0"]
     rows += [f"{x} {y} 0" for x,y in tri]*count
     return solve("\n".join(rows)+"\n")[3+3*count]
 
@@ -2313,6 +2196,10 @@ solve(field_triangle(1, "MAGNET", 1, units="T 1e30 1e20"), False)
 for width in (1, 10, 100):
     reverse = solve(field_triangle(width, "MAGNET", 1e38, speed=1))
     assert abs(720*reverse[3][0]+1) < 1e-4
+# Even when the reciprocal of the field is subnormal, a finite
+# rotation must preserve speed and reverse the transverse motion.
+reverse = solve(field_triangle(100, "MAGNET", 3e38, speed=1))
+assert math.dist(reverse[3], (-1/720, 0, 0)) * 720 < 1e-4
 
 # Opposite samples on prescribed vertices of a large triangle cancel
 # before multiplication by area. The free vertex must remain stationary.
@@ -2328,7 +2215,14 @@ MAGNET PLANE SPHERE 0 0 0 0 -16 0 0 1 0 0 0 .1 0 0 -1 0 1 1 -4e37 0 0 0 0
 16 0 0
 -16 0 0
 """
-assert solve(opposed)[3] == (0, 8, 0)
+magnet_rest = (0, 8, 0)
+magnet_position = solve(opposed)[3]
+magnet_failed = magnet_position != magnet_rest
+print(f"{'FAIL' if magnet_failed else 'PASS'} opposing magnetic fields "
+      f"{math.dist(magnet_position, magnet_rest)!r} 0.0", flush=True)
+if magnet_failed:
+    print(f"Opposing magnetic fields x error {magnet_position[0]!r} m, "
+          f"position {magnet_position}, expected {magnet_rest}", flush=True)
 
 # Only the origin sees linear Drag. Interpolating the sampled forces
 # would do positive work on the two corners moving the other way.
@@ -2339,7 +2233,10 @@ for j, speed in enumerate((1, -2, -2), 2):
     cutoff[j] = " ".join(row)
 cutoff[-1] = cutoff[-1].replace("0 -1 0", "0 1.1 0", 1).replace("1 1 0 0 0 0 0", "1 1 0 1 0 0 0")
 dragged = solve("\n".join(cutoff) + "\n")[-3:]
-assert sum((720*z)**2 for _, _, z in dragged) < 9 - 1e-4
+drag_speed_squared = sum((720*z)**2 for _, _, z in dragged)
+drag_limit = 9 - 1e-4
+drag_ok = drag_speed_squared < drag_limit
+print(f"{'PASS' if drag_ok else 'FAIL'} cutoff drag {drag_speed_squared!r} {drag_limit!r}", flush=True)
 
 # A point force at the origin accelerates the other two corners radially.
 radial = patch.replace("1 3 0 0 1", "1 3 0 1 1")
@@ -2443,3 +2340,5 @@ assert solve(closed.replace("-32 0", "-24 0"))[-4][1] < -1e-4
 
 pool.shutdown()
 device_checks.result()
+if magnet_failed or not drag_ok:
+    sys.exit(1)

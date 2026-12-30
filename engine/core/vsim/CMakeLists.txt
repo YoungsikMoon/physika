@@ -9,7 +9,13 @@ target_link_libraries(physika_vsim_native PRIVATE core vsim_json)
 set_target_properties(physika_vsim_native PROPERTIES PREFIX "" SUFFIX ".bin"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(physika_vsim_native PRIVATE -static-libstdc++ -static-libgcc)
+  # Keep the static C++ runtime and its locale facet IDs private to this library.
+  set(exports "${CMAKE_CURRENT_BINARY_DIR}/vsim.map")
+  file(CONFIGURE OUTPUT "${exports}" CONTENT "{ global: physika_*; local: *; };\n")
+  # A weak reference alone won't pull the pure virtual handler from libstdc++.a.
+  target_link_options(physika_vsim_native PRIVATE -static-libstdc++ -static-libgcc
+    "LINKER:-u,__cxa_pure_virtual" "LINKER:--version-script=${exports}")
+  set_property(TARGET physika_vsim_native APPEND PROPERTY LINK_DEPENDS "${exports}")
 endif()
 
 add_executable(test_vsim ../../tests/vsim.cpp)

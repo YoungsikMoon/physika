@@ -15,9 +15,9 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from .dynamics import frame_position, go_to
+from .cache import project_path
+from .dynamics import frame_position, go_to, sample_frame
 from .export import copied
-from .field_data import PERMUTATION
 from .fields import active_weight, field_parameters, field_weight
 from .schema import Error
 
@@ -178,7 +178,7 @@ def set_time(scene, time):
         timeline = np.nextafter(timeline, np.float32(np.inf))
     timeline = float(timeline)
     frame = math.floor(timeline)
-    go_to(scene, frame, subframe=timeline-frame)
+    sample_frame(scene, frame, scene.frame_current, subframe=timeline-frame)
 
 
 def world(context, obj, time):
@@ -529,26 +529,6 @@ def field_record(graph, obj, weights, system=None, slot=None, *, priority=False)
     return (" ".join(map(str, data)) + "\n").encode() + payload
 
 
-def scramble(value):
-    for _ in range(2):
-        state = ((value + PERMUTATION[value % 256]) << 16) | 0x330e
-        value = ((state*0x5deece66d + 11) >> 17) & 0x7fffffff
-    return value + PERMUTATION[value % 256]
-
-
-def rule_choices(seed):
-    """Map the system's 1024 cyclic random indices to integer rule draws."""
-    state = (scramble(5831) << 16) | 0x330e
-    draws = np.empty(3072, dtype=np.uint32)
-    for i in range(len(draws)):
-        state = (state*0x5deece66d + 11) % (1 << 48)
-        draws[i] = state >> 17
-    values, offsets, strides = draws.reshape(-1, 3).T
-    k = seed % 1024
-    indices = (offsets[k] + np.arange(1024)*strides[k]) % 1024
-    return (values[indices].astype(np.float32) * np.float32(1000/2**31)).astype("<u4")
-
-
 def cache_times(obj, settings, life):
     # BPHYSICS stores absolute birth and death as binary32. Round once,
     # checking both endpoints against the requested integration clock.
@@ -575,8 +555,6 @@ def rules_for(obj, settings):
     kinds = ['SEPARATE', 'FLOCK', 'GOAL', 'AVOID', 'AVOID_COLLISION', 'AVERAGE_SPEED', 'FOLLOW_LEADER']
     for rule in b.states[0].rules:
         if not rule.use_in_air:
-            if b.states[0].ruleset_type == 'RANDOM':
-                rules.append((7, None))  # Disabled slots still take a draw.
             continue
         if rule.type not in kinds or (rule.type in {'GOAL', 'AVOID', 'FOLLOW_LEADER'} and not rule.object):
             refuse(obj, rule.name, "Use an explicit goal, predator or leader, flock, separation, average speed or avoidance.")
@@ -749,11 +727,6 @@ def capture(context, obj, index, file, staging=None):
             for row, direction in zip(flight, headings):
                 row[:4] = Vector(direction).to_track_quat('X', 'Z')
             file.write(flight)
-            if evaluation == 1:
-                choices = rule_choices(ps.seed)
-                source = np.flatnonzero(keep) if resample else np.arange(n)
-                file.write(choices)
-                file.write(choices[(source+ps.seed) % len(choices)])
         previous = {}
         last_goal = {}
         point_fields = []
@@ -777,7 +750,7 @@ def capture(context, obj, index, file, staging=None):
             gravity = evaluated_scene.gravity * weights.gravity if evaluated_scene.use_gravity else Vector()
             file.write(struct.pack("<3f", *gravity))
             if a.brownian_factor or a.physics_type == 'BOIDS':
-                file.write(struct.pack("<I", scramble(31415926 + frame + ps.seed)))
+                file.write(struct.pack("<I", (ps.seed + frame*2654435761) & 0xffffffff))
             if not (colliders or fields or sources_by_object or rules):
                 file.write(bytes(12))
                 continue
@@ -978,41 +951,53 @@ def system_uid(obj, ps):
                 if m.type == 'PARTICLE_SYSTEM' and m.particle_system == ps)
 
 
-def installed_take(obj, cache, record):
+def external_directory(obj, cache):
     if not cache.use_external or cache.name != "Physika" or cache.index != 0:
         return None
     # Save As and project relocation remap native paths. Follow the take
     # itself for both frame changes and Clear.
-    directory = Path(os.path.normpath(bpy.path.abspath(cache.filepath, library=obj.library)))
+    return Path(os.path.normpath(bpy.path.abspath(cache.filepath, library=obj.library)))
+
+
+def installed_take(obj, cache, record):
+    directory = external_directory(obj, cache)
+    if not directory:
+        return None
     if "take_id" in record and not (directory / ("physika-" + record["take_id"] + ".owner")).is_file():
         return None
     return directory
 
 
-def baked_system(obj, record):
-    """The particle system whose bake this is, None if it was removed. Files from before the numbers have its name, which may be another by now."""
+def matching_systems(obj, record):
+    """Blender can reuse a deleted modifier's UID. A native slot is never our external take."""
     owner = record["system"]
+    slots = [s for s in obj.particle_systems if s.point_cache.use_external]
     if isinstance(owner, str):
-        return obj.particle_systems.get(owner) or obj.particle_systems.active
-    return next((s for s in obj.particle_systems if system_uid(obj, s) == owner), None)
+        # An old name may have changed. Match the external take, not the name.
+        slots = [s for s in slots if s.point_cache.name == "Physika"
+                 and (s.settings == record["source"] or s.settings.get("physika_playback"))]
+        return slots
+    return [s for s in slots if system_uid(obj, s) == owner]
+
+
+def baked_system(obj, record):
+    matches = matching_systems(obj, record)
+    return matches[0] if len(matches) == 1 else None
 
 
 def clear_system(obj):
-    ps = obj.particle_systems.active
     record = obj["physika_particles"]
-    owner = record["system"]
-    if isinstance(owner, str):
-        # Pre-UID files stored a mutable system name. Identify their one
-        # external Physika take without trusting that name after a rename.
-        candidates = [system_uid(obj, system) for system in obj.particle_systems
-                      if system.point_cache.use_external and system.point_cache.name == "Physika"
-                      and (system.settings == record["source"] or system.settings.get("physika_playback"))]
-        if len(candidates) != 1:
-            refuse(obj, "active", "Identify the single external Physika cache on this emitter.")
-        owner, = candidates
-    if not ps or system_uid(obj, ps) != owner:
+    matches = matching_systems(obj, record)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        refuse(obj, "active", "Identify the single external Physika cache on this emitter.")
+    ps, = matches
+    if ps != obj.particle_systems.active:
         refuse(obj, "active", "Select the baked system.")
-    if not installed_take(obj, ps.point_cache, record):
+    c = ps.point_cache
+    directory = external_directory(obj, c)
+    if not directory or directory.exists() and not installed_take(obj, c, record):
         raise ValueError(f"Restore the external particle cache on {obj.name} before clearing.")
     return ps
 
@@ -1023,14 +1008,16 @@ def clear(obj):
 
 def _restore(obj, ps):
     record = obj["physika_particles"]
-    c = ps.point_cache
-    c.use_external = False
-    c.filepath = record["path"]
-    c.name = record["name"]
-    c.use_disk_cache = False
-    if c.is_baked:
-        with bpy.context.temp_override(object=obj, active_object=obj, point_cache=c):
-            bpy.ops.ptcache.free_bake()
+    if ps:
+        c = ps.point_cache
+        c.use_external = False
+        c.filepath = record["path"]
+        c.name = record["name"]
+        c.use_disk_cache = False
+        if c.is_baked:
+            with bpy.context.temp_override(object=obj, active_object=obj, point_cache=c):
+                bpy.ops.ptcache.free_bake()
+        c.index = record["index"]
     # Match the helper on the mesh where it was installed, even if
     # the object changed meshes. Preserve renamed, moved or edited maps.
     texture = record.get("texture")
@@ -1042,13 +1029,11 @@ def _restore(obj, ps):
             layer.data.foreach_get("uv", uv)
             if hashlib.sha256(uv).hexdigest() == record["size_digest"]:
                 mesh.uv_layers.remove(layer)
-    if ps.settings != record["source"]:
+    if ps and ps.settings != record["source"]:
         playback = ps.settings
         ps.settings = record["source"]
         if not playback.users and playback.get("physika_playback"):
             bpy.data.particles.remove(playback)
-    # Freeing a bake resets the slot, even for an in-memory source.
-    c.index = record["index"]
     del obj["physika_particles"]
     sync_playback()
     if texture and not texture.users and texture.get("physika_size"):
@@ -1130,13 +1115,7 @@ def bake(context, obj, engine, destination=None, *, resume=None, device="CPU"):
         c.use_external = True
         c.index = 0
         c.name = "Physika"
-        path = take.resolve()
-        project = Path(bpy.data.filepath).parent.resolve()
-        # Only a cache under the project moves with its directory.
-        if bpy.data.filepath and path.is_relative_to(project):
-            c.filepath = bpy.path.relpath(str(path), start=str(project)) + "/"
-        else:
-            c.filepath = str(path) + "/"
+        c.filepath = project_path(take) + "/"
         obj.update_tag()
         go_to(scene, 1)
         evaluated = obj.evaluated_get(context.evaluated_depsgraph_get())

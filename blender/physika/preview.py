@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Small CPU-rendered stills with a consistent view across the requested frames."""
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import bpy
 from mathutils import Vector
@@ -69,8 +71,11 @@ def preview(frames, output, scene=None):
         raise ValueError("Specify integer Blender frames")
     directory = Path(output).expanduser().absolute()
     directory.mkdir(parents=True, exist_ok=True)
-    paths = []
-    with ExitStack() as stack:
+    paths = {frame: directory / f"{frame:04d}.png" for frame in frames}
+    for path in paths.values():
+        if path.is_symlink() or path.exists():
+            raise FileExistsError(f"Preview would overwrite {path}. Choose an empty directory.")
+    with TemporaryDirectory(dir=directory) as tmp, ExitStack() as stack:
         # A scene copy keeps the embedded cache and evaluates off the active
         # depsgraph for framing. Render settings stay on the copy.
         scene = scene.copy()
@@ -111,15 +116,28 @@ def preview(frames, output, scene=None):
         stack.callback(bpy.data.objects.remove, light, do_unlink=True)
         light.rotation_euler = (-0.6, 0.4, 0)
         scene.collection.objects.link(light)
-        for frame in frames:
+        for frame, path in paths.items():
             go_to(scene, frame)
             light.parent = scene.camera
-            path = directory / f"{frame:04d}.png"
             # Passing scene= copies the active scene's frame onto the preview.
             with bpy.context.temp_override(scene=scene):
                 status = bpy.ops.render.render()
             if 'FINISHED' not in status:
                 raise RuntimeError(f"Preview cancelled at frame {frame}")
-            bpy.data.images["Render Result"].save_render(str(path), scene=scene)
-            paths.append(str(path))
-    return paths
+            bpy.data.images["Render Result"].save_render(str(Path(tmp) / path.name), scene=scene)
+        from .publish import _publish
+        published = []
+        try:
+            for path in paths.values():
+                stage = Path(tmp) / path.name
+                info = stage.stat()
+                _publish(stage, path)
+                published.append((path, info))
+        except BaseException:
+            for path, info in published:
+                with suppress(OSError):
+                    current = path.lstat()
+                    if os.path.samestat(info, current) and info.st_mtime_ns == current.st_mtime_ns:
+                        path.unlink()
+            raise
+    return [str(paths[f]) for f in frames]

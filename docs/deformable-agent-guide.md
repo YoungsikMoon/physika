@@ -13,7 +13,17 @@ When creating a noisy force field by script, set `field.seed` explicitly. Blende
 | [Constraints](constraints.md) | Plain Python: declare bodies before `scene.constraint(...)`. | Inspect `take.constraint_events(tick)`. Compare trial force and release time. Check anchor motion after release. |
 | [Tearing](tearing.md) and permanent folds | Cloth modifier: mark edges as sharp, set `obj.physika_cloth.tear` in N/m, `v.bake_cloth(obj)`. Plain Python: `physika.tearing.cloth` for seams, `propagate` for growing cracks, `scene.cloth(..., crease_yield=...)` for a permanent fold. | Inspect event edges, sample-specific faces and seeks across a split. For plasticity, remove the load and measure the remaining deformation. |
 
-For standalone hair and solids see the [mixed example](constraints.md#hair-and-volumetric-attachments). For animated targets, glue, stitches, pressure and joints use the [five scripts](constraints-in-five-examples.md).
+For [plain Python](standalone.md#bake-cloth), check `take.manifest["cloth_device"]`,
+the build in `take.manifest["engine"]["build"]` and `take.warnings`.
+Use `scene.collider` for prescribed obstacles and `pin_targets` for anchor paths.
+Guides see moving sheet and solid skins as colliders. In these
+mixed takes `cloth_device` lists the surface and groom devices in that order.
+Guides can use finite links to prescribed targets or fully pinned vertices
+with scheduled release or force and strain limits. Other guide links, hard links, rigid response,
+plasticity, hard seams, plastic cages and growing cracks
+still run the entire take on the earlier solver.
+
+For standalone hair and solids with attachments see the [mixed example](constraints.md#hair-and-volumetric-attachments). For animated targets, glue, stitches, pressure and joints use the [five scripts](constraints-in-five-examples.md).
 
 Check the operator result and report before saving. On a Python `physika.Error`, read `exc.report["fix"]`. Keep the old take on failure. On success reopen the output with its caches, render a frame after impact and verify only the intended playback is visible. Return the saved file, external paths, preview frames and any approximations or unresolved defects.
 

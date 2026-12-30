@@ -74,8 +74,8 @@ Model readCloth(std::istream &in, bool &mapped, std::vector<float> &entrainment)
     in >> quality;
     CHECK(in && quality <= 512 && (!quality || !bodies));
   }
-  // Blender stores vertices and playback relative to the rest object,
-  // but its analytic field records are in world space.
+  // Vertices and playback are relative to the rest object, field records
+  // in world space.
   Vec3 fieldOrigin{};
   if (fields && (in >> std::ws).peek() == 'O') {
     in.get();
@@ -113,19 +113,16 @@ Model readCloth(std::istream &in, bool &mapped, std::vector<float> &entrainment)
       in >> law.yield >> law.hardening;
       CHECK(in && law.yield > 0 && law.hardening >= 0);
     }
-    // Optional chamber row after the mapped material. Legacy standalone
-    // pressure remains a prescribed normal traction in Pa.
+    // Optional chamber row after the mapped material. Without it the
+    // pressure is a prescribed normal traction in Pa.
     if (mapped && (in >> std::ws).peek() == 'P') {
       in.get();
       auto &load = pressure[i];
-      in >> load.target >> load.scale >> load.density;
+      in >> load.target >> load.scale;
       CHECK(in && (load.target == -1 || load.target >= 0) && load.scale >= 0);
-      // Blender scales the offset as well as the feedback. Without
-      // feedback or hydrostatics, even an open sheet has a defined
-      // normal traction. Reuse the prescribed-load path in Pa.
-      if (std::abs(load.density) <= 1e-6f) load.density = 0;
-      load.enabled = load.density != 0 ||
-                     (load.scale != 0 && (load.target < 0 || load.target > 1e-6f));
+      // The pressure is in units of the scale. Where volume doesn't count,
+      // even an open sheet has a defined normal traction in Pa.
+      load.enabled = load.scale != 0 && load.target != 0;
       if (!load.enabled) a.pressure *= load.scale;
     }
     CHECK(a.selfGap >= 0 && a.selfFriction >= 0 && a.entrainment >= 0 && a.drag >= 0);
@@ -417,9 +414,11 @@ Model readCloth(std::istream &in, bool &mapped, std::vector<float> &entrainment)
   }
   std::vector<bool> dynamicSheet(sheets);
   for (U i = 0; i < n; i++) {
-    CHECK(w[i] > 0);
+    if (!(w[i] > 0))
+      throw Error("cloth.solve", "Vertex " + std::to_string(i) + " has no cloth mass.",
+                  "Remove unused vertices and check that each remaining vertex belongs to a nondegenerate face.");
     if (!pin[i]) dynamicSheet[owner[i]] = true;
-    // Blender specifies a mass per vertex, including hems and corners.
+    // The mapped material has equal masses at all vertices, hems and corners included.
     if (quality) w[i] = sheetMass[owner[i]] / sheetSize[owner[i]];
     w[i] = pin[i] ? 0 : 1 / w[i];
     offset.push_back(incident.size());
@@ -654,10 +653,6 @@ Model readMixed(std::istream &in) {
     auto kind = (in >> std::ws).peek();
     Model part = kind == 'H' ? readHair(in, true) :
                  kind == 'B' ? readSoftBody(in) : readCloth(in, mapped, wind);
-    for (const auto &chamber : part.chambers)
-      if (chamber.density != 0)
-        throw Error("cloth.mixed_density", "Mixed bakes do not support inflatable fluid density.",
-                    "Set Fluid Density to zero or bake the inflatable separately.");
     auto &q = part.points;
     auto &t = part.surface;
     U base = p.nodes.size(), n = q.nodes.size(), face = s.triangles.size()/3;
@@ -705,8 +700,6 @@ Model readMixed(std::istream &in) {
         for (U k = 1; k <= size; ++k) suffix.push_back(base+t.incident[j+k]);
       }
       if (a.chamber) {
-        // Standalone pressure uses uniform loads, with point triples
-        // for the gradient and no hydrostatic face-moment table.
         a.chamber += m.chambers.size();
         U start = suffix.size();
         for (U j = a.first; j < a.end; ++j) suffix.push_back(base+t.incident[j]);
@@ -715,7 +708,6 @@ Model readMixed(std::istream &in) {
       }
       p.nodes.push_back(a);
     }
-    append(m.chamberRates, part.chamberRates);
     for (auto row : part.chambers) {
       row.root += base;
       row.first += m.blocks.size();
@@ -726,7 +718,6 @@ Model readMixed(std::istream &in) {
       U start = suffix.size();
       for (U j = 0; j < b.size; ++j) suffix.push_back(base+t.incident[b.points+j]);
       b.points = start;
-      b.faces = 0;
       m.blocks.push_back(b);
     }
     U phase = 0, cursor = 0;
@@ -883,12 +874,13 @@ std::string bake(std::istream &in, const std::filesystem::path &raw,
     }
     model.joints.resize(joints);
     for (auto &joint : model.joints) {
-      in >> joint.type >> joint.a >> joint.b;
-      CHECK(in && joint.a < count && joint.b < count && joint.a != joint.b &&
+      in >> joint.type >> joint.a >> joint.b >> joint.nocoll;
+      CHECK(in && (joint.nocoll == 0 || joint.nocoll == 1) &&
+            joint.a < count && joint.b < count && joint.a != joint.b &&
             (model.freeBodies[joint.a].active || model.freeBodies[joint.b].active));
       CHECK(joint.type == "HINGE" || joint.type == "FIXED" || joint.type == "SLIDER" ||
             joint.type == "PISTON" || joint.type == "POINT");
-      joint.enabled = joint.nocoll = 1;
+      joint.enabled = 1;
       joint.local_frames = true;
       pose(joint.xf.p, joint.xf.q);
       pose(joint.frame_b.p, joint.frame_b.q);
@@ -901,7 +893,7 @@ std::string bake(std::istream &in, const std::filesystem::path &raw,
     xyz(d.target);
     CHECK(in && d.strength >= 0 && d.rest >= 0 && d.force >= 0 && d.strain >= 0);
     CHECK(!d.strain || d.rest > 0 || r.gauge > 0);
-    CHECK(r.kind != LinkKind::volume || d.rest > 1e-6f);
+    CHECK(r.kind != LinkKind::volume || d.rest > 0);
     CHECK((r.kind != LinkKind::attach && r.kind != LinkKind::weld) || d.rest == 0);
     if (r.kind < LinkKind::volume && d.strength > 0)
       CHECK(r.compliance || model.points.inverseMass[r.a] ||
@@ -966,8 +958,7 @@ std::string bake(std::istream &in, const std::filesystem::path &raw,
     CHECK(in && source.density > 0);
     CHECK(sheets == 1 && !fields && !model.plastic && model.creases.empty() &&
           model.chambers.empty() && model.tets.empty() &&
-          model.strands.directors.empty() && !model.surface.materials[0].ballCount &&
-          !model.surface.materials[0].aero &&
+          model.strands.directors.empty() && !model.surface.materials[0].crowdCount &&
           (kind == 'B' || (!model.quality && mapped)));
     for (auto &link : model.links) CHECK(link.kind == LinkKind::weld && !link.release);
   }
@@ -1015,7 +1006,7 @@ std::string bake(std::istream &in, const std::filesystem::path &raw,
     for (U i = 0; i < sheets; ++i) {
       auto &a = model.surface.materials[i];
       xyz(a.wind);
-      // Blender has separate isotropic air damping. Only an incident
+      // Isotropic air damping is separate. Only an incident
       // wind field adds relative pressure, including when keyed on/off.
       // Scripted sheets carry their own entrainment coefficient.
       if (model.quality && !entrainment.empty())

@@ -2,6 +2,7 @@
 // Compiles kernels while the library is built. Whoever runs it needs only the driver.
 // ptx LIBNVRTC FOLDER OUT.cpp cloth|hair KIND...: as PTX for all cards. Their machine code is there for these kinds.
 // ptx LIBNVRTC FOLDER OUT.cpp cloth|hair sm_KIND: that machine code for one kind.
+// ptx LIBNVRTC FOLDER OUT.cpp grip: hair with the test steps, PTX alone.
 // ptx LIBNVRTC FOLDER OUT.cpp cloth -DASKED: as PTX alone, with that option.
 #include <cstdio>
 #include <cstdlib>
@@ -47,10 +48,11 @@ int main(int argc, char **argv) {
     return m;
   };
   const std::string what = argv[4], last = argc > 5 ? argv[argc - 1] : "";
-  const bool hair = what == "hair", code = !last.rfind("sm_", 0), asked = !last.rfind("-D", 0);
+  const bool hair = what == "hair" || what == "grip", code = !last.rfind("sm_", 0), asked = !last.rfind("-D", 0);
   const char *name[] = {hair ? "strand.h" : "layout.h", hair ? "stages.h" : "step.inc"}, *main = hair ? "hair.cu" : "kernels.cu";
   const int registers = hair ? 128 : 64;
   std::string source = text(main), first = text(name[0]), second = text(name[1]);
+  if (what == "grip") source += "\n" + text("../../tests/grip-step.h");
   const char *body[] = {first.c_str(), second.c_str()};
   // PTX is for Turing and later. How many registers that gets is told to the driver, see Making.
   std::string arch = "-arch=" + (code ? last : "compute_75"), room = "-maxrregcount=" + std::to_string(registers);
@@ -82,6 +84,7 @@ int main(int argc, char **argv) {
   }
   q.assign(size("nvrtcGetPTXSize", program) + 1, 0), ((int (*)(void *, char *))dlsym(lib, "nvrtcGetPTX"))(program, q.data());
   out << "#include \"cuda.h\"\n";
+  if (what == "grip") out << "extern const CardKernels grip_kernels;\n";
   if (!hair) {
     int major = 0, minor = 0;
     ((int (*)(int *, int *))dlsym(lib, "nvrtcVersion"))(&major, &minor);

@@ -36,7 +36,7 @@ set(shader_inputs "${CMAKE_CURRENT_BINARY_DIR}/shader-inputs.txt")
 include("${CMAKE_CURRENT_LIST_DIR}/ShaderInputs.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shader_inputs}")
 add_custom_target(shader_inputs
-  COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_LIST_DIR}/ShaderInputs.cmake"
+  COMMAND "${CMAKE_COMMAND}" "-Dextra_kernel_root=${extra_kernel_root}" -P "${CMAKE_CURRENT_LIST_DIR}/ShaderInputs.cmake"
   BYPRODUCTS "${shader_inputs}" VERBATIM)
 
 # Use relative output names so the same command can run in a clean directory.

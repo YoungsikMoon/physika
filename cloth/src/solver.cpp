@@ -141,7 +141,7 @@ struct Solver::Self {
     Thread::At squash(double e, int a) const {
       double f = buckle[a], all = k[a];
       if (!(all > 0) || !(f > 0))
-        return {all * e, all, all * e * e / 2};
+        return {}; // zero buckling load: no resistance in compression
       double t = std::expm1(all * e / f);
       return {f * t, all * (1 + t), f * f / all * t - f * e};
     }
@@ -192,7 +192,10 @@ struct Solver::Self {
     return at == shift.end() ? V3{} : at->second;
   }
   double haul = 0, lift = 0, row = 0, curve0 = 0, depth0 = 0; // haul: share of what holds cloth together that it is pulled with, lift: the same of solids. How much was left then. row: mean edge length
-  Winding wind;
+  // A trial usually reuses the winding of the last surface. Keep that
+  // exact answer alive until the trial commits, without copying its tree.
+  std::shared_ptr<Winding> windingData = std::make_shared<Winding>();
+  double wind(V3 p) const { return (*windingData)(p); }
   std::vector<int> homes; // all of them, sorted
   Shell shell;
   int drawn = 0;             // body points as given
@@ -490,9 +493,15 @@ struct Solver::Self {
   std::vector<Rub> rub;
   // Friction is a spring before it slides. One that began anew in each step would give a little in each, and cloth that
   // hangs on friction, or is pressed out of a closing fold, would creep for ever. So a pair hands on how far it has given,
-  // in parts of what it gives before it slides. From one frame to the next that is forgotten: a saved cloth needs no more
-  // than its places and speeds, and what is given once a frame can't be seen.
-  std::map<std::array<int, 5>, V3> handed;
+  // in parts of what it gives before it slides. The same pair name as on the card, also in a saved frame.
+  static unsigned long long nameOf(const int *v, bool edges) {
+    unsigned long long k = edges ? 0x9e3779b97f4a7c15ull : 0x2545f4914f6cdd1dull;
+    for (int j = 0; j < 4; j++)
+      k = (k ^ (unsigned long long)(v[j] + 1)) * 0xff51afd7ed558ccdull, k ^= k >> 32;
+    return k ? k : 1;
+  }
+  struct Stuck { V3 slip; double seconds; };
+  std::map<uint64_t, Stuck> handed;
   V3 given(const Rub &p) const {
     V3 u = p.kept;
     for (int k = 0; k < 4; k++)
@@ -500,11 +509,18 @@ struct Solver::Self {
     return u - p.n * dot(u, p.n);
   }
   void stick() {
+    auto before = std::move(handed);
     handed.clear();
     for (auto &p : rub)
       if (!p.parting && p.force > 0) {
         V3 u = given(p);
-        handed[{p.v[0], p.v[1], p.v[2], p.v[3], p.edges}] = u * (1 / std::max(norm(u), o.slip * h));
+        auto key = nameOf(p.v, p.edges);
+        double length = norm(u), duration = 0;
+        if (length < o.slip * h) {
+          auto it = before.find(key);
+          duration = h + (it == before.end() ? 0 : it->second.seconds);
+        }
+        handed[key] = {u * (1 / std::max(length, o.slip * h)), duration};
       }
   }
 
@@ -567,6 +583,7 @@ struct Solver::Self {
         throw std::runtime_error(std::string(what) + ": wrong count");
     };
     fits(s.start, c, "start"), fits(s.shrink, s.sheet.size(), "shrink"), fits(s.tie, c, "tie"), fits(s.ghost, s.sheet.size(), "ghost"), fits(s.twin, c, "twin");
+    fits(s.massArea, s.sheet.size(), "mass_area");
     fits(s.mass, c, "mass"), fits(s.drag, c, "drag"), fits(s.calm, c, "calm");
     fits(s.grip, n - c, "grip"), fits(s.layer, n - c, "layer"), fits(s.blown, s.sheet.size(), "blown");
     x = goal = s.rest;
@@ -579,15 +596,21 @@ struct Solver::Self {
     for (int i = 0; i < c; i++)
       held[i] = s.pinned.empty() ? 0 : s.pinned[i], half[i] = 0;
     int kinds = s.fabrics.size();
+    if (!s.selfContact.empty() && int(s.selfContact.size()) != kinds)
+      throw std::runtime_error("self_contact: wrong count");
     if (s.loads.size() != 1 && int(s.loads.size()) != kinds || !s.between.empty() && s.between.size() != size_t(kinds) * kinds || !s.away.empty() && int(s.away.size()) != kinds)
       throw std::runtime_error("loads, friction between fabrics or distance from bodies: wrong count");
-    wears.assign(c, 0);
+    wears.assign(c, -1);
     for (size_t t = s.sheet.size(); t-- > 0;)
       for (int k : s.sheet[t])
         wears[k] = s.fabric.empty() ? 0 : s.fabric[t];
     for (auto &k : s.cells) // what is in a solid is slowed by the air as its skin is
       for (int i : k.corner)
         wears[i] = std::max(0, kinds - int(s.stuffs.size())) + k.stuff;
+    for (auto &link : s.hangs) // Interior points have no incident triangle.
+      if (wears[link.v[0]] < 0 && link.v[0] == link.v[1] && link.v[1] == link.v[2])
+        wears[link.v[0]] = wears[link.v[3]];
+    std::replace(wears.begin(), wears.end(), -1, 0);
     thin = 1e300;
     for (auto &f : s.fabrics)
       thin = std::min(thin, f.thickness), grab.push_back(std::max(f.warp, f.weft)), slippery = std::min(slippery, f.grip);
@@ -620,6 +643,8 @@ struct Solver::Self {
       double twice = cross(q[1] - q[0], q[2] - q[0]);
       if (!(twice > 0))
         throw std::runtime_error("a cloth triangle has no area");
+      const double material = s.massArea.empty() ? twice : 2 * s.massArea[t];
+      if (!(material > 0)) throw std::runtime_error("mass_area: a cloth triangle needs positive material area");
       double size = s.shrink.empty() ? 1 : s.shrink[t]; // the mass stays
       const V3 more = s.times.empty() ? V3{1, 1, 1} : s.times[t];
       if (!(size > 0))
@@ -628,13 +653,13 @@ struct Solver::Self {
         V2 u = q[(k + 2) % 3] - q[(k + 1) % 3];
         e.b[k][0] = -u.y / twice / size, e.b[k][1] = u.x / twice / size;
         int a = s.sheet[t][k];
-        mass[a] += f.density * twice / 6;
-        holds[a].add((f.warp + f.weft) / 2 * more.x, twice), drag[a].add(f.drag, f.density * twice);
-        point[a] += twice / 6;
+        mass[a] += f.density * material / 6;
+        holds[a].add((f.warp + f.weft) / 2 * more.x, material), drag[a].add(f.drag, f.density * material);
+        point[a] += material / 6;
         half[a] = std::max(half[a], f.thickness / 2);
         star[a].push_back(t * 4 + k);
       }
-      e.area = twice / 2 * size * size;
+      e.area = material / 2 * size * size;
       e.k[0] = Thread(f.warp, f.linearity, f.load), e.k[1] = Thread(f.weft, f.linearity, f.load);
       e.k[0].k *= more.x, e.k[1].k *= more.x; // as so many of them side by side
       e.shear = f.shear * more.y, e.damp = f.damping;
@@ -697,7 +722,11 @@ struct Solver::Self {
       double l = norm(x[a] - x[b]);
       // A point on the rim has half a cell.
       double width = sqrt(covers(a) + covers(b));
-      seam.push_back({a, b, l, sqrt(2 * l / 9.81), std::min(s.sewing * width, s.thread.empty() ? 1e300 : s.thread[seam.size()])});
+      // By half draw each rim should have fallen at most half a cell. Otherwise
+      // two panels started far apart can fall past the shoulder before they meet.
+      // The pull is still limited by the thread and the fabric.
+      double time = sqrt(2 * std::min(l, 2 * width) / 9.81);
+      seam.push_back({a, b, l, time, std::min(s.sewing * width, s.thread.empty() ? 1e300 : s.thread[seam.size()])});
     }
 
     face = s.sheet;
@@ -931,7 +960,7 @@ struct Solver::Self {
   double pressing(const Bag &b) const { return load(b).pressure + (b.closed ? load(b).more : 0); }
   bool weighed() const { return !bag.empty() && std::any_of(s.loads.begin(), s.loads.end(), [](auto &k) { return k.filling != 0; }); }
   bool filled(const Bag &b) const { return load(b).gas > 0 && b.closed && b.room > 0; }
-  std::vector<V3> field;
+  std::vector<V3> field, magnetic;
   // What goes through each point, triangle and edge of the cloth, as Scene::ghost says it of triangles. An edge or a point
   // is in contact as long as one triangle at it is, and what has none at all, as what is inside a solid, touches nothing.
   struct { std::vector<char> point, face, edge; } lets;
@@ -952,12 +981,16 @@ struct Solver::Self {
           lets.edge[std::lower_bound(edge.begin(), edge.begin() + clothEdges, std::array{a, b}) - edge.begin()] &= s.ghost[f];
   }
   static int bits(const std::vector<char> &of, int k) { return k < int(of.size()) ? of[k] : 0; } // a body has none
+  bool sameSheet(int a, int b) const {
+    return !s.selfContact.empty() && s.selfContact[a][0] > 0 && s.selfContact[a][0] == s.selfContact[b][0];
+  }
   // Whether two things go through each other: what goes through either, and a point of each. One may be a body's.
   bool passing(int bits, int i, int j) const {
     if (i >= c || j >= c)
       return bits & 2;
     int a = wears[i], b = wears[j];
-    return bits & (a == b ? 1 : 4) || !s.between.empty() && rubs(a, b) < 0;
+    bool own = a == b || sameSheet(a, b);
+    return bits & (own ? 1 : 4) || !s.between.empty() && rubs(a, b) < 0;
   }
   bool pointPasses(int i, int f) const { return passing(bits(lets.point, i) | bits(lets.face, f), i, face[f][0]); }
   bool edgePasses(int e, int f) const { return passing(bits(lets.edge, e) | bits(lets.edge, f), edge[e][0], edge[f][0]); }
@@ -1075,6 +1108,13 @@ struct Solver::Self {
   // inside of a core finds no balance, and at four times this pace it trembles.
   std::vector<double> fit, alone; // with its neighbours, and each for itself. Empty: all of it everywhere
   std::array<double, 2> stays(int i) const { return s.away.empty() ? std::array{half[i], 1.} : s.away[wears[i]]; }
+  template <class F> static void eachShape(const std::vector<V3> &from, const std::vector<V3> &to, F look) {
+    look(from);
+    if (!std::equal(from.begin(), from.end(), to.begin(), to.end(), [](V3 a, V3 b) {
+          return a.x == b.x && a.y == b.y && a.z == b.z;
+        }))
+      look(to);
+  }
   void crowd(const std::vector<V3> &target, double dt) {
     fit.clear();
     auto asks = [&](int k) { return (s.layer.empty() ? s.bodyThickness : s.layer[k]) / 2; };
@@ -1129,9 +1169,7 @@ struct Solver::Self {
               own[i] = std::min(own[i], std::max(0., (std::max(0., a.gap + b.gap) / 1.1 - far) / much));
       });
     };
-    look(from);
-    if (&from != &target)
-      look(target);
+    eachShape(from, target, look);
     if (*std::min_element(own.begin(), own.end()) == 1)
       return alone.clear();
     fit = alone = own; // a pair asks one of its corners
@@ -1475,7 +1513,9 @@ struct Solver::Self {
   // By the drawn triangles: the surface cut finer is the same one, and has a thousand times as many where things lie on a table.
   void winding(const std::vector<V3> &at) {
     plant(at.data() + c), open(at.data() + c);
-    wind.build(bodyTree, [&](int f) {
+    if (windingData.use_count() > 1)
+      windingData = std::make_shared<Winding>();
+    windingData->build(bodyTree, [&](int f) {
       auto &t = shell.drawn[f];
       return bare[f] ? std::array<V3, 3>{at[c + t[0]], at[c + t[0]], at[c + t[0]]} : std::array<V3, 3>{at[c + t[0]], at[c + t[1]], at[c + t[2]]};
     });
@@ -2329,6 +2369,8 @@ struct Solver::Self {
 
   // How close two points come. From a body each fabric may have a distance of its own.
   double reach(int a, int b) const {
+    if (a < c && b < c && sameSheet(wears[a], wears[b]))
+      return s.selfContact[wears[a]][1] + s.selfContact[wears[b]][1];
     if (s.away.empty() && fit.empty() || (a < c) == (b < c))
       return half[a] + half[b];
     const int i = std::min(a, b);
@@ -2336,7 +2378,10 @@ struct Solver::Self {
     return far + share * (fit.empty() ? 1 : fit[i]) * half[std::max(a, b)];
   }
   double extra(int i) const { return s.away.empty() || i >= c || !(half[i] > 0) ? 0 : std::max(0., s.away[wears[i]][0] - half[i]); } // how much further from bodies than from cloth, at most
-  double broad(int i) const { return half[i] + extra(i); }
+  double envelope(int i) const {
+    return s.selfContact.empty() || i >= c || !half[i] ? half[i] : std::max(half[i], s.selfContact[wears[i]][1]);
+  }
+  double broad(int i) const { return std::max(envelope(i), half[i] + extra(i)); }
   // How far things keep from each other: each point from cloth, and from bodies by itself and by its share of theirs. Then bodies' own.
   struct Kept {
     std::vector<std::array<float, 3>> cloth;
@@ -2344,6 +2389,8 @@ struct Solver::Self {
     // Whether anything keeps more than a tenth further than it did there, for the same points. What lies on something is too close
     // to it then. Less is within what a contact gives way by when it is pressed, and comes with each frame if a setting is keyed.
     bool closer(const Kept &was) const {
+      if (cloth.size() != was.cloth.size()) // separate self distances added or removed
+        return true;
       const float much = 1.1f;
       std::set<std::array<float, 4>> pairs;
       for (size_t i = 0; i < cloth.size(); i++) {
@@ -2364,6 +2411,11 @@ struct Solver::Self {
       auto [far, share] = s.away.empty() || !(half[i] > 0) ? std::array{half[i], 1.} : s.away[wears[i]];
       all.cloth.push_back({float(half[i]), float(far), float(share)});
     }
+    // An independent self gap can grow while remaining below thickness.
+    // Save it separately, retaining the original layout for ordinary cloth.
+    if (!s.selfContact.empty())
+      for (int i = 0; i < c; i++)
+        all.cloth.push_back({float(s.selfContact[wears[i]][1]), 0, 0});
     for (int k = 0; k < drawn; k++)
       all.body.push_back(float(s.layer.empty() ? s.bodyThickness : s.layer[k]) / 2);
     return all;
@@ -2382,7 +2434,7 @@ struct Solver::Self {
       if (!held[i])
         b.grow(half[i] + .05 * norm(to[i] - from[i]));
       room[i] = b;
-      b.grow(half[i]);
+      b.grow(envelope(i));
       wide[i] = b;
     });
     // What cloth keeps from bodies beyond that counts only between the two, else a stack of it would be all neighbours.
@@ -2520,15 +2572,19 @@ struct Solver::Self {
   // sides of a cut, which lie on each other at rest.
   bool crowded(const Pair &p, double d, Round &r) const { return .8 * d < p.reach && d > drawnOn * p.reach && joined(p, r); }
   // The two sides of a cut, where they were one.
-  bool torn(const Pair &p, double d) const {
+  double torn(const Pair &p, double d) const {
     if (s.twin.empty() || d > drawnOn * p.reach)
-      return false;
+      return 1;
     int m = p.edges ? 2 : 1;
     for (int i = 0; i < m; i++)
       for (int j = m; j < 4; j++)
-        if (s.twin[p.v[i]] == s.twin[p.v[j]])
-          return true;
-    return false;
+        if (s.twin[p.v[i]] == s.twin[p.v[j]]) {
+          double gap = std::min(nearest(p, x0.data()).d, nearest(p, x.data()).d);
+          if (s.twin[p.v[i]] < 0 && gap <= drawnOn * p.reach)
+            return 0;
+          return std::clamp(.8 * gap / p.reach, .8 * ajar, 1.);
+        }
+    return 1;
   }
   void settle(Pair &p, std::vector<Pair> &out) const {
     p.push = grasp(p);
@@ -2541,8 +2597,8 @@ struct Solver::Self {
       round.a = -1;
       if (crowded(p, d, round))
         p.reach = .8 * d;
-      else if (torn(p, d)) // no wider than they have come apart: they were one, and nothing presses between them
-        p.reach *= std::clamp(.8 * std::min(nearest(p, x0.data()).d, nearest(p, x.data()).d) / p.reach, .8 * ajar, 1.);
+      else // no wider than they have come apart
+        p.reach *= torn(p, d);
       if (!(p.reach > 0))
         return;
     }
@@ -2841,6 +2897,8 @@ struct Solver::Self {
   // from the start of the step, so that the rest is a quadratic form that only
   // takes energy out of the difference to the wind.
   V3 gust;
+  std::vector<V3> stream;
+  V3 flowAt(int i) const { return stream.empty() ? gust : stream[i]; }
   std::vector<M3> breeze;          // N/m
   std::vector<V3> blown;           // where the wind alone would carry the point
   // A push has its direction from the triangle and its strength from how squarely
@@ -2883,13 +2941,13 @@ struct Solver::Self {
       double area = norm(a) / 2;
       if (!(area > 0))
         continue;
-      V3 z = a * (.5 / area), u = gust - (v[t[0]] + v[t[1]] + v[t[2]]) * (1 / 3.);
+      V3 z = a * (.5 / area), u = (stream.empty() ? gust : (stream[t[0]] + stream[t[1]] + stream[t[2]]) * (1 / 3.)) - (v[t[0]] + v[t[1]] + v[t[2]]) * (1 / 3.);
       double q = s.air * area / 2 / 3 / h, across = 1.17 * std::abs(dot(u, z)), along = .02 * norm(u);
       M3 k = eye(q * along) + outer(z, z) * (q * (across - along));
       for (int i : t)
         breeze[i] += k;
     }
-    each(c, [&](int64_t i) { blown[i] = x0[i] + gust * h; });
+    each(c, [&](int64_t i) { blown[i] = x0[i] + flowAt(i) * h; });
   }
   // Each connected piece of cloth is a bag; skins of solids are none. A closed one may hold a fixed
   // amount of air, which presses the harder the less room it has. An open one has no inside but by
@@ -2901,6 +2959,9 @@ struct Solver::Self {
     int fabric = 0;
     double press = 0, firm = 0; // now, and by how much more per volume lost; of an open one see blow()
     V3 top;                     // of what fills it, nothing presses there
+    // A sealed bag can resume pressed flat. Use at least one tick of
+    // the card's fixed-point volume sum, as in swelling.
+    double gasVolume(double v) const { return std::max(v, unit * 0x1p-52); }
   };
   std::vector<Bag> bag;
   std::vector<int> bagOf;  // of each triangle of cloth
@@ -3022,18 +3083,36 @@ struct Solver::Self {
         bagAt[k] = bagOf[j.tris[i]];
     }
   }
-  // Where a frame begins: which of them are closed by now. True if that is news.
-  bool fasten() {
-    bool news = false;
+  // A tied seam need not yet enclose air. Keep the seal in a second bit
+  // of the existing stitch byte. Earlier saves contain only the knot bit.
+  std::vector<char> stitches() const {
+    std::vector<char> flags;
+    for (auto &k : seam)
+      flags.push_back(k.knot);
+    for (auto &j : sewn)
+      if (bag[j.bag].closed)
+        for (int i : j.seams)
+          flags[i] |= 2;
+    return flags;
+  }
+  void stitches(const std::vector<char> &flags) {
+    if (flags.size() != seam.size())
+      throw std::runtime_error("a saved state of another scene");
+    for (size_t i = 0; i < seam.size(); i++)
+      seam[i].knot = flags[i] & 1;
+    for (auto &j : sewn)
+      bundle(j, std::all_of(j.seams.begin(), j.seams.end(), [&](int i) { return flags[i] == 3; }));
+  }
+  // Which bags have closed by the start of this step?
+  void fasten() {
     for (auto &j : sewn) {
       bool on = std::all_of(j.seams.begin(), j.seams.end(), [&](int i) { return seam[i].knot; });
       if (on == bag[j.bag].closed)
         continue;
-      bundle(j, on), news = true;
+      bundle(j, on);
       if (on && !(volumes(x)[j.bag] > 0)) // nothing can fill what has no inside
         bundle(j, false);
     }
-    return news;
   }
   std::vector<double> volumes(const std::vector<V3> &x) const {
     std::vector<double> v(bag.size());
@@ -3052,9 +3131,13 @@ struct Solver::Self {
         continue;
       if (!filled(b))
         e -= pressing(b) * v[k];
-      else if (v[k] > 0)
-        e += (load(b).gas - pressing(b)) * (v[k] - b.room) - load(b).gas * b.room * log(v[k] / b.room);
-      else
+      else if (v[k] >= 0) {
+        // Below one tick the pressure stays constant, so continue the
+        // logarithm along its tangent. An inverted bag is still refused.
+        double room = b.gasVolume(v[k]);
+        double work = log(room / b.room) + (v[k] - room) / room;
+        e += (load(b).gas - pressing(b)) * (v[k] - b.room) - load(b).gas * b.room * work;
+      } else
         e = 1e300;
     }
     return e;
@@ -3103,8 +3186,9 @@ struct Solver::Self {
       auto &b = bag[k];
       b.press = b.closed ? pressing(b) : 0, b.firm = 0;
       if (filled(b)) {
-        double all = load(b).gas * b.room / v[k];
-        b.press = pressing(b) + all - load(b).gas, b.firm = all / v[k];
+        const double room = b.gasVolume(v[k]);
+        double all = load(b).gas * b.room / room;
+        b.press = pressing(b) + all - load(b).gas, b.firm = all / room;
       }
     }
     swell.resize(c);
@@ -3342,11 +3426,18 @@ struct Solver::Self {
       double l = norm(u), z = l - p.length, stiff = z > 0 ? p.pull : p.push, f = stiff * z;
       if (p.damping > 0)
         f += p.damping / h * (l - norm(x0[p.a] - x0[p.b])), stiff += p.damping / h;
-      if (!(stiff > 0) || !(l > 0))
+      if (!(stiff > 0))
         continue;
-      u = u * (1 / l);
+      if (l > 0)
+        u = u * (1 / l);
+      else {
+        // The length has no gradient at coincidence. Continue along the last
+        // separation, choosing the positive X axis at an initially closed link.
+        V3 from = x0[p.a] - x0[p.b];
+        u = norm(from) > 0 ? unit(from) : V3{1, 0, 0};
+      }
       // Pushed together it would rather turn away. The matrix leaves that out.
-      double across = std::max(0., f / l);
+      double across = l > 0 ? std::max(0., f / l) : p.length > 0 ? 0 : stiff;
       Spring k{{p.a, p.b, p.a, p.a}, {1, -1, 0, 0}, eye(across) + outer(u, u) * (stiff - across)};
       spring.push_back(k), push.push_back({u * f, u * -f, V3{}, V3{}});
     }
@@ -3476,8 +3567,8 @@ struct Solver::Self {
       k.n = q.n;
       for (int j = 0; j < 4; j++)
         k.v[j] = p.v[j], k.w[j] = q.w[j];
-      if (auto had = handed.find(name(p)); had != handed.end())
-        k.kept = had->second * (o.slip * h);
+      if (auto had = handed.find(nameOf(p.v, p.edges)); had != handed.end())
+        k.kept = had->second.slip * (o.slip * h);
       if (k.force > 0)
         now[name(p)] = k;
     }
@@ -4337,7 +4428,7 @@ struct Solver::Self {
     newly = false; // not yet: bodies grow back against what lies on them
     const double now = clock;
     fall = s.gravity;
-    std::vector<V3> still(c + drawn), field0, speed = v, full = shape, back = drawn ? recede() : full;
+    std::vector<V3> still(c + drawn), field0, magnetic0, stream0, speed = v, full = shape, back = drawn ? recede() : full;
     double far = 0;
     for (V3 a : back)
       far = std::max(far, norm(a));
@@ -4354,7 +4445,7 @@ struct Solver::Self {
     auto loads = s.loads;
     for (auto &k : s.loads) // air that is shut in stays, it holds the room
       k.push = {}, k.pressure = k.more = k.filling = 0;
-    s.gravity = gust = {}, field0.swap(field), tangled = false, look = true, caught();
+    s.gravity = gust = {}, field0.swap(field), magnetic0.swap(magnetic), stream0.swap(stream), tangled = false, look = true, caught();
     // On until nothing is cut and what was squeezed on the way has come to rest, or it would jump when time starts.
     // What the scene holds in something never comes free: no more once that gets no better.
     double going = 1e300;
@@ -4366,7 +4457,10 @@ struct Solver::Self {
 #ifdef CARD
       if (o.card && !beyond()) {
         clock = now - part; // seams wait
-        onCard(part, still);
+        // Each pass starts at rest and has only an eighth of a frame.
+        // Give its smallest steps the full iteration budget at 1/256,
+        // before they get too short to push a fold out of a thin body.
+        onCard(part, still, 256);
       } else
 #endif
       {
@@ -4378,7 +4472,11 @@ struct Solver::Self {
         least = r.cuts, last = k;
       going = largest(c, [&](int64_t i) { return norm(x[i] - from[i]); });
     }
+    // These passes took no scene time. They cannot qualify a new contact as
+    // having stayed below the sliding limit for an entire frame.
+    handed.clear();
     s.gravity = weight, gust = blows, s.loads = loads, field.swap(field0), past = {}, clock = now;
+    stream.swap(stream0), magnetic.swap(magnetic0);
     v.resize(n); // the body's surface may have been cut finer meanwhile
     std::copy_n(speed.begin(), c, v.begin());
     for (int i = c; i < n; i++)
@@ -4390,9 +4488,10 @@ struct Solver::Self {
       return;
     std::vector<V3> exit(c);
     strayed(crossings(), exit);
-    Sets piece(c);
-    for (int f = 0; f < clothFaces; f++)
-      piece.join(face[f][0], face[f][1]), piece.join(face[f][0], face[f][2]);
+    checkSupport();
+  }
+  void checkSupport() const {
+    auto piece = pieces();
     std::vector<char> hangs(c);
     for (int i = 0; i < c; i++)
       hangs[piece.of(i)] |= held[i] || tie[i] > 0 || yield[i] > 0;
@@ -4516,11 +4615,14 @@ struct Solver::Self {
   // Held cloth gives way as skin does (flesh): where the scene carries it through something, and where something was in its way in
   // the frame before. The whole band does: what crosses itself also stretches it to several times its length, and part of a band
   // alone has to follow that. It is held again once all of it is back.
+  bool conflict = false;
   void pins(const std::vector<V3> &target) {
+    conflict = false;
     if (s.pinned.empty())
       return;
     std::vector<char> give(c);
     carried(target, give);
+    conflict = std::ranges::any_of(give, [](char v) { return v != 0; });
     for (int i = 0; i < c; i++)
       if (s.pinned[i])
         give[i] |= norm(x[i] - goal[i]) > (yield[i] > 0 ? 4 * start : skin / 2);
@@ -4543,6 +4645,48 @@ struct Solver::Self {
         held[i] = !give[i], yield[i] = give[i] ? GRIP * covers(i) : 0;
   }
 
+  // Vector order is also the checkpoint format. A trial on this same
+  // solver can copy these directly, without translating a saved scene.
+  template <class F> auto shellState(F f) {
+    return f(shell.of, shell.w, shell.tri, shell.from, shell.fine, shell.born, shape);
+  }
+  template <class F> auto motionState(F f) {
+    return f(x, v, goal, held, yield, loose, fresh, lost, exits, late, past.x, past.v, past.a, past.touched);
+  }
+  template <class F> auto contactState(F f) {
+    return f(firmer, pushing, onPath, home, alone);
+  }
+
+  auto rollback() {
+    auto keep = [](auto &...live) {
+      return [&live..., ...was = live]() mutable { ((live = std::move(was)), ...); };
+    };
+    // Keep the scalars and maps in their native form, including the
+    // within-frame state that a checkpoint deliberately forgets.
+    auto history = keep(past.h, clock, haul, curve0, tangled, look, lift, depth0, early, fall, gust, seam, parting,
+                        handed, begins, newly, coming, conflict, shift, h, fit, poor, seamed, corners);
+    auto surface = keep(where, settled, windingData);
+    std::vector<char> closed;
+    for (auto &j : sewn)
+      closed.push_back(bag[j.bag].closed);
+    return [this, mesh = shellState(keep), motion = motionState(keep), contact = contactState(keep),
+            history = std::move(history), surface = std::move(surface), closed = std::move(closed)]() mutable {
+      mesh();
+      if (!s.body.empty()) {
+        shell.lies.clear();
+        dress(); // sets holds on unused points, so restore motion afterwards
+      }
+      motion(), contact(), history(), surface(), sides();
+      for (size_t i = 0; i < sewn.size(); i++)
+        bundle(sewn[i], closed[i]);
+#ifdef CARD
+      // play uploads motion afresh and step.inc clears the friction
+      // table on entry. Discard cached surface and pressure mappings too.
+      shaped = dealt = false;
+#endif
+    };
+  }
+
   // A step that is not solved is taken again in two halves.
   Report step(double dt, const std::vector<V3> &target, int depth = 0) {
     if (!depth)
@@ -4560,30 +4704,34 @@ struct Solver::Self {
       }
     }
 #endif
-    auto had = alone;
+    auto undo = rollback();
     refine({target.begin() + c, target.end()}, dt);
-    auto from = x, speed = v, path = goal, last = shape;
-    auto stiff = held;
-    auto give = yield;
-    auto before = past;
-    auto stood = handed;
-    double began = clock;
     Report a = attempt(dt, target);
     a.parts = 1;
-    if (a.solved && a.arrived || depth >= o.halvings)
+    if (a.solved && a.arrived || depth >= o.halvings) {
+      for (auto limit : s.limits) {
+        auto &k = s.struts[limit.row];
+        double length = norm(x[k.a] - x[k.b]);
+        if (length < limit.shortest || length > limit.longest)
+          a.until = 0, a.over.emplace_back(limit.row, length - k.length);
+      }
       return a;
+    }
     if (o.log)
       printf("  halved to %.3g s: arrived %d correction %.3g\n", dt / 2, a.arrived,
              a.correction);
-    x = from, v = speed, past = before, handed = stood, alone = had, goal = path, held = stiff, yield = give, clock = began, shape = last;
+    undo();
     auto mid = target;
     for (int i = 0; i < c + drawn; i++)
       if (i >= c || held[i] || tie[i] > 0 || yield[i] > 0)
-        mid[i] = ((i >= c ? last[i - c] : held[i] ? from[i] : path[i]) + target[i]) * .5;
+        mid[i] = ((i >= c ? shape[i - c] : held[i] ? x[i] : goal[i]) + target[i]) * .5;
     Report b = step(dt / 2, mid, depth + 1);
-    if (!b.arrived)
+    if (!b.arrived || !b.over.empty()) {
+      b.until *= .5;
       return b;
+    }
     Report q = step(dt / 2, target, depth + 1);
+    q.until = (1 + q.until) * .5;
     q.parts += b.parts;
     q.solved &= b.solved;
     q.friction = std::max(q.friction, b.friction);
@@ -4635,7 +4783,10 @@ struct Solver::Self {
     base.resize(n), inert.resize(n), span.resize(n);
     each(n, [&](int64_t i) {
       double b = 0;
-      if (o.order > 1 && i < c && past.h > 0 && past.a.size() && !past.touched[i]) {
+      // With a magnetic field the midpoint rotation supplies the full change
+      // in velocity. Extrapolating the previous turn as well would do work.
+      bool turning = i < c && !magnetic.empty() && dot(magnetic[i], magnetic[i]) > 0;
+      if (!turning && o.order > 1 && i < c && past.h > 0 && past.a.size() && !past.touched[i]) {
         V3 a = (v[i] - past.v[i]) * (1 / past.h);
         double l = dot(a, a);
         b = full * (l > 0 ? std::clamp(dot(a, past.a[i]) / l, 0., 1.) : 1);
@@ -4644,7 +4795,7 @@ struct Solver::Self {
       inert[i] = air / (g * g);
       base[i] = b > 0 ? x[i] + (x[i] - past.x[i]) * b : x[i];
       V3 u = b > 0 ? v[i] + (v[i] - past.v[i]) * b : v[i];
-      y[i] = held[i] ? goal[i] : base[i] + (u + (field.empty() || i >= c ? s.gravity : s.gravity + field[i]) * g) * (g / air);
+      y[i] = held[i] ? goal[i] : base[i] + (u + external(i, u) * g) * (g / air);
     });
     before.resize(3 * el.size());
     each(el.size(), [&](int64_t t) {
@@ -4748,6 +4899,8 @@ struct Solver::Self {
         if (p.w[j] != 0)
           past.touched[p.v[j]] = 1;
     each(n, [&](int64_t i) {
+      if (i < c && !magnetic.empty() && dot(magnetic[i], magnetic[i]) > 0)
+        past.touched[i] = 1; // no extrapolation across switch-off either
       v[i] = held[i] ? (x[i] - x0[i]) * (1 / h) : (x[i] - base[i]) * (1 / span[i]);
     });
     // Coming untangled is no motion of the cloth and leaves no speed. Nor does shrinking.
@@ -4783,35 +4936,36 @@ struct Solver::Self {
     std::vector<int> of; // of a point, -1: none
     std::vector<float> share; // of its piece's mass that can move
   };
+  // Support and changes of rest shape travel along the same connections.
+  Sets pieces() const {
+    Sets piece(c);
+    for (auto &t : s.sheet)
+      piece.join(t[0], t[1]), piece.join(t[1], t[2]);
+    for (auto &k : seam)
+      if (k.knot || k.force > 0)
+        piece.join(k.a, k.b);
+    for (auto &k : s.struts)
+      if (k.pull > 0 || k.push > 0 || k.damping > 0)
+        piece.join(k.a, k.b);
+    for (int i = 0; i < int(matter.size()); i++)
+      if (matter[i] && !netted[i]) // nets are already connected by their faces and active struts
+        piece.join(i, matter[i] - 1);
+    return piece;
+  }
   Flocks flocks() const {
     Flocks f;
     if (s.settle.empty())
       return f;
-    std::vector<int> up(c), one(matter.empty() ? 0 : 1 + *std::max_element(matter.begin(), matter.end()), -1);
-    std::iota(up.begin(), up.end(), 0);
-    auto top = [&](int i) {
-      while (up[i] != i)
-        i = up[i] = up[up[i]];
-      return i;
-    };
-    for (auto &t : s.sheet)
-      up[top(t[0])] = top(t[1]), up[top(t[1])] = top(t[2]);
-    for (auto [a, b] : s.seams)
-      up[top(a)] = top(b);
-    for (auto &k : s.struts)
-      up[top(k.a)] = top(k.b);
-    for (int i = 0; i < c && !one.empty(); i++)
-      if (int &k = one[matter[i]]; matter[i])
-        k < 0 ? k = i : up[top(i)] = top(k);
+    auto piece = pieces();
     std::vector<char> jumps(c); // a piece as a whole, whatever of it has jumped
     for (int i = 0; i < c; i++)
-      jumps[top(i)] |= s.settle[i];
+      jumps[piece.of(i)] |= s.settle[i];
     std::vector<int> name(c, -1);
     std::vector<double> all;
     f.of.assign(c, -1), f.share.assign(c, 0);
     for (int i = 0; i < c; i++)
-      if (jumps[top(i)]) {
-        int &k = name[top(i)];
+      if (jumps[piece.of(i)]) {
+        int &k = name[piece.of(i)];
         if (k < 0)
           k = f.count++, all.push_back(0);
         f.of[i] = k, all[k] += held[i] ? 0 : mass[i];
@@ -4824,7 +4978,21 @@ struct Solver::Self {
   // As the card does it, see flocks_ there: how the piece moves as a whole, and how each point does within it.
   void calmed(const std::vector<V3> &before) {
     const Flocks f = flocks();
-    const double carried = largest(n, [&](int64_t i) { return held[i] ? norm(v[i]) : 0; });
+    // A moving support can carry its piece, or a piece it actually touches.
+    std::vector<double> carried(f.count);
+    for (int i = 0; i < c; i++)
+      if (int k = f.of[i]; k >= 0 && (held[i] || tie[i] > 0 || yield[i] > 0))
+        carried[k] = std::max(carried[k], norm(goal[i] - was[i]) / h);
+    for (size_t t = 0; t < pair.size(); t++)
+      if (auto &p = pair[t]; near[t].d < p.reach) {
+        double speed = 0;
+        for (int j = 0; j < 4; j++)
+          if (int i = p.v[j]; held[i] && near[t].w[j] != 0)
+            speed = std::max(speed, norm(v[i]));
+        for (int j = 0; j < 4; j++)
+          if (int i = p.v[j]; i < c && f.of[i] >= 0 && near[t].w[j] != 0)
+            carried[f.of[i]] = std::max(carried[f.of[i]], speed);
+      }
     std::vector<std::array<V3, 3>> all(f.count);
     for (int i = 0; i < c; i++)
       if (f.of[i] >= 0 && !held[i]) {
@@ -4835,24 +5003,34 @@ struct Solver::Self {
       if (f.of[i] < 0 || held[i])
         return;
       auto [was, push, to] = all[f.of[i]];
-      v[i] = urged(was, push, to, carried) + urged(before[i] - was, urge(i, before[i]) * h - push, v[i] - to, carried);
+      double speed = carried[f.of[i]];
+      v[i] = urged(was, push, to, speed) + urged(before[i] - was, urge(i, before[i]) * h - push, v[i] - to, speed);
     });
+  }
+  V3 external(int i, V3 was) const {
+    V3 a = s.gravity;
+    if (i < c && !field.empty())
+      a += field[i];
+    if (i < c && !magnetic.empty()) {
+      // Solve dv = h (v + dv/2) cross B. Its dot with v + dv/2 vanishes.
+      V3 t = magnetic[i] * (.5 * h);
+      a += cross(was + cross(was, t), magnetic[i]) * (1 / (1 + dot(t, t)));
+    }
+    return a;
   }
   // m/s2, what pushes a point from outside.
   V3 urge(int i, V3 was) const {
-    V3 a = s.gravity, f{};
-    if (!field.empty())
-      a += field[i];
+    V3 a = external(i, was), f{};
     if (!thrust.empty())
       f += thrust[i];
     if (s.air > 0 && !breeze.empty())
-      f += breeze[i] * ((gust - was) * h);
+      f += breeze[i] * ((flowAt(i) - was) * h);
     return mass[i] > 0 ? a + f * (1 / mass[i]) : a;
   }
   // From `was` to `to`, but no faster than that push has made it, or the scene that carries it. What is too much is taken off on
   // the way back to how it would go by the push alone.
   static V3 urged(V3 was, V3 push, V3 to, double carried) {
-    const double most = norm(was) + carried + norm(push);
+    const double most = std::max(norm(was), carried) + norm(push);
     if (!(norm(to) > most))
       return to;
     const V3 alone = was + push, off = to - alone;
@@ -5095,28 +5273,21 @@ struct Solver::Self {
 };
 
 template <class F> static void state(Solver::Self &e, F f) {
-  f(e.shell.of), f(e.shell.w), f(e.shell.tri), f(e.shell.from), f(e.shell.fine), f(e.shell.born), f(e.shape);
-  f(e.x), f(e.v), f(e.goal), f(e.held), f(e.yield), f(e.loose), f(e.fresh), f(e.lost), f(e.exits), f(e.late);
-  f(e.past.x), f(e.past.v), f(e.past.a), f(e.past.touched);
+  auto lists = [&](auto &...v) { (f(v), ...); };
+  e.shellState(lists), e.motionState(lists);
   std::vector<double> one{e.past.h, e.clock, e.haul, e.curve0, 0, double(e.tangled), double(e.look), e.lift, e.depth0, double(e.early), e.fall.x, e.fall.y, e.fall.z};
   f(one);
   e.past.h = one[0], e.clock = one[1], e.haul = one[2], e.curve0 = one[3], e.lift = one[7], e.depth0 = one[8];
   e.tangled = one[5] != 0, e.look = one[6] != 0, e.early = one[9] != 0, e.fall = {one[10], one[11], one[12]};
   std::vector<V3> blow{e.gust};
   f(blow), blow.resize(1), e.gust = blow[0];
-  std::vector<char> knot;
-  for (auto &k : e.seam)
-    knot.push_back(k.knot);
-  f(knot);
-  if (knot.size() != e.seam.size())
-    throw std::runtime_error("a saved state of another scene");
-  for (size_t i = 0; i < knot.size(); i++)
-    e.seam[i].knot = knot[i];
+  auto stitches = e.stitches();
+  f(stitches), e.stitches(stitches);
   std::vector<std::array<int, 5>> name;
   std::vector<Solver::Self::Rub> part;
   for (auto &[k, p] : e.parting)
     name.push_back(k), part.push_back(p);
-  f(e.firmer), f(e.pushing), f(e.onPath), f(e.home), f(e.alone);
+  e.contactState(lists);
   f(name), f(part), e.parting.clear();
   for (size_t i = 0; i < name.size(); i++)
     e.parting[name[i]] = part[i];
@@ -5129,6 +5300,11 @@ void Solver::save(std::ostream &o) const {
   auto who = self->who();
   auto kept = self->kept();
   put(who), put(kept.cloth), put(kept.body), state(*self, put);
+  std::vector<uint64_t> pairs;
+  std::vector<Self::Stuck> slip;
+  for (auto &[k, u] : self->handed)
+    pairs.push_back(k), slip.push_back(u);
+  put(pairs), put(slip);
 }
 void Solver::load(std::istream &in) {
   auto &e = *self;
@@ -5144,13 +5320,22 @@ void Solver::load(std::istream &in) {
   const bool same = who == e.who();
   Self::Kept was, now = e.kept();
   get(was.cloth), get(was.body);
-  if (same && (was.cloth.size() != now.cloth.size() || was.body.size() != now.body.size()))
+  if (same && ((was.cloth.size() != size_t(e.c) && was.cloth.size() != 2 * size_t(e.c)) || was.body.size() != now.body.size()))
     throw std::runtime_error("not a saved state");
   // Another body than the one this was saved with: its part stays as it is here, new.
   auto shell = e.shell;
   auto shape = e.shape;
   std::vector<V3> at(e.x.begin() + e.c, e.x.end()), to(e.goal.begin() + e.c, e.goal.end());
   state(e, get);
+  std::vector<uint64_t> pairs;
+  std::vector<Self::Stuck> slip;
+  get(pairs), get(slip);
+  if (!in || pairs.size() != slip.size())
+    throw std::runtime_error("not a saved state");
+  e.handed.clear();
+  if (same && !e.el.empty()) // the same numbers may name other points after a change of body
+    for (size_t i = 0; i < pairs.size(); i++)
+      e.handed.emplace_hint(e.handed.end(), pairs[i], slip[i]);
   if (!same && who.size() == 4 && who[0] == e.c && int(e.x.size()) >= e.c) {
     e.shell = shell, e.shape = shape;
     auto cut = [&](auto &q, auto fill) {
@@ -5197,11 +5382,26 @@ void Solver::follow(Solver &from, const std::vector<int> &of, const std::vector<
     for (int i = 0; i < e.c && !q->empty(); i++)
       (*q)[i] += move[i];
   e.past.h = o.past.h, e.clock = o.clock, e.haul = o.haul, e.curve0 = o.curve0, e.lift = o.lift, e.depth0 = o.depth0, e.tangled = o.tangled, e.look = o.look, e.begins = o.begins, e.gust = o.gust, e.early = o.early, e.fall = o.fall;
-  for (size_t i = 0; i < thread.size(); i++)
+  auto was = o.stitches();
+  std::vector<char> stitches;
+  for (size_t i = 0; i < thread.size(); i++) {
     e.seam[i] = [&, k = o.seam[thread[i]]]() mutable { return k.a = e.seam[i].a, k.b = e.seam[i].b, k; }();
+    stitches.push_back(was[thread[i]]);
+  }
+  e.stitches(stitches);
   e.hold();
-  e.parting.clear(), e.pushing.clear();
   e.dress(), e.sides();
+  if (!e.s.body.empty())
+    e.winding(e.x);
+  // Breaking a spring leaves contact keys valid. Splitting a mesh can
+  // renumber the corners, so old pairs then belong to a different mesh.
+  bool same = e.c == o.c;
+  for (int i = 0; same && i < e.c; i++)
+    same = of[i] == i && dot(move[i], move[i]) == 0;
+  if (same) {
+    e.handed = std::move(o.handed), e.parting = std::move(o.parting), e.pushing = std::move(o.pushing);
+    e.poor = std::move(o.poor), e.seamed = std::move(o.seamed);
+  }
 #ifdef CARD
   e.takeCard(o);
 #endif
@@ -5262,7 +5462,9 @@ double Solver::grown(int stuff) const {
 Solver::~Solver() = default;
 Report Solver::step(double h, const std::vector<V3> &t) {
   self->sortOut(h);
-  return self->step(h, t);
+  auto result = self->step(h, t);
+  result.conflict = self->conflict;
+  return result;
 }
 const std::vector<V3> &Solver::position() const { return self->x; }
 std::vector<Tri> Solver::skin() const {
@@ -5281,11 +5483,27 @@ const char *Solver::beyond() const {
 #endif
 }
 Options &Solver::options() { return self->o; }
-void Solver::anew() { self->handed.clear(); }
+// Sliding friction has no anchor. Carry a spring across frames only after a full
+// frame in static contact. Within the frame even a sliding spring hands on its direction.
+void Solver::finish(double dt) {
+  auto &pairs = self->handed;
+  // Only fabric carries a static load from frame to frame. A solve made
+  // entirely of solids or nets keeps its original within-frame friction.
+  if (self->el.empty())
+    pairs.clear();
+  for (auto it = pairs.begin(); it != pairs.end();)
+    if (it->second.seconds < dt * (1 - 1e-10))
+      it = pairs.erase(it);
+    else
+      (it++)->second.seconds = 0;
+}
+std::function<void()> Solver::rollback() { return self->rollback(); }
 std::vector<char> &Solver::settle() { return self->s.settle; }
 bool Solver::passes(int side, int a, int b) const {
   auto &q = *self;
   return side ? q.bits(q.lets.face, a) & 2 : q.facePasses(a, b) || q.inWeave(q.face[a], q.face[b]);
 }
+std::vector<V3> &Solver::stream() { return self->stream; }
+std::vector<V3> &Solver::magnetic() { return self->magnetic; }
 std::vector<V3> &Solver::field() { return self->field; }
 } // namespace cloth

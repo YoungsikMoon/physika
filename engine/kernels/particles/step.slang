@@ -16,7 +16,6 @@
 [[vk::binding(13,0)]] RWStructuredBuffer<uint> errors;
 [[vk::binding(14,0)]] StructuredBuffer<uint> nodes;
 [[vk::binding(15,0)]] StructuredBuffer<float> emitter;
-uint drawIndex(uint i) { return cfg[31]!=0 ? ordinals[i] : i; }
 #define PARTICLE_RECEIVERS
 #define PARTICLE_DYNAMICS
 // Only analytic records are accepted by the particle stream.
@@ -37,9 +36,9 @@ void fail(uint code) {
 #endif
 }
 
-float3 dragAcceleration(float3 velocity,float factor) {
-    if(factor==0) return float3(0);
-    return velocity*(-factor*length(velocity));
+#include "../laws/particles.slang"
+float3 dragAcceleration(float3 velocity,float coefficient) {
+    return coefficient==0 ? float3(0) : velocity*(-coefficient*length(velocity));
 }
 
 struct Motion {
@@ -219,6 +218,8 @@ float rimHorizon(float3 p,Motion m,float start,float dt,float radius,uint off,fl
 
 // Conservative advancement against the separating plane of a moving
 // triangle. Re-evaluate all three vertex speeds after every safe step.
+// previous: the face that it comes from, -1: none, `glance`: none, and what it can't resolve is no fault, since nobody goes there yet.
+static const int glance=-2;
 Hit traceSheet(float3 p,Motion m,float start,float dt,float finish,float radius,int previous,float3 side) {
     Hit h={dt,0,float3(0),float3(0),-1,float3(0),false,0};
     if(dt<=0) return h;
@@ -494,37 +495,22 @@ Hit traceSheet(float3 p,Motion m,float start,float dt,float finish,float radius,
             }
         }
     }
-    if(unresolved<=h.t) fail(1);
+    if(unresolved<=h.t && previous!=glance) fail(1);
     return h;
 }
 
 // Frame boundaries are exact integers throughout the supported range.
-// Subtract before clipping so nearby endpoints retain all native bits.
+// Subtract before clipping so nearby endpoints retain all their bits.
 float localTime(uint index) { return life[index]-float(cfg[26]-1); }
+bool alive(uint i,float time) { return localTime(3*i)<=time && localTime(3*i+1)>time; }
 float3 memory3(uint j) { return float3(flight[j],flight[j+1],flight[j+2]); }
 void remember(uint j,float3 v) {
     flight[j]=v.x; flight[j+1]=v.y; flight[j+2]=v.z;
 }
-float3 rotateLocal(uint id,float3 d) {
-    float3 q=memory3(id+1);
-    return d+2*cross(q,cross(q,d)+flight[id]*d);
-}
-
-// Forward is local X. Apparent gravity sets the roll about this axis.
-void orient(uint i,float3 velocity,float3 force,float dt) {
-    uint id=13*i;
-    float3 acc=(memory3(id+10)+dt*force)/(1+dt);
-    remember(id+10,acc);
-    float3 x=memory3(id+4);
-    if(length(velocity)>.1*sizes[i]) {
-        float3 direction=velocity*float3(1,1,f(24));
-        if(length(direction)>0) x=unit(direction);
-        remember(id+4,x);
-    }
-    float3 dir=unit(velocity);
-    float3 up=float3(0,0,1)+f(23)*(acc-dir*max(0.,dot(dir,acc)));
+// Rotation with x forward and z as near to `up` as it goes. Both have length 1.
+void face(uint id,float3 x,float3 up) {
     float3 y=unit(cross(up,x));
-    if(dot(y,y)==0) y=float3(0,1,0);
+    if(dot(y,y)==0) y=unit(cross(abs(x.z)<.9 ? float3(0,0,1) : float3(0,1,0),x));
     float3 z=cross(x,y);
     // Convert the orthonormal frame using its largest quaternion component.
     float4 diag=float4(1+x.x+y.y+z.z,1+x.x-y.y-z.z,1-x.x+y.y-z.z,1-x.x-y.y+z.z);
@@ -536,6 +522,8 @@ void orient(uint i,float3 velocity,float3 force,float dt) {
     flight[id]=q.x; remember(id+1,q.yzw);
 }
 
+// The birds of this step, near ones first: start(), then candidate(p,c) until it gives cfg[1], the number of all. It leaves out only
+// birds whose squared distance from p is above c, and may give others that are, dead ones and the bird itself.
 // Visit the nearer side first and reconsider the farther side against the
 // current cutoff. The 10-million-row input limit needs at most 20 splits.
 struct Search {
@@ -560,156 +548,7 @@ struct Search {
     }
 };
 
-float3 steer(uint i,float3 p,float3 v,float from,float offset,float dt) {
-    uint id=13*i;
-    float3 heading=memory3(id+4);
-    float space=sizes[i]*f(16),speed=f(14),current=length(v);
-    float3 wanted=0;
-    float demand=0;
-    uint votes=0;
-    uint choice=0;
-    if(cfg[20]==1 && cfg[29]>0) {
-        uint table=8*cfg[29];
-        uint phase=rules[table+1024+i];
-        uint frame=cfg[26]-(cfg[34]+1<cfg[3] ? 1 : 0);
-        choice=rules[table+(phase+frame)%1024]%cfg[29];
-    }
-    for(uint r=0;r<cfg[29];r++) {
-        if(cfg[20]==1 && choice!=r) continue;
-        uint j=8*r,kind=rules[j]&7;
-        float3 target=asfloat(uint3(rules[j+1],rules[j+2],rules[j+3]));
-        float distance=asfloat(rules[j+4]);
-        float3 tv=asfloat(uint3(rules[j+5],rules[j+6],rules[j+7]));
-        float3 aim=0,d=target-p;
-        float request=-1;
-        if(kind<=1) {
-            // Ranking is global. Keep the best ten in stable particle order,
-            // with Blender's squared-distance penalty behind the bird.
-            float costs[10];
-            uint nearest[10];
-            uint used=0,limit=kind==0 ? 1 : 10;
-            Search search;
-            search.start();
-            for(;;) {
-                float bound=kind==0 ? 4*space*space : 3.402823466e38;
-                if(used==limit) bound=costs[limit-1];
-                uint k=search.candidate(p,bound);
-                if(k>=cfg[1]) break;
-                if(i==k || localTime(3*k)>from || localTime(3*k+1)<=from) continue;
-                float3 delta=pointAt(k)-p;
-                float cost=dot(delta,delta);
-                if(kind==1 && dot(delta,heading)<0) cost*=10;
-                if(cost>bound || (used==limit && cost==bound && k>=nearest[limit-1])) continue;
-                uint slot=min(used,limit-1);
-                while(slot>0 && (costs[slot-1]>cost || (costs[slot-1]==cost && nearest[slot-1]>k))) {
-                    costs[slot]=costs[slot-1]; nearest[slot]=nearest[slot-1]; slot--;
-                }
-                costs[slot]=cost; nearest[slot]=k;
-                used=min(limit,used+1);
-            }
-            if(kind==0 && used>0 && costs[0]>0 && costs[0]<4*space*space) {
-                aim=unit(p-pointAt(nearest[0]))*(2*space-sqrt(costs[0])); request=speed;
-            }
-            if(kind==1 && used>0) {
-                float3 center=0,mean=0;
-                for(uint k=0;k<used;k++) {
-                    center+=pointAt(nearest[k]); mean+=speedAt(nearest[k]);
-                }
-                aim=(center/used-p)+(mean/used-v); request=length(aim);
-            }
-        }
-        if(kind==2 || kind==3) {
-            float priority=1;
-            uint slot=rules[j]>>3;
-            if(slot!=0) {
-                uint a=32*(slot-1);
-                float3 n=triple(a+18);
-                float z=dot(n,-d);
-                float3 offset=-d;
-                if(records[a+1]==1) d=target+n*z-p;
-                if(records[a+1]==2) d=(p-n*z)-p;
-                priority=(kind==3 ? 1. : -1.)*asfloat(records[a+10])*
-                    fieldWeight(a,asfloat(records[a+9]),records[a+2],asint(records[a+5]),n,offset,z,length(d));
-            }
-            if(priority<=distance) continue;
-            d+=tv*(length(d)/speed);
-            if(kind==2) {
-                aim=d; request=speed*priority;
-                if(current>0 && length(d)<2*current && f(25)>0)
-                    request*=pow(length(d)/(2*current),f(25));
-            } else { aim=-d; request=speed*priority; }
-        }
-        if(kind==4 && distance>0 && current>0) {
-            if(target.x>0) {
-                Motion path={v,float3(0)};
-                // Blender scales the broad-phase ray by look_ahead, but its
-                // sphere/triangle test interpolates from p to p+v.
-                Hit hit=traceSheet(p,path,offset,min(distance,1.),offset+min(distance,1.),space,-1,float3(0));
-                if(hit.face>=0) {
-                    float fraction=saturate(hit.t);
-                    uint3 rng=randomAt(cfg[27],3*i);
-                    aim=(dot(hit.n,heading)<-.99 ? randomVector(rng) : hit.n)*((1-fraction)*space);
-                    request=sqrt(fraction)*current;
-                }
-            }
-            if(target.y>0) {
-                float soonest=2,closest=0;
-                uint obstacle=0;
-                Search search;
-                search.start();
-                for(;;) {
-                    uint k=search.candidate(p,distance*distance*current*current);
-                    if(k>=cfg[1]) break;
-                    if(i==k || localTime(3*k)>from || localTime(3*k+1)<=from) continue;
-                    float3 delta=pointAt(k)-p,relative=v-speedAt(k);
-                    if(length(delta)*(dot(delta,heading)<0 ? sqrt(10.) : 1)>distance*current) continue;
-                    float t=dot(delta,relative)/max(dot(relative,relative),1e-30);
-                    float3 miss=delta-relative*t;
-                    float cost=dot(delta,delta)*(dot(delta,heading)<0 ? 10 : 1);
-                    bool earlier=t<soonest || (t==soonest && (cost<closest || (cost==closest && k<obstacle)));
-                    if(t>0 && earlier && length(miss)<2*space) {
-                        closest=cost; obstacle=k;
-                        soonest=t; aim=v-unit(miss)*current*(1-.5*t); request=length(aim);
-                    }
-                }
-            }
-        }
-        if(kind==5) {
-            aim=heading;
-            if(target.z>0) {
-                uint3 rng=randomAt(cfg[27],3*i);
-                float3 wander=unit(memory3(id+7)+(randomVector(rng)-.5)*(2*target.z));
-                remember(id+7,wander);
-                aim=1.1*heading+rotateLocal(id,wander);
-            }
-            float3 gravity=unit(float3(f(17),f(18),f(19)));
-            aim-=gravity*(target.y*dot(aim,gravity));
-            request=target.x*speed;
-        }
-        if(kind==6) {
-            aim=d-tv*distance; request=length(aim);
-        }
-        if(request<0) continue;
-        if(cfg[20]==2) { wanted+=aim; demand+=request; votes++; }
-        else {
-            wanted=aim; demand=request;
-            if(cfg[20]==1 || length(aim-v)>f(21)*current) break;
-        }
-    }
-    if(votes>0) { wanted/=votes; demand/=votes; }
-    float3 direction=length(wanted)>0 ? unit(wanted) : heading;
-    if(dot(unit(float3(heading.xy,0)),unit(float3(direction.xy,0)))<-.99) {
-        uint3 rng=randomAt(cfg[27],3*i);
-        direction=unit(.5-randomVector(rng));
-    }
-    float angle=acos(clamp(dot(direction,heading),-1.,1.));
-    float3 tangent=unit(direction-heading*dot(direction,heading));
-    if(angle>f(22)) direction=heading*cos(f(22))+tangent*sin(f(22));
-    float slowTurn=min(angle,f(22))*dt;
-    if(length(tangent)>0) remember(id+4,unit(heading*cos(slowTurn)+tangent*sin(slowTurn)));
-    float nextSpeed=min(speed,clamp(demand,current-f(15),current+f(15)));
-    return direction*nextSpeed-v;
-}
+#include "../laws/birds.slang"
 
 // A translating, frictionless plane leaves tangential flight unchanged.
 // Its quadratic Bezier hull must stay over the triangle. Bound all the
@@ -823,30 +662,27 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
         float dt=f(9)/cfg[3]>0 ? finish-start : 0;
         float mass=f(10)*(cfg[7]!=0?max(sizes[i],1e-8):1.);
         float3 a=float3(f(17),f(18),f(19));
-        if(cfg[5]==2) a=steer(i,p,v,from,start,dt)/mass;
+        if(cfg[5]==2) a=steer(i,p,v,from,start,dt);
         float3 field=0;
         if(cfg[30]>0) {
             field=evaluateFields(cfg[30],p,v,float3(0),0,i,n,0)/mass;
             a+=field;
         }
-        if(cfg[5]==2) orient(i,v+a*dt,a*mass,dt);
-        float brown=cfg[5]==1 ? f(13)/mass : 0;
-        // Drag is a force proportional to cross section and speed squared.
-        float drag=cfg[5]==1 ? f(11)*sizes[i]*sizes[i]/mass : 0;
+        if(cfg[5]==2) orient(i,v+a*dt,a,dt);
+        float brown=cfg[5]==1 ? f(13) : 0;
+        float drag=cfg[5]==1 && f(11)>0 ? dragCoefficient(f(11),sizes[i])/mass : 0;
         // Midpoint travel uses the initial acceleration. Evaluate forces
         // at the predicted half step for the full velocity update.
         Motion m={v,a+dragAcceleration(v,drag)};
         if(brown>0) {
-            uint3 rng=randomAt(cfg[27],6*drawIndex(i));
-            m.acc+=(randomVector(rng)-.5)*brown;
-            a+=(randomVector(rng)-.5)*brown;
+            m.acc+=brownianForce(brown,cfg[27],i,0,dt)/mass;
+            a+=brownianForce(brown,cfg[27],i,1,dt)/mass;
         }
         if(drag>0) a+=dragAcceleration(m.velocity(.5*dt),drag);
-        // Damping is specified per 1/25 second. A collision samples the
-        // velocity change over the active substep at the time of impact.
-        // Carry the same acceleration through the remaining flight so the
-        // wall impulse is independent of the particle's damping.
-        float rate=cfg[5]==1 ? f(12)*25 : 0;
+        // Damp takes a share of the velocity of the active substep. A collision
+        // samples that change at the time of impact. Carry the same acceleration
+        // through the remaining flight so the wall impulse is independent of it.
+        float share=cfg[5]==1 && f(12)>0 ? dampedShare(f(12),dt) : 0;
         float radius=cfg[6]!=0 ? sizes[i] : 0.;
         Hit h=traceSheet(p,m,start,dt,finish,radius,-1,float3(0));
         // A field behind the first contact cannot accelerate the incoming
@@ -859,12 +695,12 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
             a+=evaluateFields(cfg[30],p+offset,m.velocity(halfStep),float3(0),3,i,n,0)/mass-field;
         }
         float3 freeVelocity=v+a*dt;
-        a-=freeVelocity*rate;
+        if(share>0 && dt>0) a-=freeVelocity*(share/dt);
         p+=m.travel(h.t);
         // Predict the end velocity at launch. Every new impact
         // replaces that prediction with the next arc's endpoint.
         m.acc=a;
-        v=freeVelocity*(1-rate*dt);
+        v=freeVelocity*(1-share);
         float3 first=0,second=0,supportVelocity=0;
         int previous=-1;
         for(uint bounce=0;h.face>=0;bounce++) {
@@ -929,12 +765,9 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
             float sticky=faces[h.face+20];
             float rebound=normal;
             if(normal<0) {
-                rebound=max(0.,-normal-sticky)*faces[h.face+18];
+                rebound=sticky>0 ? stickyRebound(-normal,faces[h.face+18],sticky) : -normal*faces[h.face+18];
                 v=h.wall+(rel-h.n*normal)*(1-faces[h.face+19])+h.n*rebound;
             }
-            // Apply inward speed after travel, so it cannot create a second
-            // impact at zero elapsed time on the same contact.
-            float3 adhesion=h.n*sticky;
             dt=remaining; start=hitTime;
             // A resting constraint cancels relative acceleration, including
             // drag against a moving support. Keep resolvable rebounds.
@@ -980,7 +813,7 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
             }
             m.v=v;
             m.acc=a;
-            v=m.velocity(dt)-adhesion;
+            v=m.velocity(dt);
             if(dt<=0) break;
             if(bounce==31) { fail(2); break; }
             h=traceSheet(p,m,start,dt,finish,radius,h.face,h.n);

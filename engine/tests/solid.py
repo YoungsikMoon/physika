@@ -8,7 +8,7 @@ import tempfile
 
 
 def scene(count, cell="0 1 2 3", viscosity=0):
-    rows = [f"B3 1 {4*count} {4*count} {count} 6 60 4 32 0", f"{4*count} 0.001 0 0 0 {viscosity} 0 0"]
+    rows = [f"B3 1 {4*count} {4*count} {count} 6 60 4 32 0", f"{4*count} 0.001 0 0 0 {viscosity}"]
     for i in range(count):
         for j,pin in enumerate([1,1,1,0]):
             rows.append(f"{2*i+int(j==1)} {int(j==2)} {int(j==3)} {pin} 0 0")
@@ -54,7 +54,7 @@ def stretch(scale, fps):
         src,dst = Path(tmp)/"input",Path(tmp)/"raw"
         rows = scene(1).splitlines()[:12]
         rows[0] = f"B3 1 4 4 1 2 {fps} 8 8 0"
-        rows[1] = f"4 {scale*.01} 0 0 0 0 0 0"
+        rows[1] = f"4 {scale*.01} 0 0 0 0"
         rows[2:6] = ["0 0 0 0 0 0",f"{scale} 0 0 1 0 0",f"0 {scale} 0 0 0 0",f"0 0 {scale} 0 0 0"]
         rows.extend(["0 0 0 0 0 0",f"{2*scale} 0 0"])
         src.write_text("\n".join(rows)+"\n")
@@ -193,7 +193,7 @@ if "--device" in sys.argv:
 def residual(plastic):
     lines = scene(1).splitlines()[:12]
     lines[0] = f"B3 1 4 4 1 91 60 12 128 {plastic}"
-    lines[1] = "4 .001 0 0 7 0 0 0"
+    lines[1] = "4 .001 0 0 7 0"
     for i in range(90):
         lines.extend([f"0 0 0 {12 if i < 15 else 0} 0 0", "0 0 0", "1 0 0", "0 1 0"])
     with tempfile.TemporaryDirectory() as tmp:
@@ -220,7 +220,7 @@ assert abs(dent[2] - 1) < .02, dent
 # its volume ratio directly, so test that component for bulk strain.
 with tempfile.TemporaryDirectory() as tmp:
     src,dst = Path(tmp)/"input",Path(tmp)/"raw"
-    rows = ["B3 1 5 6 2 11 60 8 128 1", "5 .001 0 0 0 0 0 0",
+    rows = ["B3 1 5 6 2 11 60 8 128 1", "5 .001 0 0 0 0",
             "0 0 0 1 0 0", "1 0 0 1 0 0", "0 1 0 1 0 0", "0 0 1 1 0 0", "0 0 -1 0 0 0",
             "1 2 3", "0 3 2", "0 1 3", "2 1 4", "0 4 1", "0 2 4",
             "30000 .499 1000", "0 1 2 3", "0 2 1 4"]
@@ -252,7 +252,7 @@ for fixed in (True,False):
     with tempfile.TemporaryDirectory() as tmp:
         src,dst = Path(tmp)/"input",Path(tmp)/"raw"
         pins = 7 if fixed else 6
-        rows = ["B3 1 7 8 2 3 60 4 128 1", "7 .001 0 0 0 0 0 0"]
+        rows = ["B3 1 7 8 2 3 60 4 128 1", "7 .001 0 0 0 0"]
         points = ["0 0 0","1 0 0","0 1 0","0 0 1","-1 0 0","0 -1 0","0 0 -1"]
         rows.extend(f"{p} {int(i<pins)} 0 0" for i,p in enumerate(points))
         rows.extend(["1 2 3","0 3 2","0 1 3","0 2 1","5 4 6","0 6 4","0 5 6","0 4 5",
@@ -269,7 +269,7 @@ for fixed in (True,False):
 with tempfile.TemporaryDirectory() as tmp:
     src,dst = Path(tmp)/"input",Path(tmp)/"raw"
     floor = ["-2 -2 0","2 -2 0","0 2 0"]
-    rows = ["B3 2 7 5 1 32 32 20 300 0","4 .000001 0 0 .158 5.7 0 0","3 .02 158 0",
+    rows = ["B3 2 7 5 1 32 32 20 300 0","4 .000001 0 0 .158 5.7","3 .02 158 0",
             "-.02 .02 2.02 0 0 0",".02 .02 2.02 0 0 0","0 -.02 2.02 0 0 0",
             "0 0 2 0 0 0",*floor,"1 2 3","0 3 2","0 1 3","0 2 1","4 5 6",
             "273675 .25 25133","0 1 2 3"]
@@ -282,7 +282,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # In free flight, translating more than three edge lengths per
     # frame still needs only the material clock. End before contact.
     rows[0] = "B3 2 7 5 1 20 32 20 20 0"
-    rows[1] = "4 .000001 0 0 0 5.7 0 0"
+    rows[1] = "4 .000001 0 0 0 5.7"
     src.write_text("\n".join(rows[:-12*4])+"\n")
     dst.unlink()
     subprocess.run([sys.argv[1],src,dst],check=True)
@@ -296,7 +296,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     src,dst = Path(tmp)/"input",Path(tmp)/"raw"
     fixed = ["-1 0 0","0 -1 0","0 0 -1"]
-    rows = ["B3 1 7 8 2 29 1000000 1 4 0","7 .001 0 0 0 0 0 0",
+    rows = ["B3 1 7 8 2 29 1000000 1 4 0","7 .001 0 0 0 0",
             "0 0 0 1 0 0","1 0 0 0 0 0","0 1 0 1 0 0","0 0 1 1 0 0",
             *(p+" 1 0 0" for p in fixed),"1 2 3","0 3 2","0 1 3","0 2 1",
             "5 4 6","0 6 4","0 5 6","0 4 5","30000 .45 1000","0 1 2 3","0 5 4 6"]

@@ -27,6 +27,10 @@ end: the other end sinks by 2 cm if the bar has 6 faces, by 23 cm if it is cut f
 Subdivide or Loop Cut, until its faces are no longer than half its thickness. With faces as long as it is thick it still hangs up to a tenth
 too little. A Subdivision modifier doesn't help: Blender takes none in front of a soft body, and one behind it only rounds what is drawn.
 
+**Cell Size** sets the width of the cubes inside a solid. Leave it at zero for automatic sizing.
+If the bake says the grid missed a thin connection, the parts on either side can move separately.
+Set a finer **Cell Size** in the Soft Body panel and bake again. Smaller cubes need more memory.
+
 Text and curves have to be a mesh first: click **Convert to Mesh** in the Soft Body panel. Unlike Blender's own Convert it keeps the Soft Body and its settings.
 
 While a bake of ours plays, **Edges** is off in Blender's panel, or Blender would build all its springs at every change. **Delete Bake** brings it back.

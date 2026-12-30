@@ -1,9 +1,8 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Stable source rows are independent of solver order and Blender cache slots."""
 import json
 
 from .physika_vsim import Encoded
-from .schema import Error
 
 REGISTRY = "physika_rows"
 STREAMS = {"1": "rigid:world/links", "2": "rigid:world/objects", "3": "rigid:world/pieces"}
@@ -33,12 +32,6 @@ def streams(scene, records):
 
 def row(identifier):
     return int(identifier) & MASK
-
-
-def allocate(scene, slots, bodies, joints, extra=()):
-    import bpy
-    from .records import PARENT, Sources
-    return registry(scene, slots, bodies, joints, lambda n: Sources(scene, n), lambda o: o.get(PARENT), bpy.types.Object, extra)
 
 
 def registry(scene, slots, bodies, joints, sources, parent_of, object_type, extra=()):
@@ -78,12 +71,3 @@ def registry(scene, slots, bodies, joints, sources, parent_of, object_type, extr
     registry = Encoded(objects)
     scene[REGISTRY] = registry.text
     return objects, [entries[obj]["key"] for obj in slots], entries, registry
-
-
-def check_slots(scene, expected, roots):
-    from .records import OWNERS
-    owners = scene.get(OWNERS, {})
-    if (len(set(expected)) != len(expected) or len(expected) != len(roots)
-            or any(owners.get(key) != obj for key, obj in zip(expected, roots))):
-        raise Error("blender", "slot_mismatch", "Rigid body cache slots changed.",
-                    "Rebake with the current collection order.")

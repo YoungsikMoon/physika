@@ -28,7 +28,8 @@ class Fibre(C.Structure):
 
 class Scene(C.Structure):
     _fields_ = [('size', _s), ('hairs', _i), ('points', _i), ('body_points', _i), ('body_triangles', _i), ('first', _p), ('point', _p), ('fibre', Fibre),
-                ('thick', _p), ('stands_for', _p), ('hold', _d), ('gravity', _d * 3), ('stay', _p), ('body', _p), ('body_triangle', _p), ('gap', _d)]
+                ('thick', _p), ('stands_for', _p), ('hold', _d), ('gravity', _d * 3), ('stay', _p), ('body', _p), ('body_triangle', _p), ('gap', _d), ('root_condition', _i),
+                ('fibres', _p), ('conditions', _p)]
 
 
 class Options(C.Structure):
@@ -36,18 +37,18 @@ class Options(C.Structure):
 
 
 class Motion(C.Structure):
-    _fields_ = [('size', _s), ('seconds', _d), ('root', _p), ('turn', _p), ('body', _p), ('gravity', _d * 3), ('wind', _d * 3), ('pull', _p), ('breeze', _p)]
+    _fields_ = [('size', _s), ('seconds', _d), ('root', _p), ('turn', _p), ('body', _p), ('gravity', _d * 3), ('wind', _d * 3), ('pull', _p), ('breeze', _p), ('springs', _i), ('spring_point', _p), ('spring', _p), ('spring_limit', _p)]
 
 
 class Report(C.Structure):
-    _fields_ = [('size', _s), ('steps', _i), ('unsolved', _i), ('through', _i), ('rounds', _d), ('seconds', _d)]
+    _fields_ = [('size', _s), ('steps', _i), ('unsolved', _i), ('through', _i), ('rounds', _d), ('seconds', _d), ('turned', _i), ('caught', _i), ('caught_hair', _i), ('longest_command_ms', _d)]
 
 
 class Library:
     def __init__(self, path):
         q = self.q = C.CDLL(str(path))
         for name, gives, *takes in (
-                ('hair_new', _p, C.POINTER(Scene), C.POINTER(Options)), ('hair_step', _i, _p, C.POINTER(Motion), C.POINTER(Report)), ('hair_read', None, _p, _p, _p),
+                ('hair_new', _p, C.POINTER(Scene), C.POINTER(Options)), ('hair_breaks', None, _p, _p), ('hair_step', _i, _p, C.POINTER(Motion), C.POINTER(Report)), ('hair_read', None, _p, _p, _p),
                 ('hair_save', _s, _p, _p, _s), ('hair_load', _i, _p, _p, _s), ('hair_device', C.c_char_p, _p), ('hair_free', None, _p),
                 ('cloth_error', C.c_char_p), ('cloth_version', C.c_char_p), ('cloth_devices', C.c_char_p)):
             f = getattr(q, name)
@@ -64,13 +65,19 @@ class Hair:
     solver = None
 
     def __init__(self, lib, first, point, fibre, body, body_triangle, thick=None, stands_for=None, stay=None, hold=1., gravity=(0, 0, -9.81), gap=0.,
-                 device=None, threads=0, steps=0, tolerance=0., go_on=None):
+                 device=None, threads=0, steps=0, tolerance=0., go_on=None, root_condition=0, fibres=None, conditions=None):
         self.lib, self.hairs, self.points = lib, len(first) - 1, len(point)
         self.body_points = 0 if body is None else len(body)
         s = Scene(size=C.sizeof(Scene), hairs=self.hairs, points=self.points, body_points=self.body_points, body_triangles=0 if body_triangle is None else len(body_triangle),
-                  fibre=Fibre(**fibre), hold=hold, gravity=(_d * 3)(*gravity), gap=gap)
+                  fibre=Fibre(**fibre), hold=hold, gravity=(_d * 3)(*gravity), gap=gap, root_condition=root_condition)
         keep = []
-        for key, value, kind, n in (('first', first, 'i4', self.hairs + 1), ('point', point, 'f8', 3 * self.points), ('thick', thick, 'f8', self.points),
+        if fibres is not None:
+            if len(fibres) != self.hairs:
+                raise ValueError('Supply one fibre per hair.')
+            keep.append((Fibre * self.hairs)(*(Fibre(**f) for f in fibres)))
+            s.fibres = C.addressof(keep[-1])
+        for key, value, kind, n in (('conditions', conditions, 'i4', self.hairs),
+                                    ('first', first, 'i4', self.hairs + 1), ('point', point, 'f8', 3 * self.points), ('thick', thick, 'f8', self.points),
                                     ('stands_for', stands_for, 'f8', self.hairs), ('stay', stay, 'f8', self.points), ('body', body, 'f8', 3 * self.body_points),
                                     ('body_triangle', body_triangle, 'i4', 3 * s.body_triangles)):
             if value is not None and n:
@@ -90,14 +97,26 @@ class Hair:
         keep.append(a)
         return a.ctypes.data
 
-    def step(self, seconds, root=None, turn=None, body=None, gravity=(0, 0, -9.81), wind=(0, 0, 0), pull=None, breeze=None):
+    def step(self, seconds, root=None, turn=None, body=None, gravity=(0, 0, -9.81), wind=(0, 0, 0), pull=None, breeze=None, spring=None):
         m, keep = Motion(size=C.sizeof(Motion), seconds=seconds, gravity=(_d * 3)(*gravity), wind=(_d * 3)(*wind)), []
         for key, value, n in (('root', root, 3 * self.hairs), ('turn', turn, 4 * self.hairs), ('body', body, 3 * self.body_points), ('pull', pull, 3 * self.points), ('breeze', breeze, 3 * self.points)):
             if value is not None and n:
                 setattr(m, key, self._array(keep, key, value, 'f8', n))
+        if spring is not None:
+            ids, values, limits = spring
+            m.springs = len(ids)
+            m.spring_point = self._array(keep, "spring_point", ids, "i4", len(ids))
+            m.spring = self._array(keep, "spring", values, "f8", 9*len(ids))
+            if limits is not None:
+                m.spring_limit = self._array(keep, "spring_limit", limits, "f8", 2*len(ids))
         r = Report(size=C.sizeof(Report))
         self._ok(self.lib.q.hair_step(self.solver, C.byref(m), C.byref(r)))
-        return {k: getattr(r, k) for k, _ in Report._fields_[1:]}
+        result = {k: getattr(r, k) for k, _ in Report._fields_[1:]}
+        if m.spring_limit:
+            events = np.empty((m.springs, 3))
+            self.lib.q.hair_breaks(self.solver, events.ctypes.data)
+            result["guide_breaks"] = events
+        return result
 
     def _ok(self, got):
         if got == 2:

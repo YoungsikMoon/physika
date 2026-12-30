@@ -41,6 +41,7 @@ struct Driver {
   int (*deviceCount)(int *);
   int (*device)(int *, int);
   int (*deviceName)(char *, int, int);
+  int (*deviceBytes)(size_t *, int);
   int (*deviceTells)(int *, int, int);
   int (*open)(void **, unsigned, int);
   int (*close)(void *);
@@ -104,7 +105,7 @@ private:
     bool all = true;
     auto set = [&](auto &f, const char *name) { f = reinterpret_cast<std::decay_t<decltype(f)>>(at(name)), all &= f != nullptr; };
     set(version, "cuDriverGetVersion"), set(init, "cuInit"), set(deviceCount, "cuDeviceGetCount"), set(device, "cuDeviceGet"), set(deviceName, "cuDeviceGetName");
-    set(deviceTells, "cuDeviceGetAttribute"), set(open, "cuCtxCreate_v2"), set(close, "cuCtxDestroy_v2");
+    set(deviceBytes, "cuDeviceTotalMem_v2"), set(deviceTells, "cuDeviceGetAttribute"), set(open, "cuCtxCreate_v2"), set(close, "cuCtxDestroy_v2");
     set(push, "cuCtxPushCurrent_v2"), set(pop, "cuCtxPopCurrent_v2"), set(load, "cuModuleLoadDataEx");
     set(function, "cuModuleGetFunction"), set(functionTells, "cuFuncGetAttribute"), set(global, "cuModuleGetGlobal_v2");
     set(stream, "cuStreamCreate"), set(wait, "cuStreamSynchronize"), set(room, "cuMemAlloc_v2"), set(left, "cuMemGetInfo_v2"), set(free, "cuMemFree_v2");
@@ -145,6 +146,17 @@ inline std::vector<std::pair<int, std::string>> cards() {
         all.push_back({i, name});
     }
   return all;
+}
+
+// Before opening a context only the capacity is known. Leave the same
+// share for the screen as spare() does during a bake.
+inline size_t capacity(int which) {
+  auto d = Driver::get();
+  int dev;
+  size_t bytes;
+  if (!d || d->device(&dev, which) || d->deviceBytes(&bytes, dev))
+    throw std::runtime_error("cannot read the card's memory size");
+  return bytes - bytes / 16;
 }
 
 // Why there is none of them though there is something from NVIDIA, in words, or nothing.

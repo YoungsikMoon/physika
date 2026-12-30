@@ -44,3 +44,4 @@ with tempfile.TemporaryDirectory() as tmp:
             or not (bake / "scene.blend").is_file()
         ):
             raise RuntimeError(f"Incomplete tiny bake for {script}")
+print("PASS examples", flush=True)

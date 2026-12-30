@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
 """Command line for Physika."""
 from collections import deque
 import argparse
@@ -60,7 +61,7 @@ def discover(explicit):
             path = path.resolve()
         try:
             proc = subprocess.run([path.absolute(), "--version"], capture_output=True,
-                                  text=True, errors="replace", timeout=20)
+                                  text=True, encoding="utf-8", errors="replace", timeout=20)
             match = re.search(r"Blender (\d+)\.(\d+)\.\d+", proc.stdout)
             if not proc.returncode and match and tuple(map(int, match.groups())) >= (4, 5):
                 return str(path.absolute()), match[0]
@@ -103,7 +104,7 @@ def run(args, data):
 
     def launch(*argv):
         with subprocess.Popen([blender, *argv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, errors="replace") as proc:
+                              text=True, encoding="utf-8", errors="replace") as proc:
             lines = deque(maxlen=12)
             for line in proc.stdout:
                 lines.append(line.strip())
@@ -142,6 +143,10 @@ class Parser(argparse.ArgumentParser):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        # A Windows console or pipe may not have every letter of a path.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = Parser(description="Bake Blender scenes and export standalone Physika takes.",
         epilog="Example: physika bake pile.blend --json")
     commands = parser.add_subparsers(dest="command", required=True)

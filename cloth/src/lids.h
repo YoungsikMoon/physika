@@ -322,5 +322,20 @@ private:
     }
   }
   static constexpr double enough = .78; // see around(). A box without its lid has .83, text without its back .85, a monkey .98; a pan .73, half a ball .62
+
+public:
+  // Containment for a prescribed shell. Open sheets remain open here,
+  // even when the body solver would close a small rim with a lid.
+  bool encloses(const std::vector<V3> &points) const {
+    std::vector<Tri> closed;
+    for (auto &p : part)
+      if (p.full && p.rim.empty())
+        skin(p, closed);
+    if (closed.empty()) return false;
+    Around around(x, closed);
+    for (auto v : points)
+      if (std::abs(around.wind(v)) > .9) return true;
+    return false;
+  }
 };
 } // namespace cloth

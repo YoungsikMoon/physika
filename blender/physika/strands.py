@@ -23,6 +23,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.kdtree import KDTree
 
 from . import cloth, cloth_fields
 from .cloth import Refused
@@ -51,6 +52,12 @@ def systems(obj):
             and m.particle_system.use_hair_dynamics] if obj and obj.type == 'MESH' else []
 
 
+def selected(obj, system=None):
+    """The dynamic hair system in the panel or active on the supplied object."""
+    system = system or (obj and obj.type == 'MESH' and obj.particle_systems.active)
+    return next(((m, s) for m, s in systems(obj) if s == system), (None, None))
+
+
 def modifier(obj, uid):
     return next((m for m in obj.modifiers if m.persistent_uid == uid), None)
 
@@ -67,6 +74,25 @@ def fibre(own, mass=1., stiff=1., air=1.):
     f['young'] *= stiff
     f.update(RUB, friction=own.friction, grip=own.grip, cling=own.cling, damping=own.damping, air=air)
     return f
+
+
+def air_factor(f, roots, stands):
+    """Interpolate from a single fibre to the groom calibration as the roots get closer."""
+    single = .5 * 8.13 * 1.8e-5 # Kida's transverse resistance at Reynolds number 1
+    if len(roots) == 1:
+        return single / DRAG if stands == 1 else 1.
+    tree = KDTree(len(roots))
+    for i, p in enumerate(roots):
+        tree.insert(p, i)
+    tree.balance()
+    apart = math.fsum(tree.find_n(p, 2)[1][2] for p in roots) / len(roots)
+    # Over a fibre response time tau, momentum diffuses about sqrt(4 nu tau)
+    # on either side in air. Estimate how much of the root patch that covers.
+    tau = f['density'] * math.pi * (.5 * f['diameter']) ** 2 / single
+    area = 16 * 1.5e-5 * tau * stands
+    if area >= apart ** 2:
+        return 1.
+    return (single + (DRAG - single) * area / apart ** 2) / DRAG
 
 
 def turned(a, b, c):
@@ -140,7 +166,7 @@ class Groom(cloth.Read):
             self.about()
             if self.last <= self.first:
                 raise Refused('The cache needs at least two frames.')
-            go_to(self.scene, self.first)
+            self.seek(self.first)
             self.about() # with keyframes the settings are those of the first frame, wherever the timeline stands
             self.seconds = (cloth.CLOCK if self.own.clock else 1 / self.fps) * self.speed
             self.draw()
@@ -246,9 +272,13 @@ class Groom(cloth.Read):
 
     def make(self, body, triangles, sizes):
         first, own = self.solved, self.own
-        q = dict(first=first, point=self.local(self.point), fibre=self.fibre, hold=own.hold, gap=own.gap * self.metres,
+        hold = own.hold if self.obj.type == 'CURVES' or self.mod.particle_system.is_edited else 0.
+        q = dict(first=first, point=self.local(self.point), fibre=self.fibre, hold=hold, gap=own.gap * self.metres,
                  gravity=np.array(self.scene.gravity) * self.heeds.gravity * self.metres * self.scene.use_gravity)
         q['stands_for'] = np.full(len(first) - 1, float(self.stands))
+        if self.fibre['air']:
+            factor = air_factor(self.fibre, q['point'][first[:-1]], self.stands)
+            q['fibre'] = dict(self.fibre, air=self.fibre['air'] * factor)
         if self.pins > 0:
             q['stay'] = np.zeros(first[-1])
             q['stay'][self.of] = self.pins * self.weight
@@ -270,7 +300,7 @@ class Locks(cloth.Take):
         self.folder = cloth.Path(cloth.tempfile.mkdtemp(prefix='physika-hair-', dir=bpy.app.tempdir))
         self.read, self.more, self.done, self.wrong, self.going, self.ended = [], cloth.threading.RLock(), reader.first - 1, None, cloth.ctypes.c_int(1), False
         self.through, self.count, self.found, self.pulled, self.seconds, self.on, self.before, self.at, self.thread = 0, False, {}, {}, 0., '', None, None, None
-        self.jumped = None
+        self.jumped, self.caught = None, {}
         # Blender's hair has a point more, on the other side of the skin, across from the second.
         n, row = np.diff(first), np.arange(first[-1])
         self.rows = row + np.repeat(np.arange(len(n)), n) + 1
@@ -287,8 +317,8 @@ class Locks(cloth.Take):
 
     def solver(self, made):
         cores = len(cloth.os.sched_getaffinity(0)) if hasattr(cloth.os, 'sched_getaffinity') else cloth.os.cpu_count() or 1
-        device = cloth.chosen() if cloth.sys.platform != 'darwin' else 'cpu' # there are no kernels of hair for a Mac's graphics yet
-        return library().hair(device=device, threads=max(1, cores - 1), go_on=self.going, **made)
+        # Let hair_new choose from the actual solver rows. Take reports hair.device() in the panel.
+        return library().hair(threads=max(1, cores - 1), go_on=self.going, **made)
 
     def step(self, hair, motion):
         q = {k: v for k, v in motion.items() if k not in ('fields', 'mass')}
@@ -307,6 +337,8 @@ class Locks(cloth.Take):
             motion['fields'] = [] # smoke takes much memory
         r = hair.step(**q)
         self.through += r['through']
+        if r['caught']:
+            self.caught[self.done + 1] = r['caught'], tuple(q['root'][r['caught_hair']] / self.metres + self.place)
         return r
 
     def changed(self, hair, made, scene):
@@ -482,7 +514,7 @@ def bake(obj, mod=None):
         this = CurvesJob(bpy.context, obj)
     else:
         if mod is None:
-            mod = next((m for m, _ in systems(obj)), None)
+            mod, _ = selected(obj)
         if mod is None:
             raise Refused('Turn on Hair Dynamics for this hair.')
         this = Job(bpy.context, obj, mod)
@@ -494,4 +526,4 @@ def bake(obj, mod=None):
         this.finish()
     take = this.take
     return dict(ok=True, object=obj.name, hairs=take.hairs, frames=take.done - take.first + 1, seconds=take.seconds, reading=read, whole=cloth.time.perf_counter() - began,
-                unsolved=take.unsolved, doubts=take.doubts(), through=take.through, device=take.device()[0], why=take.device()[1])
+                unsolved=take.unsolved, doubts=take.doubts(), through=take.through, caught=dict(take.caught), device=take.device()[0], why=take.device()[1])

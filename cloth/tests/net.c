@@ -19,6 +19,20 @@ static cloth_solver *start(cloth_scene *s, const char *device, int steps) {
 }
 static double apart(const double *a, const double *b) { return sqrt(pow(a[0] - b[0], 2) + pow(a[1] - b[1], 2) + pow(a[2] - b[2], 2)); }
 
+static void collapsed(const char *device) {
+  double rest[6] = {0}, mass[] = {1, 1}, k = 1000, length = .1, x[6];
+  int pair[] = {0, 1};
+  cloth_scene s = {.points = 2, .fabrics = 1, .struts = 1, .rest = rest, .mass = mass, .fabric = &net,
+                   .strut = pair, .strut_length = &length, .strut_pull = &k, .strut_push = &k};
+  cloth_solver *q = start(&s, device, 16);
+  if (!q) return;
+  cloth_motion m = {.size = sizeof m, .seconds = 1 / 48.};
+  check(cloth_step(q, &m, NULL) == 0, "compressed link starting at zero separation");
+  cloth_read(q, x, NULL);
+  check(x[0] > .01 && fabs(x[0] + x[3]) < 1e-6, "coincident points push apart along X with equal reactions");
+  cloth_free(q);
+}
+
 /* Two points of 1 kg and a spring of 1000 N/m that is drawn 5 cm: 7.1 swings a second, and with 4 N s/m it loses e^-4 a second. */
 static void swing(const char *device) {
   double rest[] = {0, 0, 0, .1, 0, 0}, from[] = {-.025, 0, 0, .125, 0, 0}, mass[] = {1, 1}, k = 1000, c[] = {0, 4}, x[6];
@@ -193,9 +207,9 @@ int main(int argc, char **argv) { /* any argument: the card alone */
   static double end[2][4000];
   for (int d = argc > 1; d < 2; d++) {
     const char *device = d ? card : "cpu";
-    if (d && !strcmp(card, "cpu")) { puts("no card here"); break; }
+    if (d && !strcmp(card, "cpu")) { puts("SKIP card: no card here"); if (argc > 1) return 77; break; }
     printf("%s\n", device);
-    swing(device), follow(device), hang(device), lies(device), tip(device), heap(device, end[d]);
+    collapsed(device), swing(device), follow(device), hang(device), lies(device), tip(device), heap(device, end[d]);
   }
   double none[] = {0, 0, 0, 1, 0, 0};
   int wire[] = {0, 1, 1};
@@ -205,5 +219,9 @@ int main(int argc, char **argv) { /* any argument: the card alone */
   cloth_fabric f = {.density = .1, .warp = 1000, .weft = 1000, .thickness = 1e-3};
   s.fabric = &f, none_ = cloth_new(&s, NULL);
   check(!none_, cloth_error());
+  double mass[] = {1, 1};
+  s.fabric = &net, s.mass = mass, s.seams = 1, s.seam = wire;
+  none_ = cloth_new(&s, NULL);
+  check(!none_ && strstr(cloth_error(), "of a net"), "a stitch cannot join the points of a net");
   return bad;
 }

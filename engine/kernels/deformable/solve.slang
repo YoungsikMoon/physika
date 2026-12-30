@@ -34,11 +34,11 @@ struct Node {
     float x,y,z,goal,h2;
     float farPin,farSpan,closure; uint partners;
     float anchor,span,compliance; uint chamber,first,end,patchRoot;
-    float goalDamping,radius,airDrag; uint aeroCount; float pressureWeight;
+    float goalDamping,radius,airDrag,pressureWeight;
 };
 [[vk::binding(17,0)]] StructuredBuffer<Node> rest;
 struct Fabric { float density, stretch, bend, friction, shell, wx, wy, wz;
-    float selfGap, selfFriction, entrainment, pressure, ax, ay, az, diffusion; uint backfaceCull; float drag,aero,ballStiff,ballDamp; uint ballCount; float contactDrag,angularDamping; uint includePartnerShell; float unresolvedSteps; float traction,fieldVelocity; };
+    float selfGap, selfFriction, entrainment, pressure, ax, ay, az, diffusion; uint backfaceCull; float drag,crowdStiff,crowdDamp; uint crowdCount; float contactDrag,angularDamping; uint includePartnerShell; float unresolvedSteps; float traction,fieldVelocity; };
 [[vk::binding(18,0)]] StructuredBuffer<Fabric> materials;
 [[vk::binding(19,0)]] StructuredBuffer<uint> owner;
 float3 restAt(uint i) { return float3(rest[i].x,rest[i].y,rest[i].z); }
@@ -124,15 +124,16 @@ struct Pose { float x,y,z,qx,qy,qz,qw; };
 // One cursor per lane, reused across slices. Only the final round can
 // request replay. Never use atomic arrival order to choose a contact.
 [[vk::binding(24,0)]] StructuredBuffer<float> loads;
-struct FaceBlock { uint root, first, count, points, size; };
+struct FaceBlock { uint root, points, size; };
 struct Chamber {
     uint root, first, count, size;
-    float target, orientation, scale, density, freeFraction;
+    float target, orientation, scale;
 };
 [[vk::binding(25,0)]] StructuredBuffer<FaceBlock> faceBlocks;
 [[vk::binding(26,0)]] StructuredBuffer<Chamber> chambers;
 [[vk::binding(27,0)]] RWStructuredBuffer<float4> partials;
-[[vk::binding(28,0)]] RWStructuredBuffer<float4> gas;
+[[vk::binding(28,0)]] RWStructuredBuffer<float> gas; // Pa of each chamber, signed by its winding
+#include "../laws/chamber.h"
 [[vk::binding(29,0)]] RWStructuredBuffer<uint> visits;
 [[vk::binding(30,0)]] RWStructuredBuffer<uint> elements;
 
@@ -2184,87 +2185,36 @@ void solidPass(Params p,uint begin,uint end) {
 }
 
 void pressurePass(Params p,uint begin,uint end) {
-    float dt=p.dt;
-    // Fixed face order within blocks, then fixed block order per shell.
-    // All moments are relative to a moving vertex to avoid world-origin loss.
+    // Fixed point order within blocks, then fixed block order per shell.
+    // Volumes are relative to a moving vertex to avoid world-origin loss.
     if(p.passId==14) for(uint i=begin;i<end;i++) {
         FaceBlock block=faceBlocks[i];
-        float3 origin=pointAt(block.root),moment=0,speed=0;
-        float volume=0,area=0;
-        float4 mx=0,my=0,mz=0;
-        float density=chambers[rest[block.root].chamber-1].density;
+        float3 origin=pointAt(block.root);
+        float volume=0;
         // A corner of a quad (x,b,c,d) receives half of each of the
         // three incident triangles over both diagonals. Factor their
         // area vectors into one cross product. Setting d=c gives a
         // triangle. Reuse the gradient in prediction and sum x·grad V
         // in fixed order (Euler's identity gives 3V for a cubic).
-        if(density==0) {
-            for(uint j=0;j<block.size;j++) {
-                uint u=incident[block.points+j];
-                float3 x=pointAt(u),n=0;
-                for(uint t=rest[u].first;t<rest[u].end;t+=3) {
-                    float3 b=pointAt(incident[t]),c=pointAt(incident[t+1]),d=pointAt(incident[t+2]);
-                    n+=cross(b-d,(c-x)+(d-x));
-                }
-                n*=.5;
-                volume+=dot(x-origin,n);
-                for(uint k=0;k<3;k++) correction[3*u+k]=n[k];
+        for(uint j=0;j<block.size;j++) {
+            uint u=incident[block.points+j];
+            float3 x=pointAt(u),n=0;
+            for(uint t=rest[u].first;t<rest[u].end;t+=3) {
+                float3 b=pointAt(incident[t]),c=pointAt(incident[t+1]),d=pointAt(incident[t+2]);
+                n+=cross(b-d,(c-x)+(d-x));
             }
-            volume/=3.;
+            n*=.5;
+            volume+=dot(x-origin,n);
+            for(uint k=0;k<3;k++) correction[3*u+k]=n[k];
         }
-        for(uint j=0;j<block.count;j++) {
-            uint t=block.first+4*j;
-            float3 a=pointAt(incident[t])-origin;
-            float3 b=pointAt(incident[t+1])-origin;
-            float3 c=pointAt(incident[t+2])-origin;
-            float3 n=cross(b-a,c-a)*(.5*incident[t+3]);
-            volume+=dot(a,n);
-            if(density!=0) {
-                float da=length(n);
-                moment+=da*(a+b+c);
-                area+=da;
-                if(density>0) {
-                    // Derivative of mean shell acceleration w.r.t. the
-                    // pressure gradient. Use the same corner quadrature
-                    // as prediction, including zero mobility at pins.
-                    float wa=weight[incident[t]]*rest[incident[t]].pressureWeight;
-                    float wb=weight[incident[t+1]]*rest[incident[t+1]].pressureWeight;
-                    float wc=weight[incident[t+2]]*rest[incident[t+2]].pressureWeight;
-                    float w=wa+wb+wc;
-                    float4 row=float4(w*(a+b+c)+wa*a+wb*b+wc*c,4.*w);
-                    mx+=n.x*row;
-                    my+=n.y*row;
-                    mz+=n.z*row;
-                }
-            }
-        }
-        for(uint j=0;j<block.size && density>0;j++) {
-            uint u=3*incident[block.points+j];
-            speed+=float3(vel[u],vel[u+1],vel[u+2]);
-        }
-        partials[5*i]=float4(moment,area);
-        partials[5*i+1]=float4(speed,volume);
-        if(density>0) {
-            partials[5*i+2]=mx;
-            partials[5*i+3]=my;
-            partials[5*i+4]=mz;
-        }
+        partials[i]=float4(0,0,0,volume/3.);
     } else if(p.passId==15 || p.passId==16) for(uint i=begin;i<end;i++) {
         Chamber ch=chambers[i];
-        float4 surface=0,motion=0,mx=0,my=0,mz=0;
-        for(uint j=ch.first;j<ch.first+ch.count;j++) {
-            surface+=partials[5*j];
-            motion+=partials[5*j+1];
-            if(ch.density>0) {
-                mx+=partials[5*j+2];
-                my+=partials[5*j+3];
-                mz+=partials[5*j+4];
-            }
-        }
-        Fabric mat=materials[owner[ch.root]];
-        float volume=ch.orientation*motion.w/6.;
+        float volume=0;
+        for(uint j=ch.first;j<ch.first+ch.count;j++) volume+=partials[j].w;
+        volume*=ch.orientation/6.;
         // A negative signed volume means a failed sweep. Do not turn
-        // an inversion into an unbounded density or publish the step.
+        // an inversion into an unbounded pressure or publish the step.
         if(!(volume>0.) || !isfinite(volume)) {
 #ifdef PHYSIKA_CPP
             visits[0]|=2u;
@@ -2272,7 +2222,7 @@ void pressurePass(Params p,uint begin,uint end) {
             uint unused;
             InterlockedOr(visits[0],2u,unused);
 #endif
-            gas[3*i]=0;
+            gas[i]=0;
             continue;
         }
         if(p.passId==16) continue;
@@ -2281,41 +2231,11 @@ void pressurePass(Params p,uint begin,uint end) {
             uint id=elements[elements[section+2]+i];
             if(id>0) ch.target=channel(elements[section+1]+27*(id-1),1,p.frac);
         }
-        float ratio=ch.target>1e-6?ch.target/volume:1.;
-        float pressure=ch.scale*(mat.pressure+min(ratio-1.,abs(mat.pressure)+200.));
-        if(ch.density==0) {
-            gas[3*i]=float4(0,0,0,ch.orientation*pressure);
-            continue;
-        }
-        float3 g=float3(mat.ax,mat.ay,mat.az);
-        float3 center=surface.xyz/max(3.*surface.w,1e-20);
-        float3 speed=motion.xyz/ch.size;
-        float4 history=gas[3*i+1];
-        // In a freely falling chamber gravity also accelerates the
-        // contents. A stationary start must not kick the shell.
-        float3 accel=g*ch.freeFraction;
-        if(ch.density>0 && history.w>0) {
-            float3 change=(speed-gas[3*i+2].xyz)/history.w;
-            // Bound the feedback by the largest absolute row sum.
-            // For equal free masses this is exactly fluid/shell mass.
-            float3 ones=float3(1,1,1);
-            float response=max(dot(abs(mx.xyz-center*mx.w),ones),
-                           max(dot(abs(my.xyz-center*my.w),ones),
-                               dot(abs(mz.xyz-center*mz.w),ones)));
-            // Relax by the inverse of the shell plus entrained mass
-            // in shell-mass units. Vanishing density needs no history.
-            float gain=1./(1.+ch.density*ratio*response/(24.*ch.size));
-            accel=lerp(history.xyz,change,gain);
-        }
-        float3 gradient=ch.density*(ch.density>0?ratio*(g-accel):g);
-        pressure-=dot(gradient,center);
-        gas[3*i]=ch.orientation*float4(gradient,pressure);
-        gas[3*i+1]=float4(accel,dt);
-        gas[3*i+2]=float4(speed,volume);
+        gas[i]=ch.orientation*chamberPressure(ch.scale,materials[owner[ch.root]].pressure,ch.target,volume);
     }
 }
 
-void ballsPass(Params p,uint begin,uint end) {
+void crowdPass(Params p,uint begin,uint end) {
     float dt=p.dt;
     if(p.passId==18) for(uint i=begin;i<end;i++) {
         uint u=order[p.leaves+i];
@@ -2326,14 +2246,14 @@ void ballsPass(Params p,uint begin,uint end) {
         // Adjacent lanes traverse neighbouring subtrees. The continuation
         // cursor belongs to the dispatch lane, the impulse to the point.
         uint i=order[p.leaves+leaf];
-        if(weight[i]==0 || materials[owner[i]].ballCount==0) continue;
+        if(weight[i]==0 || materials[owner[i]].crowdCount==0) continue;
         // Rods have no chambers. Keep their density force in the partials
         // arena so selected corners survive across elastic substeps.
         uint lane=1+leaf-p.start, slot=compactRods()?i:24*p.leaves+i;
         uint node=p.roundIndex==0?1:visits[lane],work=0,u,targetNode;
         if(node==0) continue;
-        // Count overlaps before dispatching pair impulses. Ball owners
-        // have no chamber normals, so prediction scratch is free here.
+        // Count neighbours before dispatching pair impulses. Hair has no
+        // chamber normals, so prediction scratch is free here.
         Fabric mat=materials[owner[i]];
         bool counting=p.passId==50;
         float degree=0;
@@ -2345,7 +2265,6 @@ void ballsPass(Params p,uint begin,uint end) {
             if(p.roundIndex!=0) force=compactRods()?partials[slot].xyz:contact[slot].xyz;
         }
         float3 x=pointAt(i),v=float3(vel[3*i],vel[3*i+1],vel[3*i+2]);
-        uint first=offsets[p.vertices+i].x, last=offsets[p.vertices+i].y;
         Bounds box;
         float reach=neighborhoodRadius(i);
         uint guide=guideOf(i);
@@ -2379,78 +2298,38 @@ void ballsPass(Params p,uint begin,uint end) {
                 }
             }
 #endif
-            if(any(abs(d)>=radius)) continue;
             float l=length(d);
             if(l>=radius) continue;
-            if(guide!=0) {
-                if(guideOf(u)==guide) continue;
-                // Pairwise excess of the compact quadratic density kernel
-                // over its rest contribution. Resting locks see no pressure.
-                // A cantilever of the support length has stiffness 3EI/h³.
-                float q=1-l/radius;
-                if(counting) { degree+=q*q; continue; }
-                float neighbors=degree;
-                if(weight[u]>0)
-                    neighbors=max(neighbors,correction[3*u]);
-                float3 separation=restAt(i)-restAt(u);
-                float restLength=length(separation);
-                if(mat.ballDamp>0) {
-                    float3 relative=float3(vel[3*u],vel[3*u+1],vel[3*u+2])-v;
-                    // Use the same maximum weighted degree on both sides.
-                    // Even a lock surrounded by pins can shed at most its
-                    // entire relative velocity during a single step.
-                    float rate=mat.ballDamp/(1+dt*mat.ballDamp*neighbors);
-                    force+=relative*(rate*q*q/(weight[i]+weight[u]));
-                }
-                if(mat.ballStiff==0 || restLength<=l) continue;
-                float q0=max(0.,1-restLength/radius);
-                float pressure=max(0.,q*q-q0*q0);
-                // Density target is an aggregate, in weighted neighbours.
-                // Only the fraction above target drives compression.
-                pressure*=mat.ballStiff*max(0.,neighbors-mat.density)/max(1.,neighbors);
-                float compliance=radius*radius*radius/(3*mat.bend);
-                float k=1/(compliance+dt*dt*(weight[i]+weight[u]));
-                // At coincidence the rest vector still gives opposite normals.
-                float3 direction=l>0?d/l:separation/restLength;
-                force+=k*pressure*radius*direction;
-                continue;
+            if(guideOf(u)==guide) continue;
+            // Pairwise excess of the compact quadratic density kernel
+            // over its rest contribution. Resting locks see no pressure.
+            // A cantilever of the support length has stiffness 3EI/h³.
+            float q=1-l/radius;
+            if(counting) { degree+=q*q; continue; }
+            float neighbors=degree;
+            if(weight[u]>0)
+                neighbors=max(neighbors,correction[3*u]);
+            float3 separation=restAt(i)-restAt(u);
+            float restLength=length(separation);
+            if(mat.crowdDamp>0) {
+                float3 relative=float3(vel[3*u],vel[3*u+1],vel[3*u+2])-v;
+                // Use the same maximum weighted degree on both sides.
+                // Even a lock surrounded by pins can shed at most its
+                // entire relative velocity during a single step.
+                float rate=mat.crowdDamp/(1+dt*mat.crowdDamp*neighbors);
+                force+=relative*(rate*q*q/(weight[i]+weight[u]));
             }
-            if(l==0) continue;
-            bool attached=false;
-            for(uint j=first;j<last;j++) if(incident[j]==u) attached=true;
-            if(attached) continue;
-            if(counting) { degree+=1; continue; }
-            // Partition each endpoint's inertia among its simultaneous
-            // contacts. Averaging the resulting velocities cannot increase
-            // kinetic energy. A pin contributes no inverse mass or drag rate.
-            // Backward Euler in relative coordinates. Equal and opposite
-            // impulses preserve momentum even for unequal endpoint masses.
-            float3 dv=float3(vel[3*u],vel[3*u+1],vel[3*u+2])-v;
-            float3 axis=d/l;
-            float mobility=weight[i]*degree;
-            if(weight[u]>0) mobility+=weight[u]*correction[3*u];
-            float damping=mat.ballDamp*(weight[u]>0?2.:1.)/(weight[i]+weight[u]);
-            float decay=1/(1+dt*damping*mobility);
-            force+=dv*(damping*decay);
-            // Solve y = free + a*(1-y/R)^2/y for the positive end
-            // separation. Use the conjugate form near cancellation.
-            float freeGap=l-dt*decay*dot(dv,axis);
-            if(mat.ballStiff>0 && freeGap<radius) {
-                // Scale lengths before squaring so large stiffness cannot
-                // overflow the discriminant. With h=R/scale and t=sqrt(a)/scale,
-                // solve h^2 y (y-free) = t^2 (R-y)^2.
-                float q=dt*sqrt(decay*mobility)*sqrt(mat.ballStiff);
-                float scale=max(radius,q);
-                float h=radius/scale,t=q/scale;
-                float c=t*t*radius, gap=radius-freeGap;
-                float b=h*h*freeGap-2*c;
-                float root=sqrt((h*freeGap)*(h*freeGap)+4*c*gap);
-                float y=b<=0 ? 2*c*radius/(h*root-b) : (h*root+b)/(2*(h*h-t*t));
-                // Solve the complementary quadratic directly because y can
-                // round to R for stiff contacts while the impulse is finite.
-                float strain=2*h*gap/(h*(radius+gap)+root);
-                force+=axis*(decay*mat.ballStiff*strain*strain/y);
-            }
+            if(mat.crowdStiff==0 || restLength<=l) continue;
+            float q0=max(0.,1-restLength/radius);
+            float pressure=max(0.,q*q-q0*q0);
+            // Density target is an aggregate, in weighted neighbours.
+            // Only the fraction above target drives compression.
+            pressure*=mat.crowdStiff*max(0.,neighbors-mat.density)/max(1.,neighbors);
+            float compliance=radius*radius*radius/(3*mat.bend);
+            float k=1/(compliance+dt*dt*(weight[i]+weight[u]));
+            // At coincidence the rest vector still gives opposite normals.
+            float3 direction=l>0?d/l:separation/restLength;
+            force+=k*pressure*radius*direction;
         }
 #ifdef PHYSIKA_CPP
         if(p.slack>0) visits[list]=size;
@@ -2592,38 +2471,11 @@ void predictPass(Params p,uint begin,uint end) {
         }
         float3 force=0;
         if(id!=0) {
-            float4 load=gas[3*(id-1)];
-            if(chambers[id-1].density==0) {
-                n=float3(correction[3*i],correction[3*i+1],correction[3*i+2]);
-            } else {
-                float3 origin=pointAt(chambers[id-1].root);
-                for(uint j=rest[i].first;j<rest[i].end;j++) {
-                    uint t=incident[j];
-                    float3 a=pointAt(incident[t]),b=pointAt(incident[t+1]),c=pointAt(incident[t+2]);
-                    float3 face=cross(b-a,c-a)*(.5*incident[t+3]);
-                    n+=face;
-                    // Integrate the linear pressure field against this
-                    // corner's barycentric shape function (weights 2:1:1).
-                    force+=face*dot(load.xyz,(a-origin)+(b-origin)+(c-origin)+(x-origin))/24.;
-                }
-            }
-            force=(force+load.w*(n/6.))*rest[i].pressureWeight;
+            n=float3(correction[3*i],correction[3*i+1],correction[3*i+2]);
+            force=gas[id-1]*(n/6.)*rest[i].pressureWeight;
         }
         uint first=offsets[p.vertices+i].x, last=offsets[p.vertices+i].y;
-        // Each incident spring contributes transverse quadratic drag.
-        // The sum of endpoint speeds is in m/s. The frame-time factors
-        // cancel between squared velocity and acceleration.
-        if(mat.aero!=0) for(uint j=first;j<first+rest[i].aeroCount;j++) {
-            uint u=incident[j];
-            float3 air=v+float3(vel[3*u],vel[3*u+1],vel[3*u+2]);
-            float3 axis=pointAt(u)-x;
-            axis/=max(length(axis),1e-20);
-            float3 transverse=air-dot(air,axis)*axis;
-            float speed=length(transverse);
-            if(speed>1e-7*length(air))
-                force-=mat.aero*dot(air,air)*(transverse/speed);
-        }
-        if(mat.ballCount!=0) force+=(compactRods()?partials[i].xyz:contact[24*p.leaves+i].xyz);
+        if(mat.crowdCount!=0) force+=(compactRods()?partials[i].xyz:contact[24*p.leaves+i].xyz);
         float3 gravity=float3(mat.ax,mat.ay,mat.az);
         uint guide=guideOf(i);
         float diameter=2.*rest[i].radius;
@@ -2649,7 +2501,9 @@ void predictPass(Params p,uint begin,uint end) {
             // factor homogeneous too, before squaring the coordinates.
             float k=(step/12.)*twiceSum*weight[i];
             float3 h=magnetic*min(k,1.);
-            float scale=max(1.,max(abs(h.x),max(abs(h.y),abs(h.z))));
+            // A device may flush a subnormal reciprocal to zero. Keep
+            // 1/scale normal and each scaled component below 35.
+            float scale=clamp(max(abs(h.x),max(abs(h.y),abs(h.z))),1.,1e37);
             float s=(1./max(k,1.))/scale;
             h/=scale;
             float3 turn=cross(v,h);
@@ -3613,7 +3467,7 @@ void cloth_solve(uint3 tid:SV_DispatchThreadID) {
         responsePass(p,begin,end,sheets>=3 || p.wallCount!=0);
     }
     else if(op>=14 && op<=16) pressurePass(p,begin,end);
-    else if(op==18 || op==19 || op==50) ballsPass(p,begin,end);
+    else if(op==18 || op==19 || op==50) crowdPass(p,begin,end);
     else if(op>=20 && op<=23) solidPass(p,begin,end);
     else if(op>=30 && op<=35) rodsPass(p,begin,end);
     else if(op>=40 && op<=45) linksPass(p,begin,end);
@@ -3653,9 +3507,9 @@ void cloth_pressure(uint3 tid:SV_DispatchThreadID) {
 
 [shader("compute")]
 [numthreads(64,1,1)]
-void cloth_balls(uint3 tid:SV_DispatchThreadID) {
+void cloth_crowd(uint3 tid:SV_DispatchThreadID) {
     Params p=args[0];
-    if(tid.x<p.count) ballsPass(p,p.start+tid.x,p.start+tid.x+1);
+    if(tid.x<p.count) crowdPass(p,p.start+tid.x,p.start+tid.x+1);
 }
 
 [shader("compute")]

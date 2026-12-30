@@ -16,11 +16,31 @@ should read here.
 
 ## Cloth that looks wrong without a word
 
+* **Repeating a cloth bake on a Mac can give a slightly different result.** On an M5 Max, a sheet landing
+  on a block differed in 3 of 1,659 repeats, by at most 0.0015 mm at the second frame. In a separate test with
+  cloth squeezed between two surfaces, the difference reached 38 mm in six steps. We have seen
+  that much only in this tight test. Keep the baked cache if you need exactly the same motion.
 * **Coarse meshes hang too stiff.** Once faces are larger than about 2 cm, cotton stands off where real cotton droops: with 3 cm
   faces clearly so. Set **Finer Cloth**. The panel speaks up only when a mesh is so coarse that folds look angular.
-* **A square cloth hangs differently at its corners** on an even mesh of quads. Two corners across from each other stand out wide, the other two fall narrow, as every quad is computed as two triangles cut along
-  the same diagonal. In the [first bake of the guide](cloth.md#the-first-bake) they are 230, 417, 261 and 422 mm wide, on a tablecloth of our tests 156, 285, 122 and 279. What helped, tried on one scene, that of the guide: in Edit Mode select everything and take **Face → Poke Faces** before you bake.
-  Then they were 269, 272, 304 and 270 mm. That cuts every face into four triangles for good, so keep a copy of the mesh. It has twice as many points, and the bake took 14.4 s instead of 9.2. Finer Cloth 1 helps halfway: 222, 317, 251 and 319 mm. We are working on it.
+* **A round cloth can hang in eight shallow folds** over a round support, even with faces about 1 cm across.
+  The alternating diagonals that help square tablecloths hang evenly can favour this pattern. Try **Finer Cloth** at 1 and bake again.
+  On a very fine grid the edge can keep fluttering on an NVIDIA card. For a 30 cm circle we saw this with 16,000 points.
+  Try about 4,000 points if the edge won't settle.
+* **Two opposite corners of a tablecloth can hang wider than the others.** On a flat rectangular grid of quads Physika now alternates the
+  diagonals when you bake. It leaves the cut alone on a shared mesh, on a shaped sheet and where shape keys or a modifier before Cloth
+  can change the surface. If the corners still hang unevenly, try **Face → Poke Faces** in Edit Mode on a copy. That makes four triangles
+  of each quad and takes longer to bake.
+* **An open coat or jacket can slip down to the arms.** Keep a strip of fabric over each shoulder. Cut a hole for the neck instead of
+  cutting straight across the top of the garment. Fit the collar close to the neck and leave room for the shirt under the jacket.
+  Check the fit on the first frame. Friction can only hold cloth where it touches.
+* **A fold at the armpit can cut through itself** on the thick side of a coat. Turn off **Solidify** to see whether the cloth itself is clear.
+  If it is, reduce **Thickness** in Solidify and bake again. Leave space between the arm and the chest in the starting pose.
+* **A shirt sewn around a person can catch below the shoulders or leave the sleeves hanging down.** Start the panels close to the body,
+  clear of the skin, with the shoulder seams above the shoulders. Join matching points with loose edges and turn on **Shape → Sewing**.
+  If the seams stay open, check [Max Sewing Force](cloth.md#sewing).
+* **Trouser legs can bunch up as the knees lift**, even when the waistband stays put. After remeshing, check that the inner legs are
+  separate all the way up to the crotch. If they joined, make the two legs separately and sew them together only above the crotch.
+  For a loose waist, assign just the waistband to the **Shrink** vertex group. Leave the base shrink at zero and raise the maximum a little.
 * **Soft, flowing fabrics** such as viscose or thin silk hang a little stiffer than real ones, on fine meshes as well.
 * **Creases don't stay.** Trousers are smooth again after sitting, and nothing can be ironed in.
 * **A body that folds onto itself**, as at the hip, the elbow or the knee, can press cloth so hard that it goes into the body there. Of our 61 test scenes two show
@@ -31,6 +51,10 @@ should read here.
   few; with many, anywhere in the cloth. Make the cloth triangles before you bake: a **Triangulate** modifier in front of Cloth, or Ctrl T in Edit Mode. Its **Quad Method** matters. Cloth cut with Boolean, or with other concave quads: **Shortest Diagonal**, as
   the modifier comes, or **Beauty**. Fixed can fold a concave quad over, and then the bake can stop. A cushion sewn from two sides: **Fixed**, as the others can drop a
   triangle at a corner, and a cushion that isn't closed loses its firmness.
+* **An OBJ export can show skin poking through a fold that looks fine in Blender.** The **Export Triangulated Mesh** option
+  can split quads along other diagonals. Keep **Apply Modifiers** on and leave **Physika Triangulate** enabled if the bake added it.
+  If a short bake still has quads, try a **Triangulate** modifier immediately after Cloth with **Quad Method** set to **Fixed**.
+  Check the folds before exporting, especially if the starting mesh has concave faces.
 * **The timeline plays more slowly after a bake** if the cloth got a [Physika Triangulate](cloth.md#blenders-settings) modifier, as cloth with sharp folds does: on a mesh of 10,000 points 9 ms a frame for .2, on 90,000 84 ms for 1.5. Switch the
   modifier's display in the viewport off while you work. Then folds can show teeth there, but rendering still uses it.
   There is one for all caches of an object. If you keep two bakes of a cloth with concave faces, as cutting with Boolean leaves them, a few faces of one bake can be drawn along the wrong diagonal.
@@ -42,7 +66,6 @@ should read here.
 * **Cloth that starts deep in the edge of a thin board**, such as a curtain whose folds go through the window sill, may stay
   caught there, and then every frame is slow. The panel says so from the first frames on, and again after the bake. If nothing holds the cloth and a part of it is
   inside the board, the bake is refused. **Several deep folds through a thin table top or shelf can also pull the whole cloth to the other side,** and nothing says so: a tablecloth of ours, with three folds of 10 cm through the top, ended up under its table. Look at the first frame, and move the two apart before you bake.
-* **A stray point** left over from modelling, one that belongs to no face, can end up inside a body. Delete it: in Edit Mode **Select → All by Trait → Loose Geometry**.
 * **Far from the origin**, beyond some 2 km, positions in Blender are too coarse for cloth that lies this close: it can cut a body by hundredths of a millimetre.
   Move the scene to the origin.
 * **Cushions** whose narrow sides are cut as often as their wide ones come out fuller than in Blender, where all those points hold the rim down.
@@ -98,10 +121,19 @@ They are still changing. As it stands today:
 
 ## Hair
 
-It is a preview: how hair moves and what its settings mean can still change. On a Mac the processor computes it, not the
-graphics. [What else to know about hair](hair.md#known-limits)
+Hair is a preview. How it moves and what its settings mean can still change. If macOS interrupts work on the
+graphics card, Physika retries that frame once in smaller batches. If the retry fails, the bake stops and
+reports the error. [What else to know about hair](hair.md#known-limits)
 
-**Turn Disk Cache on before you bake hair, not after.** Otherwise the hair stands still, in the same session and when you open the file again. That is so with 0.4.0, too.
+**Hair can still poke through skin or clothing.** A fast tail can clip the body. Blender draws children after the
+guides have moved, so children can poke through even without a warning. If the bake says **Hair caught**, check
+the frame it names. [What to check before baking again](hair.md#keeping-hair-clear-of-skin-and-clothing)
+
+**Hair can move late in a still shot.** A long lock can slide off a shoulder seconds after a turn. Fur pinched in a
+skin fold or hair caught under headphones can flick or slide while the body is still. Leave time before a hold and
+check close-ups through the end. [Settling and other limits](hair.md#known-limits)
+
+**For particle hair, choose Disk Cache before you bake.** Turning it on after the bake can leave the hair standing still, in the same session and when you open the file again.
 
 ## Bakes that can be gone after you close the file
 
@@ -116,12 +148,20 @@ With **Disk Cache** on, choose the name before you bake. A change while the bake
 **Save before you bake** cloth, a soft body or hair in a scene that has a rigid body, active or passive, with Collision or with a shape that changes. Blender can crash then while the bake begins, in 4.5 as well as in 5.2, and what isn't saved is lost.
 The fault is Blender's own: it rebuilds its rigid body world without waiting for the mesh of the body, and crashes there without Physika, too. During our bakes it happens more often. In our tests with one small active body it was about one bake of cloth or a soft body in 200 in Blender 5.2, and one of particle hair in 45 in Blender 4.5. Physika 0.4.0 has it, too.
 
+Joints and a busy machine can make the crash much more frequent. On an M2 Mac running several Blenders at once, 7 of 8 sessions baking a sheet beside jointed bodies crashed within 10 rounds even with **Source** set to **Base**, and all 8 sessions without a bake finished (Blender 4.5.18 and 5.2.1, Physika 0.4.2 and 0.5.0).
+
 **Look at your rigid bodies after the bake, also when nothing crashed.** The same fault can leave a body without its collision shape for a moment. Then it moves differently, and so does what it touches, without a word. In a hard test, a stack of boxes and a ball on a slope beside hair in Blender 4.5,
 that was so in 38 of 542 bakes, and one box was up to 30 cm off.
 
-Baking the rigid bodies first doesn't prevent the crash. What makes both much rarer: in Physics Properties → Rigid Body → Collisions set **Source** to **Base** on every rigid body, active and passive. Blender shows it for the shapes Convex Hull and Mesh. The collision shape is then that of the mesh without its modifiers and shape keys.
+Baking the rigid bodies first doesn't prevent the crash. Set **Source** to **Base** on every rigid body, active and passive, in Physics Properties → Rigid Body → Collisions. Blender shows it for the shapes Convex Hull and Mesh. The collision shape is then that of the mesh without its modifiers and shape keys.
 It doesn't rule the crash out, as Blender still reads the size of every body: beside one falling box there was none in 120 runs of 12 bakes each, of cloth in 5.2 and of hair in 4.5, but in a test with many such scenes 2 of 15 Blenders crashed on a Mac.
+In a short M2 repeat with the jointed scene and Physika 0.5.0, **Base** had fewer crashes than **Deform** in Blender 4.5.18 (0 of 2 sessions versus 1 of 2) and the same count in Blender 5.2.1 (1 of 2 each).
 To rule it out, start Blender with `--debug-depsgraph-no-threads` for the bake. That is slower. We are working on a way that needs nothing from you.
+
+## Blender can crash when clearing a scene with a rigid body joint
+
+**Save first** if your scene has a rigid body joint, because Blender 4.5 and 5.2 can crash while clearing the scene on Open, New, Undo or Quit. A Fixed joint on one of two rigid bodies can trigger the crash even without Physika.
+In our two-cube test with freed memory overwritten, Blender crashed in 0 of 6 runs with the joint's Empty named **Anchor**, which sorted before both bodies, and in 5 of 6 with the same Empty named **Z**.
 
 ## Blender 4.5 can crash with two or more particle systems
 
@@ -129,15 +169,13 @@ In Blender 4.5, two particle systems can try to rebuild the same object list at 
 
 A script that creates a collection and then sets a frame can still trigger this crash in 4.5. Starting Blender with `--debug-depsgraph-no-threads` helps. Blender 5.2 fixes this problem.
 
-## Rigid bodies can stand still during a bake
+<a id="rigid-bodies-can-stand-still-during-a-bake"></a>
 
-**Bake the rigid bodies first if your bake of cloth, a soft body or hair starts after their first frame, or goes on from the middle.** Otherwise they stand still for the whole bake where they begin, in the air if need be, and nothing says so. In our tests a head that falls
-from 1.2 m to .17 in twelve frames stayed at 1.2 m for hair whose bake started at frame 5. Cloth that went on from frame 9 was 22 cm off five frames later. With the rigid bodies baked first both came out right. Physika 0.4.0 does the same. It doesn't help
-against the [crash beside rigid bodies](#blender-can-crash-beside-rigid-bodies).
+## Rigid bodies can stand still in renders
 
-For **particles that a rigid body emits** always bake the rigid bodies first. A particle bake jumps from birth to birth, and Blender doesn't move an unbaked rigid body then.
-
-**Bake the rigid bodies before you render, too.** Blender's render doesn't simulate them. After a bake of cloth an unbaked body can stand still in all pictures where it begins, also if you have played the timeline before. That is so with Physika 0.4.0 as well.
+**Bake the rigid bodies before you render.** An unbaked body can stand still in the pictures, even if you
+have played the timeline. From 0.5.0, Physika steps through skipped frames to pick up the rigid bodies' motion during
+a cloth, soft body, hair or particle bake. The [crash beside rigid bodies](#blender-can-crash-beside-rigid-bodies) can still happen.
 
 ## Rigid bodies in bakes of 0.4.0
 

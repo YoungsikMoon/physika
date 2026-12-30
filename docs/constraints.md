@@ -1,7 +1,24 @@
 # Authoring deformable constraints
 
-Standalone cloth simulations require a Metal or Vulkan GPU, even for a
-single triangle, and don't run on the CPU. In Blender, pins, goals, sewing and springs are those of the [Cloth](cloth.md) and [Soft Body](soft-body.md) modifiers. Cloth also reads [attributes](tearing.md#seams-that-burst-pins-that-let-go-struts) for seams that burst and pins that let go.
+Finite-stiffness links between cloth, solids and prescribed targets run on the
+cloth library in plain Python. Strength and rest keys are sampled at frame
+boundaries. Scheduled releases keep the last support reading. Use a world
+`target` for animation. Guides in the same scene can use finite
+links to fixed or animated targets, including slack stitches and struts. These can
+release on a frame or break by force or strain. Either end can be a fully
+pinned vertex, including one with a pin path.
+
+Hard links, including an attachment to a world-space target without
+`stiffness`, use the earlier solver. It can run on the processor when the
+whole bake fits within 2,048 vertices and 4,096 triangles and has no static
+or prescribed rigid colliders or force fields. Count duplicated vertices
+along split seams. Bakes beyond these limits require a usable Metal or
+Vulkan GPU. Links between two free points where one is a hair guide and
+scenes that exchange forces with free rigid bodies also use the earlier
+solver.
+
+For checkpoints see the
+[plain Python library](standalone.md#bake-cloth). In Blender, pins, goals, sewing and springs are those of the [Cloth](cloth.md) and [Soft Body](soft-body.md) modifiers. Cloth also reads [attributes](tearing.md#seams-that-burst-pins-that-let-go-struts) for seams that burst and pins that let go.
 
 Start with [five runnable examples](constraints-in-five-examples.md).
 
@@ -66,14 +83,25 @@ one-based frame or functions of seconds from bake start. Keys interpolate
 linearly and hold beyond the ends. Callables run once per frame per channel.
 Only numeric samples reach the solver. Tick zero is frame one. The constraints
 table holds the last substep's load and strain, frozen at a transition.
+The processor, CUDA and Metal check breakable cloth and solid links at
+the end of each accepted substep. A load can exceed the limit and fall
+again between those checks. The devices can choose different step sizes.
 `constraint_events(tick)` returns transitions through that tick, with cause,
-ID, destination tick, substep and step count. A scheduled release uses zero
+ID, destination tick, substep and step count. When both ends of a cloth or
+solid link follow prescribed paths, the reported fraction, load and strain
+use the interpolated crossing between frame samples. If the rest length
+switches between zero and positive, strain changes its reference length
+and the take keeps the solver's trial reading. The substep identifies
+the solver trial that detected the break. Links released at frame one or
+disabled throughout the take keep their event IDs and do not select a solver.
+A scheduled release uses zero
 for both counts and retains the last support reading. Inspect `pk.Error.report["fix"]` on refusal.
 
 `scene.rest_shape(mesh, positions)` drives the intrinsic stretch and bend
 targets using one world XYZ per vertex. Keep triangles nondegenerate. Use
-`scene.rest_volume(mesh, {1: .04, 40: .08}, pressure_scale=900)` on a single
-closed, consistently wound shell. Values are m³ above 1e-6 and pressure
+`scene.rest_volume(mesh, {1: .04, 40: .08}, pressure_scale=900)` on closed,
+consistently wound shells. Each disconnected shell has its own chamber and
+receives the same target. Values are m³ above 1e-6 and pressure
 scale is in Pa. See [four complete shots](../examples/constraints/shots.py).
 
 ## Hair and volumetric attachments

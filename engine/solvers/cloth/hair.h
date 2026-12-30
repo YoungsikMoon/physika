@@ -60,7 +60,7 @@ inline Model readHair(std::istream &in, bool mixed = false) {
   f.selfGap = guides > 1 || n > 3 ? std::max(2*r, selfDistance) : 0;
   // The voxel size sets the support of authored density forces.
   // Swept capsule contact is independent of this neighbourhood.
-  f.ballCount = guides > 1 && (strength > 0 || viscosity > 0) ? n : 0;
+  f.crowdCount = guides > 1 && (strength > 0 || viscosity > 0) ? n : 0;
   f.bend = young*moment;
   // rho_air / 2 times projected width divided by mass per metre.
   f.drag = drag*1.2f*r/(density*area);
@@ -69,8 +69,8 @@ inline Model readHair(std::istream &in, bool mixed = false) {
   f.angularDamping = angular;
   f.friction = friction;
   f.selfFriction = selfFriction;
-  f.ballDamp = viscosity;
-  f.ballStiff = strength;
+  f.crowdDamp = viscosity;
+  f.crowdStiff = strength;
   f.density = target;
   f.entrainment = 0;
   s.dynamic = {true};

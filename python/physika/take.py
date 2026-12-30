@@ -13,6 +13,9 @@ def resume(source, path, *, tick, threads=None, checkpoint_every=None):
 
     if type(tick) is not int or tick < 0 or not (Path(source) / "checkpoints" / f"{tick:06d}.json").is_file():
         raise Error("cli", "resume", "Missing checkpoint.", "Select a saved tick.", path="tick")
+    if (Path(source) / "checkpoints" / "inputs.npz").is_file():
+        from .deform import resume as resume_cloth
+        return resume_cloth(source, path, tick, threads, checkpoint_every)
     return solve(source, path, threads, checkpoint_every, tick)
 
 
@@ -163,19 +166,28 @@ class Take(Reader):
 
     def cloth_surface(self, tick, sheet=0):
         """World points and local triangle indices after all breaks through tick."""
+        if not 0 <= sheet < len(self.manifest["cloth"]):
+            raise IndexError("Choose a cloth sheet in declaration order")
+        return next(self._cloth_surfaces(tick, sheet))[1:]
+
+    def _cloth_surfaces(self, tick, sheet=None):
+        """Read the combined columns once, then join each sheet's intact welds."""
         from .tearing import surface
 
-        records = self.manifest["cloth"]
-        if not 0 <= sheet < len(records):
-            raise IndexError("Choose a cloth sheet in declaration order")
-        row = records[sheet]
-        v = sum(r["vertices"] for r in records[:sheet])
-        f = sum(r["triangles"] for r in records[:sheet])
-        points = self._world_points(tick, "cloth")[v:v+row["vertices"]]
-        faces = self.cloth_faces()[f:f+row["triangles"]] - v
-        if "tear_welds" not in row:
-            return points, faces
-        return surface(points, faces, row["tear_welds"], self.array(tick, "constraints", "cause", "<u4"))
+        points, faces = self._world_points(tick, "cloth"), self.cloth_faces()
+        causes = None
+        v = f = 0
+        for i, row in enumerate(self.manifest["cloth"]):
+            nv, nf = row["vertices"], row["triangles"]
+            if sheet is None or i == sheet:
+                x, t = points[v:v+nv], faces[f:f+nf] - v
+                if "tear_welds" in row:
+                    if causes is None:
+                        causes = self.array(tick, "constraints", "cause", "<u4")
+                    x, t = surface(x, t, row["tear_welds"], causes)
+                yield row["name"], x, t
+            v += nv
+            f += nf
 
     @cached_property
     def liquids(self):
@@ -228,14 +240,7 @@ class Take(Reader):
             points, faces, *_ = surface(np.column_stack((xyz, weight)), row["voxel"], bounds=row.get("bounds"), solids=solids)
             yield row["name"], points, faces
         if "cloth" in self.manifest:
-            points = self._world_points(tick, "cloth")
-            faces = self.cloth_faces()
-            v = f = 0
-            for sheet in self.manifest["cloth"]:
-                nv, nf = sheet["vertices"], sheet["triangles"]
-                yield sheet["name"], points[v:v+nv], faces[f:f+nf] - v
-                v += nv
-                f += nf
+            yield from self._cloth_surfaces(tick)
             if self.manifest.get("anchors"):
                 from .scene import Scene, rotate
                 positions = self._world_points(tick, "anchors")
@@ -313,6 +318,8 @@ class Take(Reader):
                              "For volumes use take.export_vdb(directory).")
         if suffix in (".glb", ".vat") and self.liquids:
             raise ValueError("Choose Alembic or USD for changing liquid topology")
+        if suffix in (".glb", ".vat") and self.manifest.get("anchors"):
+            raise ValueError("Choose Alembic or USD to include rigid bodies with cloth.")
         if suffix == ".glb" and "cloth" in self.manifest:
             raise ValueError("GLB animation tracks are rigid only. "
                              "Use take.export('flag.vat') or --vat flag.vat for cloth. "

@@ -7,7 +7,7 @@
 #include <stdexcept>
 
 namespace physika::deformable {
-// B2 is a fixed mesh followed by prescribed surfaces and the same motion
+// B4 is a fixed mesh followed by prescribed surfaces and the same motion
 // samples as mapped cloth. Singletons and segments are lower-dimensional
 // swept simplices. They have no fabricated area, mass or bend constraints.
 inline Model readSoftBody(std::istream &in) {
@@ -21,7 +21,7 @@ inline Model readSoftBody(std::istream &in) {
   U n = 0, m = 0, sheets = 0, links = 0;
   in >> version;
   const bool solid = version == "B3";
-  require(solid || version == "B2", "stream version. Re-export the shot with this build.");
+  require(solid || version == "B4", "stream version. Re-export the shot with this build.");
   in >> sheets >> n >> m >> links >> model.frames >> model.fps
      >> model.quality >> model.maxSteps >> model.plastic;
   require(n && n <= 1000000 && m && m <= 2000000 && links <= 8000000 &&
@@ -51,14 +51,14 @@ inline Model readSoftBody(std::istream &in) {
     if (!i) {
       count = size;
       model.minShell = f.shell;
-      in >> airDrag >> (solid ? viscosity : f.aero) >> f.ballStiff >> f.ballDamp;
+      in >> airDrag;
       if (solid) {
+        in >> viscosity;
         f.drag = airDrag;
         airDrag = 0;
-        require(f.drag >= 0 && viscosity >= 0 && std::isfinite(viscosity) && !f.ballStiff && !f.ballDamp, "solid drag");
+        require(f.drag >= 0 && viscosity >= 0 && std::isfinite(viscosity), "solid drag");
       }
-      require(airDrag >= 0 && f.ballStiff >= 0 && f.ballDamp >= 0 && f.ballDamp <= 16,
-              "air or ball settings");
+      require(airDrag >= 0, "air drag");
     }
   }
   require(p.owner.size() == n, "surface ranges");
@@ -81,13 +81,9 @@ inline Model readSoftBody(std::istream &in) {
     if (i < count) {
       a.airDrag = airDrag;
       if (solid) in >> pin >> a.goal >> a.goalDamping;
-      else in >> mass >> pin >> a.goal >> a.goalDamping >> a.radius;
-      require(mass >= 0 && pin <= 1 && a.goal >= 0 && a.goalDamping >= 0 && a.radius >= 0,
-              "mass, goal or radius");
-      if (a.radius > 0) {
-        s.materials[0].ballCount = count;
-        p.spacing[i] = a.radius;
-      }
+      else in >> mass >> pin >> a.goal >> a.goalDamping;
+      require(mass >= 0 && pin <= 1 && a.goal >= 0 && a.goalDamping >= 0,
+              "mass or goal");
       if (!pin) s.dynamic[0] = true;
     }
     require(pin || (mass > 0 && std::isfinite(1 / mass)),
@@ -115,19 +111,14 @@ inline Model readSoftBody(std::istream &in) {
     if (!s.dynamic[0]) model.contactSteps = 1;
     links = 0;
   }
-  bool generated = false;
   for (U i = 0; i < links; ++i) {
-    U a = 0, b = 0, structural = 0;
+    U a = 0, b = 0;
     float rest = 0, pull = 0, push = 0, damping = 0;
-    in >> a >> b >> rest >> pull >> push >> damping >> structural;
-    if (!structural) generated = true;
+    in >> a >> b >> rest >> pull >> push >> damping;
     require(a < count && b < count && a != b && rest > 0 && pull >= 0 && push >= 0 &&
-            damping >= 0 && structural <= 1 && !(structural && generated), "spring");
-    // Structural edges precede generated chords in each incidence list.
+            damping >= 0, "spring");
     neighbors[a].push_back(b);
     neighbors[b].push_back(a);
-    p.nodes[a].aeroCount += structural;
-    p.nodes[b].aeroCount += structural;
     p.spacing[a] = std::min(p.spacing[a], rest);
     p.spacing[b] = std::min(p.spacing[b], rest);
     // A zero modulus still permits a dashpot. Store compliance per

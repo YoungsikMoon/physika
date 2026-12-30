@@ -23,7 +23,7 @@ these four differences before committing to a full bake.
 
 | Setting | What to check |
 | --- | --- |
-| Strong magnetic fields | Deflection can reverse direction. Compare the path with the field enabled and disabled. |
+| Strong magnetic fields | In Mantaflow they can throw the fluid about. Physika only turns it. Compare the path with the field enabled and disabled. |
 | Moving mesh guides | Fluid follows the guide velocity. In a moving-cube test the center shifted slightly against the guide in Mantaflow. |
 | Splashes | In the comparison scenes the dam break rose lower and the obstacle splash rose higher in Physika. Check the crest before framing the shot. |
 | Surface tension | Active capillary forces block import. Set tension to zero only if the shot can do without it. |
@@ -31,19 +31,20 @@ these four differences before committing to a full bake.
 ### Force fields on gas and liquid
 
 Physika evaluates object fields on the grid before pressure projection.
-It samples transforms, settings and domain weights each frame. It applies
-Blender's 0.2 factor and per-axis limit of one world unit per frame to
-the summed response, spreading the impulse over its own substeps.
-Travel can differ, especially with adaptive stepping and strong damping.
+It samples transforms, settings and domain weights each frame. Ordinary
+strengths push as hard as in Blender. The sum of all fields has a limit, so
+that a very strong one doesn't tear the fluid apart: at 24 fps in a 2 m domain
+a Wind of 30 loses 3% to it, one of 120 loses 30%. Travel can differ,
+especially with adaptive stepping and strong damping.
 
 | Control | Status | Behavior |
 | --- | --- | --- |
-| Wind | Supported | Along local Z. Rotate the object to steer the plume. Flow damps motion up to a full stop in one substep. |
+| Wind | Supported | Along local Z. Rotate the object to steer the plume. A strength of 1 adds 0.2 m/s a frame. With Flow the fluid settles at 2.5 × the longest side of the domain × Strength ÷ (Flow × frame rate) a second, as in Blender. |
 | Force | Supported | Positive pushes outward, negative attracts. Gravity Falloff adds inverse square attenuation. |
-| Vortex | Supported | Point swirls about local Z. Non-point shapes also draw fluid toward the axis. |
-| Turbulence | Mapped | Three noise octaves with Size and global or object coordinates. The random sequence differs from Blender's. |
-| Harmonic, Magnetic, Drag | Mapped | Spring and damping, transverse velocity force, linear and quadratic resistance. They use grid velocities. Strong magnetic fields and damped springs can change the direction of travel compared with Mantaflow. |
-| Curve Guide | Mapped | Blender's general fluid response to displacement from the object. Particle path, clump and kink settings do not steer fluid along a spline. For directed motion, use a moving Guide effector. |
+| Vortex | Supported | Swirls about local Z. A Point pushes sideways, harder with the distance. The other shapes carry the fluid round like a wheel and hold it on its circle. |
+| Turbulence | Mapped | Fluids circulate in repeating eddies. Size sets the scale in global or object coordinates. The pattern differs from Blender’s. Strong stirring can increase bake time for smoke inlets. |
+| Harmonic, Magnetic, Drag | Supported | Spring and damping, a force across the velocity, linear and quadratic resistance. However strong, resistance only brings the fluid to rest and a magnet only turns it; in Mantaflow both can throw it about. |
+| Curve Guide | Supported | As in Blender it pushes fluid away from the object, harder with the distance and whatever its Strength. Max Distance ends it, Flow slows the fluid. It leads nothing along the curve. For directed motion, use a moving Guide effector. |
 | Charge, Lennard-Jones | Mapped | Physika treats the grid as neutral and uses zero particle radius. Only Flow damping contributes. Blender Charge can move fluid in scenes where this mapping has no effect. |
 | Fluid Flow, Boid | Mapped | Ignored. Blender disables fluid feedback on fluid domains and only boids use Boid fields. |
 | Texture field, Absorption | Rejected | Fluid cells cannot query Blender textures or trace absorption rays. Exclude the field, zero its weight or disable Absorption. Flow emission textures are separate. |

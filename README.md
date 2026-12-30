@@ -221,6 +221,8 @@ The same works from a terminal: `uvx physika bake scene.blend --json` and
 
 ## Benchmarks
 
+The cloth and soft body comparisons used Physika 0.4.
+
 **Cloth** against Blender 5.2.1, in 61 scenes that were made to be hard. *Clean* means that the cloth never goes through itself and at most a little into a body.
 
 * The same file, one press of each program's button, with the scene's own settings: ours is clean in 58, Blender in 17.
@@ -235,7 +237,7 @@ The same works from a terminal: `uvx physika bake scene.blend --json` and
 
 **Soft bodies** against Blender 5.2.1, 59 scenes, by how they hold and look, not by time. With the same file and one press each ours is better in 41 and alike in 18.
 With other settings, found scene by scene, Blender gets as good a result in most: then ours is better in 4, 50 are alike, and Blender's is better in 5.
-[How we judged, and those settings](docs/benchmarks.md#soft-bodies-against-blender). For hair there are no such measurements yet.
+[How we judged, and those settings](docs/benchmarks.md#soft-bodies-against-blender).
 
 **Particles** against Blender 5.2.1 for the same scene, at default settings. Above 1× Physika is faster.
 Each figure is the median scene on the second and later bakes.
@@ -298,6 +300,6 @@ Future work includes sand, snow and mud.
 
 ## Licence
 
-Engine under [MIT](engine/LICENSE-MIT) or [Apache-2.0](engine/LICENSE-APACHE), your choice.
+Engine and Python package under [MIT](engine/LICENSE-MIT) or [Apache-2.0](engine/LICENSE-APACHE), your choice.
 Blender add-on under [GPL-3.0-or-later](blender/physika/LICENSE). Example scripts under MIT.
 [Licence summary](LICENSE) · [Third-party notices](engine/NOTICE)

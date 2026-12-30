@@ -13,9 +13,10 @@ import bpy
 import numpy as np
 from physika import _addon as addon
 
-SOON = 600 if addon.sheets.chosen() != 'cpu' else 3600  # s for all frames. An L4 takes 40, as some folds stay in the sill, and had not ended after 240 before
 LAUNCH = 1  # s for the longest launch: Windows takes a card with a screen away after 2
 last = int((sys.argv[sys.argv.index('--') + 1:] or ['4'])[0]) if '--' in sys.argv else 4
+# The full shot took 12 minutes on the Windows T4. Keep the short hang test's deadline.
+SOON = 3600 if addon.sheets.chosen() == 'cpu' else 1800 if last >= 144 else 600
 bpy.ops.wm.read_homefile(use_empty=True)
 wide, high = 241, 191  # points
 u, v = np.meshgrid(np.linspace(-1, 1, wide), np.linspace(0, 1, high))
@@ -105,4 +106,16 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     print(f'through: {len(points)} points, {last} frames in {taken:.1f} s on {sheets.chosen()}, farthest from the start {far:.3f} m, '
           f'longest from one launch to the next {1e3 * longest:.0f} ms')
     assert sheets.chosen() == 'cpu' or longest < LAUNCH, longest
+if sys.platform == 'win32':
+    import ctypes as ct
+
+    class Counters(ct.Structure):
+        _fields_ = [('size', ct.c_uint32), ('faults', ct.c_uint32), ('peak', ct.c_size_t),
+                    ('remaining', ct.c_size_t * 7)]
+
+    memory = Counters()
+    memory.size = ct.sizeof(memory)
+    if not ct.windll.kernel32.K32GetProcessMemoryInfo(ct.c_void_p(-1), ct.byref(memory), memory.size):
+        raise ct.WinError()
+    print(f'through: peak process working set {memory.peak / 2**20:.0f} MiB')
 print('PASS through', flush=True)

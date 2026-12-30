@@ -31,6 +31,7 @@ def drive():
                 item.filename = item.filename.replace('physika_cloth-', 'physika_cloth-newer') # as another build of it is called
                 b.writestr(item, data)
         env = {k: v for k, v in os.environ.items() if not k.startswith('BLENDER_USER_')}
+        (Path(tmp) / 'profile').mkdir() # without it Blender takes the user's own
         env.update(BLENDER_USER_RESOURCES=str(Path(tmp) / 'profile'), PHYSIKA_PROCESSOR='1')
         for part in 'replace', 'after':
             subprocess.run([blender, '-b', '--python-exit-code', '1', '--python', __file__, '--', part, first, newer, tmp], check=True, env=env)
