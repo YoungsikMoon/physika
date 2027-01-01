@@ -6,6 +6,17 @@
 #include <iostream>
 #include <limits>
 
+#ifdef __linux__
+#include "core/writer_lock.h"
+#include <cstdio>
+#include <cstdlib>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#endif
+
 using namespace physika::core;
 #define CHECK(...) do { if (!(__VA_ARGS__)) throw std::runtime_error(#__VA_ARGS__); } while (0)
 template<class F> void refuses(F f) {
@@ -180,6 +191,44 @@ static void errors() {
         named.fix == e.fix && named.path == e.path && named.target == e.target && named.bytes == e.bytes && named.detail == e.detail);
 }
 
+#ifdef __linux__
+void reuse_writer_lock() {
+  auto pattern = (std::filesystem::temp_directory_path() / "physika-lock-XXXXXX").string();
+  CHECK(::mkdtemp(pattern.data()));
+  auto output = std::filesystem::path(pattern) / "output";
+  { WriterLock existing(output, "study"); }
+
+  // Simulate protected_regular's denial of O_CREAT on the idle sidecar.
+  // The fixture runs as one user, so give the child the same errno on openat.
+  sock_filter filter[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, 3),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[2])),
+    BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_CREAT, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  sock_fprog program{sizeof(filter) / sizeof(filter[0]), filter};
+  pid_t child = ::fork();
+  CHECK(child >= 0);
+  if (!child) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(2);
+    try {
+      WriterLock retry(output, "study");
+    } catch (const Error &e) {
+      std::fprintf(stderr, "%s\n", e.what());
+      _exit(1);
+    }
+    _exit(0);
+  }
+  int status;
+  CHECK(::waitpid(child, &status, 0) == child);
+  std::filesystem::remove_all(pattern);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+#endif
+
 int main() {
   Draws zero(0, 0, 0, 0, 0);
   for (auto w : {0x6627e8d5u, 0xe169c58du, 0xbc57ac4cu, 0x9b00dbd8u})
@@ -190,5 +239,8 @@ int main() {
   time_tests();
   identity();
   errors();
+#ifdef __linux__
+  reuse_writer_lock();
+#endif
   std::cout << "PASS core\n";
 }

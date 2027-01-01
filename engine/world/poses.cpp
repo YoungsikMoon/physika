@@ -199,7 +199,9 @@ struct Ring final : PoseRing {
         last = kq+4ull*j;
       }
       turn += angle(last, q+4ull*r);
-      if (bent || turn > 0.2617993877991494) {
+      // Composed keyed turns can miss the endpoint arc even when
+      // the centre stays on its chord. A long paddle magnifies the error.
+      if (bent || turn > 0.2617993877991494 || ((flags[r]&kinematic) && turn>0)) {
         if (j-begin > demand.knots - keep.size()) invalid("Knot capacity exceeded");
         for (auto a = begin; a < j; ++a) keep.push_back(a);
       }
@@ -213,7 +215,9 @@ struct Ring final : PoseRing {
       auto mids=motion.get<Id>("id");
       for (uint32_t i=0;i<motion.count();++i) moving.insert(mids[i]);
       keep.erase(std::remove_if(keep.begin(),keep.end(),[&](auto i){return moving.count(kid[i]);}),keep.end());
-      if (motion.count()>demand.knots-keep.size()) invalid("Shard knot capacity exceeded");
+      if (motion.count()>demand.knots-keep.size())
+        throw Error("world.poses", "Too many fragment motion samples. Lower Substeps Per Frame on the rigid body world.",
+                    "Reduce the highest keyed substep count or use fewer fragments, then rebake.");
       auto decl=tables[1];
       decl.capacity=uint32_t(keep.size())+motion.count();
       trajectories.emplace(decl);

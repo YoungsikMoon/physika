@@ -114,7 +114,7 @@ void Context::account(uint64_t retained) {
   charged = retained;
 }
 
-void execute(Module &module, const Declaration &decl, Context &ctx,
+bool execute(Module &module, const Declaration &decl, Context &ctx,
              std::function<void()> validate_motion) {
   auto &out = ctx.next;
   const auto births = out.births.size(), dense = out.dense.size(), warnings = out.warnings.size();
@@ -124,6 +124,7 @@ void execute(Module &module, const Declaration &decl, Context &ctx,
   for (;;) {
     auto result = module.step(ctx, out.tick);
     ctx.account(module.retained());
+    if (result.kind == StepResult::paused) return false;
     bool retry_motion = false;
     if (validate_motion) {
       validate_motion();
@@ -136,7 +137,7 @@ void execute(Module &module, const Declaration &decl, Context &ctx,
       // Refinements are private to the requesting module.
       if (refined)
         ctx.subdivisions = initial_steps;
-      return;
+      return true;
     }
     if (ctx.gpu) ctx.gpu->discard();
     // A module may append metadata. Preserve upstream records on retry.
@@ -318,7 +319,7 @@ struct World::Impl {
       it=transient.erase(it);
     }
   }
-  void bind_shards(const Generation &g, const gpu::Views &views) {
+  void bind_shards(const Generation &g, const gpu::Views &views, uint32_t first=0) {
     if (!shard_capacity) return;
     auto &births=g.tables.at("impact.births");
     if (!births.count()) return;
@@ -331,6 +332,11 @@ struct World::Impl {
       auto nv=births.get<uint32_t>("points")[i],nf=births.get<uint32_t>("faces")[i];
       if (!nv || !nf || v+nv>points.count() || f+nf>faces.count() ||
           40+36ull*nf>shard_budget) reject("colliders","Invalid shard geometry");
+      if (i<first) {
+        f+=nf;
+        v+=nv;
+        continue;
+      }
       Shape shape{"MESH"};
       shape.data.reserve(9ull*nf);
       for (uint64_t j=3*f;j<3*(f+nf);++j) {
@@ -357,7 +363,10 @@ struct World::Impl {
   void rebuild_shards(const gpu::Views &views) {
     auto list=solids;
     for (auto &[id,h]:shard_shapes) list.push_back({id,h,{1,1,1},0});
-    auto service=world::colliders(scene->assets,list,walls,*info.limits);
+    auto demand=walls;
+    demand.local_tiles=0; // the original plan already includes the shard reserve
+    auto service=world::colliders(scene->assets,list,demand,*info.limits);
+    if(service->local_tiles()>walls.local_tiles) reject("capacity","Shard collider exceeds local tiles");
     for (auto &a:service->plan()) if (views.at(a.name).capacity<a.capacity)
       reject("capacity","Shard collider exceeds "+a.name);
     colliders=std::move(service);
@@ -563,7 +572,10 @@ struct World::Impl {
       scene->initial_key = hash({key.data(), key.size()});
     }
     auto order = schedule(ds);
-    std::stable_partition(order.begin(), order.end(), [&](size_t i) { return ds[i].where == Residency::cpu; });
+    // Keep pressure between the rigid prediction and the contact solve.
+    auto liquids=modules.empty() ? 0 : modules.front()->liquid_domains();
+    auto first=order.begin()+(liquids ? 1+liquids : 0);
+    std::stable_partition(first, order.end(), [&](size_t i) { return ds[i].where == Residency::cpu; });
     for (auto &d : ds) if (d.where == Residency::cpu)
       for (auto &r : d.reads) for (auto &producer : ds) if (producer.where == Residency::gpu) {
         for (auto &t : producer.owns) if (t.name == r.table) reject("coupling","GPU to CPU feedback");
@@ -689,9 +701,11 @@ struct World::Impl {
         if (flowKeys.count(obj.key)) emitters.insert(obj.piece);
       for (uint32_t i=0;i<pieces.count();++i) {
         if (order[i]==absent) continue;
-        auto hash = scene->prototypes.at(proto[i]).collision;
+        auto &prototype = scene->prototypes.at(proto[i]);
+        auto hash = prototype.fluid.value_or(prototype.collision);
         collect(hash,0);
-        if (animated && !pieces.get<uint8_t>("rigid.active")[i]) {
+        bool active = pieces.get<uint8_t>("rigid.active")[i];
+        if (animated && !active) {
           auto shape = decode_shape(scene->assets.at(hash));
           if (shape.kind=="MESH") {
             auto count = shape.data.size()/3;
@@ -703,7 +717,7 @@ struct World::Impl {
           }
         }
         auto s = scales+3ull*i;
-        solids.push_back({ids[i],hash,{s[0],s[1],s[2]},0,emitters.count(ids[i])!=0});
+        solids.push_back({ids[i],hash,{s[0],s[1],s[2]},0,emitters.count(ids[i])!=0,active});
       }
       walls.deformation_vertices = std::max(walls.deformation_vertices,uint32_t(2*vertices));
       walls.deformation_samples = std::max(walls.deformation_samples,uint32_t(2*deforming.size()));
@@ -722,8 +736,12 @@ struct World::Impl {
                         "Re-export the impact scene and rebake its take with the current writer.");
         }
       }
+      auto shardTiles=scene->initial.count("impact.sources") ? walls.local_tiles:0u;
+      walls.local_tiles=shardTiles;
       colliders = world::colliders(scene->assets,solids,walls,*info.limits);
       auto arrays = colliders->plan();
+      walls.local_tiles=colliders->local_tiles();
+      for(auto &a:arrays) if(a.name=="colliders/bricks") charge(a.stride,shardTiles);
       if (scene->initial.count("impact.sources")) {
         shard_capacity=65536u;
         // New shards share one geometry binding with authored solids.
@@ -732,21 +750,28 @@ struct World::Impl {
         auto geometry = std::find_if(arrays.begin(), arrays.end(),
                                      [](auto &a) { return a.name == "colliders/geometry"; });
         auto available = range - geometry->capacity * geometry->stride;
-        shard_budget = std::min<uint64_t>(uint64_t(walls.local_tiles) * 4096, available & ~3ull);
+        shard_budget = std::min<uint64_t>(uint64_t(shardTiles) * 4096, available & ~3ull);
         if (!shard_budget || poses.pieces>UINT32_MAX-shard_capacity)
           reject("capacity","Impact mesh or pose binding too large");
         poses.pieces+=shard_capacity;
+        // Authored knots already cover the highest keyed clock. Keep
+        // the shard allowance at the base clock. The ring checks the
+        // actual motion rows against the shared space at each birth.
         uint64_t samples=uint64_t(poses.pieces)*(scene->substeps+1)+poses.knots;
         if (samples>UINT32_MAX) reject("capacity","Too many shard motion samples");
         poses.knots=uint32_t(samples);
         charge(80,samples);
-        charge(2*shard_budget+256ull*poses.pieces);
-        stage(shard_budget+512ull*shard_capacity+32ull*1024*1024);
+        // Shards are triangle soups, 36 bytes per triangle before
+        // headers. Reserve the tree on host, in staging and on device.
+        auto indexBytes=Colliders::facet_bytes(shard_budget/36);
+        charge(2*shard_budget+256ull*poses.pieces+indexBytes);
+        stage(shard_budget+512ull*shard_capacity+32ull*1024*1024+indexBytes);
         plan.push_back({"world/shards",shard_budget,1});
         for (auto &a:arrays) {
           if (a.name=="colliders/emitters" && walls.thermal_surfaces) a.capacity+=shard_capacity;
           if (a.name=="colliders/bodies" || a.name=="colliders/frames") a.capacity+=shard_capacity;
           if (a.name=="colliders/geometry") a.capacity+=shard_budget/12;
+          if (a.name=="colliders/bricks") a.capacity+=(indexBytes+a.stride-1)/a.stride;
           if (a.name=="colliders/scan") a.capacity+=2ull*shard_capacity;
           if (a.name=="colliders/bounds") {
             uint64_t n=1;
@@ -758,6 +783,7 @@ struct World::Impl {
       }
       plan.insert(plan.end(),arrays.begin(),arrays.end());
       auto cost = colliders->uploads(0);
+      charge(cost.host);
       stage(cost.bake);
       stage(cost.prepare);
       uint64_t faces = 0;
@@ -947,9 +973,18 @@ struct World::Impl {
         if (bytes.size > uploads.remaining()) device_ctx.flush();
         uploads.copy(chunks,dst,bytes);
       }},nullptr,nullptr,nullptr};
+      // A GPU submission may be in the middle of a pressure solve.
+      // Stop at the next liquid step, before advancing Jolt.
+      bool water_interval=false, stop_at_boundary=false;
       auto progress = [&](gpu::Progress p) {
-        return !cb.progress || cb.progress("{\"tick\":"+std::to_string(k)+",\"submitted\":"+
+        bool proceed=stop_at_boundary || !cb.progress || cb.progress("{\"tick\":"+std::to_string(k)+",\"submitted\":"+
                                           std::to_string(p.submitted)+"}");
+        if(water_interval && !proceed) stop_at_boundary=true;
+        return proceed || water_interval;
+      };
+      device_ctx.liquid_progress = [&](int accepted) {
+        return !stop_at_boundary && (!cb.progress || cb.progress("{\"tick\":"+std::to_string(k)+
+                ",\"liquid_steps\":"+std::to_string(accepted)+"}"));
       };
       struct Cancelled {};
       device_ctx.sample = bool(cb.sample);
@@ -1009,32 +1044,7 @@ struct World::Impl {
       for (size_t i = resume_module; i < modules.size(); ++i) {
         auto &decl = declarations[i];
         std::function<void()> validate_motion;
-        if (decl.where == Residency::gpu) {
-          if (scratch_owner && scratch_owner != modules[i].get())
-            scratch_owner->release_scratch();
-          scratch_owner = modules[i].get();
-          if (ring && !end) {
-            bind_shards(next,tentative);
-            end = ring->publish(next,info.device->executor(),progress,&pose_uploads);
-            if (!end) return cancel();
-            ready = std::max(ready,end->ready);
-          }
-          if (!staged && !shapes.empty()) {
-            for (auto &[id,hash] : shapes) {
-              auto key="deform/"+std::to_string(id);
-              auto &view=tentative.at(key);
-              auto bytes=scene->assets.at(hash);
-              // Rigid has validated the packed triangle soup and unchanged vertex count.
-              if (bytes.size!=40+12*view.capacity) reject("colliders","Changed mesh topology");
-              device_ctx.step.upload(view,{static_cast<const std::byte *>(bytes.data)+40,bytes.size-40});
-              if (start) {
-                samples.push_back({id,0,committed.at(key)});
-                samples.push_back({id,1,view});
-              }
-            }
-            device_ctx.flush();
-            staged=true;
-          }
+        auto prepare_walls=[&](bool predict) {
           // Initial marker placement needs the published solid poses
           // before any interval exists. Both endpoints are the same.
           if (end && (start || !k)) {
@@ -1068,6 +1078,37 @@ struct World::Impl {
             baked = true;
           }
           if (colliders && motion && !sweep) {
+            // Match the endpoint scales and deformation assets in
+            // the published pose ring, including resized frame zero.
+            const auto &last=next.tables.at("pieces");
+            const auto &first=ctx.previous ? ctx.previous->tables.at("pieces"):last;
+            std::map<Id,ColliderTrack> tracks;
+            for(uint32_t j=0;j<last.count();++j) {
+              Id id=last.get<Id>("id")[j];
+              auto &t=tracks[id];
+              std::copy_n(last.get<float>("scale",3)+3ull*j,3,t.end.begin());
+              t.start=t.end;
+              if(start && shapes.count(id)) {
+                t.from=deforming.at(id);
+                t.to=shapes.at(id);
+              }
+            }
+            for(uint32_t j=0;j<first.count();++j) {
+              auto it=tracks.find(first.get<Id>("id")[j]);
+              if(it!=tracks.end()) std::copy_n(first.get<float>("scale",3)+3ull*j,3,it->second.start.begin());
+            }
+            // A reset samples only the published endpoint. Authored
+            // pieces have interior knots, while shards with explicit
+            // endpoint paths carry unit scale and no deformation.
+            auto &columns=last.schema().columns;
+            bool jumps=std::any_of(columns.begin(),columns.end(),[](auto &c){return c.name=="jump";});
+            for(uint32_t j=0;j<last.count();++j) {
+              if(motion->seconds>0 && (!jumps || !last.get<uint32_t>("jump")[j])) continue;
+              auto &t=tracks.at(last.get<Id>("id")[j]);
+              t.start=t.end;
+              t.from=t.to;
+            }
+            colliders->track(tracks);
             sweep = colliders->prepare(device_ctx.step,*motion);
             auto &status = tentative.at("world/status");
             auto a = status.pages[0], b = a;
@@ -1086,23 +1127,99 @@ struct World::Impl {
               if (ctx.subdivisions==UINT32_MAX) reject("refinement","Invalid wall motion");
               device_ctx.swept_tiles = p[1];
             };
-            if (auto guess = modules[i]->predict_subdivisions()) {
+            if (auto guess = predict ? modules[i]->predict_subdivisions() : 0) {
               ctx.subdivisions = guess;
               validate_motion = validate;
             } else validate();
             device_ctx.sweep = &*sweep;
             device_ctx.colliders = colliders.get();
           }
+        };
+        if (decl.where == Residency::gpu) {
+          if (scratch_owner && scratch_owner != modules[i].get())
+            scratch_owner->release_scratch();
+          scratch_owner = modules[i].get();
+          if (ring && !end) {
+            bind_shards(next,tentative);
+            end = ring->publish(next,info.device->executor(),progress,&pose_uploads);
+            if (!end) return cancel();
+            ready = std::max(ready,end->ready);
+          }
+          if (!staged && !shapes.empty()) {
+            for (auto &[id,hash] : shapes) {
+              auto key="deform/"+std::to_string(id);
+              auto &view=tentative.at(key);
+              auto bytes=scene->assets.at(hash);
+              // Rigid has validated the packed triangle soup and unchanged vertex count.
+              if (bytes.size!=40+12*view.capacity) reject("colliders","Changed mesh topology");
+              device_ctx.step.upload(view,{static_cast<const std::byte *>(bytes.data)+40,bytes.size-40});
+              if (start) {
+                samples.push_back({id,0,committed.at(key)});
+                samples.push_back({id,1,view});
+              }
+            }
+            device_ctx.flush();
+            staged=true;
+          }
+          prepare_walls(true);
           ctx.gpu = &device_ctx;
         } else ctx.gpu = nullptr;
+        water_interval=k && i && i<=modules.front()->liquid_domains();
         active = modules[i].get();
         ctx.charged = active->retained();
         if (!k) {
           active->init(ctx);
           ctx.account(active->retained());
-        } else execute(*active,decl,ctx,std::move(validate_motion));
-        used = info.host_budget - ctx.remaining;
+        } else if (!execute(*active,decl,ctx,std::move(validate_motion))) {
+          used = info.host_budget - ctx.remaining;
+          return cancel(); // this module still owns the unfinished interval
+        }
         if (ctx.gpu) device_ctx.flush();
+        // The liquid modules immediately follow their rigid producer.
+        // Retire the prediction before exposing the contact-resolved
+        // trajectory to other consumers and to the next tick.
+        if (k && i && i==modules.front()->liquid_domains()) {
+          active=modules.front().get();
+          ctx.charged=active->retained();
+          ctx.gpu=nullptr;
+          auto births_now=[&] { return shard_capacity ? next.tables.at("impact.births").count() : 0u; };
+          auto previous=births_now();
+          bool more=active->drift(ctx,next.tick);
+          ctx.account(active->retained());
+          auto accept_pose=[&] {
+            // Rigid exposes only complete trajectories, including the
+            // keyed parent prediction when a birth replaces the sweep.
+            ring->retire(end->tick,ready);
+            end=ring->publish(next,info.device->executor(),[](auto){ return true; },nullptr);
+            ready=std::max(ready,end->ready);
+            sweep.reset();
+            motion.reset();
+          };
+          // Rebuild before landing, including on the last step. Once the
+          // parent retires it cannot keep the water out of the new shards.
+          bool born=previous!=births_now();
+          if(born) {
+            bind_shards(next,tentative,previous);
+            accept_pose();
+            prepare_walls(false);
+          }
+          // Constraints, impacts and breakage can change the wall trajectory
+          // after the pressure impulses were computed. Close that last leg
+          // before publishing any liquid.
+          ctx.gpu=&device_ctx;
+          for (size_t j=1;j<=i;++j) {
+            active=modules[j].get();
+            if (scratch_owner && scratch_owner!=active) scratch_owner->release_scratch();
+            scratch_owner=active;
+            ctx.charged=active->retained();
+            active->finish_contacts(ctx,more);
+            device_ctx.flush();
+          }
+          ctx.gpu=nullptr;
+          if(!more && !born) accept_pose();
+          if(more) i=0;
+        }
+        used = info.host_budget - ctx.remaining;
         {
           births = next.births.size(); dense = next.dense.size(); warnings = next.warnings.size();
           knot_h = next.knot_h;
@@ -1110,13 +1227,9 @@ struct World::Impl {
           resume_steps = ctx.subdivisions;
           resume_gravity = ctx.gravity;
         }
+        water_interval=false;
+        if(stop_at_boundary) return cancel();
 
-      }
-      // Treat the final coupled update as a completed stage as well.
-      // Cancellation during readback or uploads may retry this boundary.
-      if (k && resume_module==modules.size()) {
-        for (auto &module:modules) module->finish_interval(next);
-        ++resume_module;
       }
       // A retry can request a host sample after some modules have already finished.
       for (size_t i=0;i<modules.size();++i)

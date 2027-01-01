@@ -85,7 +85,7 @@ struct SqueezeGraph {
       contacts.BearingMasses(*seed, x, y);
       if (x && y && x != y) break;
     }
-    if (seed == end) return;
+    if (seed == end && first == last) return;
     while (mask < uint32(end - begin)) mask *= 2;
     head.resize(mask, ~0u);
     Array<uint32> backing(mask, ~0u);
@@ -93,13 +93,20 @@ struct SqueezeGraph {
     edges.reserve(2 * (end - begin));
     // A guide can cancel transverse motion even when the two
     // normals do not line up. Keep the measured defect in that case.
-    UnorderedSet<BodyID> guided;
+    // For scheduling, include the load a joint can transmit to its
+    // contact endpoint. The actual refinement still solves the original
+    // joints and rows, and is gated by their measured contact defect.
+    UnorderedMap<BodyID, float> guided;
     for (auto *c = first; c != last; ++c) {
       if (active[*c]->GetType() != EConstraintType::TwoBodyConstraint) continue;
       const auto *joint = static_cast<const TwoBodyConstraint *>(active[*c]);
       const Body *a = joint->GetBody1(), *b = joint->GetBody2();
-      if (a->IsDynamic()) guided.insert(a->GetID());
-      if (b->IsDynamic()) guided.insert(b->GetID());
+      for (auto *body : {a, b}) if (body->IsDynamic()) {
+        const Body *other = body == a ? b : a;
+        float inv = other->IsDynamic() ? other->GetMotionProperties()->GetInverseMass() : FLT_MAX;
+        auto result = guided.try_emplace(body->GetID(), inv);
+        result.first->second = min(result.first->second, inv);
+      }
     }
     auto insert = [&](const Body *body, float m, float outer, Vec3 n) {
       uint32 id = body->GetID().GetIndex();
@@ -133,9 +140,13 @@ struct SqueezeGraph {
       float x, y;
       contacts.BearingMasses(*c, x, y);
       Vec3 n = contacts.SupportNormal(*c);
-      if (x) insert(a, x, y, n);
+      auto backing_mass = [&](const Body *body, float inv) {
+        auto it = guided.find(body->GetID());
+        return it == guided.end() ? inv : min(inv, it->second);
+      };
+      if (x) insert(a, x, backing_mass(b, y), n);
       else edges.push_back({});
-      if (y) insert(b, y, x, -n);
+      if (y) insert(b, y, backing_mass(a, x), -n);
       else edges.push_back({});
     }
   }
@@ -229,7 +240,9 @@ struct SqueezeGraph {
     struct Pair { uint32 a, b, budget; bool persistent; };
     Array<Pair> candidates;
     Array<uint> selected;
-    constexpr uint limit = 1u << 14;
+    // A follower adds a second sequential projection to the slow
+    // pressure mode. Allow the same number of round trips through it.
+    const uint limit = (first == last ? 1u : 2u) << 14;
     const float shell = settings.mPenetrationSlop / dt;
     const float tolerance = .01f * shell;
     // Both patches must admit a common axis. Test their bisector

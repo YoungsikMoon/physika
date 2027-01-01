@@ -36,9 +36,6 @@ struct Solver {
   // One immutable tile directory per tentative tick. All substeps
   // enqueue device work. Collect the final report after publication.
   void solve(gpu::Step &, const core::DeviceGrid &, float dt, float rho);
-  // Volume source minus incident flux, in face-speed units, after
-  // removing the incompatible mean of every sealed component.
-  gpu::Page compatible_rhs() const;
   void measure(gpu::Page prior_status={});
   Report report() const;
   // Device pages of the current hierarchy in kernel binding order, e.g.

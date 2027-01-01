@@ -8,9 +8,10 @@ namespace {
 string read_text(const fs::path &p) {
   std::ifstream f(p, std::ios::binary | std::ios::ate);
   auto n = f.tellg();
-  check(n >= 0, p.u8string());
+  if (n < 0) throw std::ios_base::failure("Cannot open " + p.u8string());
   string s(size_t(n), '\0');
-  check(f.seekg(0) && f.read(s.data(), n), p.u8string());
+  if (!f.seekg(0) || !f.read(s.data(), n))
+    throw std::ios_base::failure("Cannot read " + p.u8string());
   return s;
 }
 
@@ -45,7 +46,7 @@ struct Take {
     std::vector<LineageSpan>().swap(in.lineage);
     dense.insert(in.dense.begin(), in.dense.end());
   }
-  void tick(int64_t k, Value v, uint64_t bytes) {
+  Layout tick(int64_t k, Value v, uint64_t bytes) {
     check(v["tick"].tick() == k && v["time"].str() == in.clock.at(k).time.str(),
           "tick time");
     Layout layout{known, pack_name(k)};
@@ -94,6 +95,7 @@ struct Take {
     check(count ==
               (tables.has("events") ? tables["events"]["count"].count() : 0),
           "event counts");
+    return layout;
   }
 };
 
@@ -125,10 +127,20 @@ Node summary(Output &o, Value v, bool scene = false) {
 Catalog prefix(const fs::path &path, int64_t last) {
   Take take(Json(read_text(path / "manifest.json")).root());
   take.initial(Json(read_text(path / "scene.json")).root(), fs::file_size(path / "packs/scene.pack"));
+  std::vector<char> buffer(block_size);
   for (int64_t k = 0; k <= last; ++k) {
     auto name = pack_name(k);
-    take.tick(k, Json(read_text(path / "ticks" / (name + ".json"))).root(),
-              fs::file_size(path / "packs" / (name + ".pack")));
+    auto pack = path / "packs" / (name + ".pack");
+    auto layout = take.tick(k, Json(read_text(path / "ticks" / (name + ".json"))).root(),
+                            fs::file_size(pack));
+    // tick checked that these ranges tile the file without gaps.
+    std::ifstream stream(pack, std::ios::binary);
+    for (auto &[offset, block] : layout.ranges) {
+      if (!stream.read(buffer.data(), block->bytes) ||
+          hash({buffer.data(), size_t(block->bytes)}) != block->hash)
+        throw Error("vsim.damaged", "Damaged frame data at tick " + to_string(k),
+                    "Restore the take or bake again from the first frame.", pack.u8string());
+    }
   }
   return std::move(take.known);
 }

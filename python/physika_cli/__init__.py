@@ -96,6 +96,8 @@ def run(args, data):
         paths = [source, target]
         if args.cloth is not None:
             paths.extend(["--cloth", args.cloth])
+        if args.quality is not None:
+            paths.extend(["--quality", args.quality])
         if args.in_place or args.overwrite:
             paths.append("--overwrite")
 
@@ -160,7 +162,7 @@ def main():
         ("install-blender", "Install and enable the bundled extension.", "--blender /Applications/Blender.app"),
         ("preview", "Render CPU Cycles PNGs.", "pile.blend --frames 1,60,120 -o stills"),
         ("bake", "Bake the active scene to SCENE.baked.blend by default. "
-                 "For existing Mantaflow domains run bpy.ops.physika.bake_gas() in Blender with the domain active.", "pile.blend -o result.blend")]:
+                 "Use --quality for the active Blender liquid domain.", "pile.blend -o result.blend")]:
         p = commands.add_parser(name, help=description, description=description,
                                 epilog=f"Example: physika {name} {example}")
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
@@ -194,7 +196,10 @@ def main():
             p.add_argument("--frames", required=True, metavar="1,60,120")
             p.add_argument("-o", "--output", required=True, type=Path, metavar="DIR")
         if name == "bake":
-            p.add_argument("--cloth", metavar="OBJECT", help="Bake this mesh’s Blender Cloth modifier")
+            subject = p.add_mutually_exclusive_group()
+            subject.add_argument("--cloth", metavar="OBJECT", help="Bake this mesh’s Blender Cloth modifier")
+            subject.add_argument("--quality", type=str.lower, choices=("fast", "standard", "film", "custom"),
+                                 help="Bake the active liquid domain. Custom keeps its settings.")
             p.add_argument("--overwrite", action="store_true", help="Replace an existing output file")
             group = p.add_mutually_exclusive_group()
             group.add_argument("-o", "--output", type=Path, metavar="OUT.blend", help="Destination file")

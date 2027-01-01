@@ -2,7 +2,9 @@
 """Quadrature for liquid study sources."""
 
 
-MARKER_LIMIT = 4096*512
+# The study reader checks the device budget. Even the largest binding
+# cannot hold a longer list of 48-byte contacts plus its counter.
+MARKER_LIMIT = (2**32-1-4)//48
 
 
 def lattice(center, radius, voxel, velocity, interval=None):

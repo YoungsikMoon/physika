@@ -3,6 +3,7 @@
 #include "capi/cli.h"
 #include "sample_volume.h"
 #include "world/module.h"
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -118,6 +119,76 @@ int main() try {
   }
   auto &limits = device->limits();
   if (limits.software || !gpu::supports_smoke(limits.bindings, limits.binding_bytes)) return 77;
+  // Both grids feed the same rigid clock. Interrupt when the second
+  // half of the first tick is already in flight. Resuming must neither
+  // repeat a rigid kick nor forget the other domain's marker births.
+  {
+    auto manifest=m;
+    manifest.replace(manifest.find("\"intent\":[]"),11,R"("intent":[
+      {"kind":"liquid","name":"Port","material":"water","targets":["A"],
+       "timesteps":{"cfl":2,"min":16,"max":16},
+       "voxel":0.1,"profile":{"density":1000,"viscosity":0},
+       "x":1,"y":0,"z":2,"sx":0.2,"sy":0.2,"sz":0.1,"vx":0,"vy":0,"vz":-2,"inflow":1},
+      {"kind":"liquid","name":"Starboard","material":"water","targets":["B"],
+       "voxel":0.1,"profile":{"density":1000,"viscosity":0},
+       "x":-1,"y":0,"z":2,"sx":0.2,"sy":0.2,"sz":0.1,"vx":0,"vy":0,"vz":-2,"inflow":1}])");
+    std::string schema=R"([{"name":"P","type":"f32x3","roles":3,"unit":"m"},
+       {"name":"v","type":"f32x3","roles":3,"unit":"m/s"},
+       {"name":"liquid.weight","type":"f32","roles":3,"unit":""},
+       {"name":"liquid.area","type":"f32","roles":3,"unit":""},
+       {"name":"liquid.gas_volume","type":"f32","roles":3,"unit":"m3"},{"name":"liquid.age","type":"f32","roles":3,"unit":"s"},
+       {"name":"liquid.phase","type":"u32","roles":3,"unit":""},
+       {"name":"liquid.id","type":"u64","roles":3,"unit":""}])";
+    manifest.insert(manifest.find("\"schemas\":{")+11,"\"liquid.0\":"+schema+",\"liquid.1\":"+schema+",");
+    manifest.replace(manifest.find("1/10"),4,"1/24");
+    struct History {
+      int stop=0,accepted=-1,resumed=-1;
+      bool cancelled=false;
+      std::vector<std::string> ticks;
+    };
+    auto run=[&](int stop) {
+      History data;
+      data.stop=stop;
+      vs_open_info config{VS_ABI,1,0,0,0,0,nullptr};
+      vs_world_info info{};
+      vs_error error{};
+      std::unique_ptr<vs_world,decltype(&vs_close)> world(vs_open(&config,&info,&error),vs_close);
+      if(!world || vs_load(world.get(),manifest.data(),manifest.size(),s.data(),s.size(),
+                           nullptr,0,block,nullptr,&error)) throw std::runtime_error(error.json);
+      vs_callbacks cb{};
+      cb.ctx=&data;
+      cb.read=block;
+      cb.sample=[](void *ctx,const vs_sample *sample) {
+        auto &d=*static_cast<History*>(ctx);
+        check(size_t(sample->tick)==d.ticks.size());
+        d.ticks.emplace_back(sample->index_json);
+        return 0;
+      };
+      cb.progress=[](void *ctx,const char *p) {
+        auto &d=*static_cast<History*>(ctx);
+        if(d.ticks.size()!=1 || !d.stop) return 0;
+        if(auto step=std::strstr(p,"\"liquid_steps\":")) {
+          d.accepted=std::atoi(step+std::strlen("\"liquid_steps\":"));
+          if(d.cancelled && d.resumed<0) d.resumed=d.accepted;
+        }
+        if(!d.cancelled && d.accepted==d.stop && std::strstr(p,"submitted")) {
+          d.cancelled=true;
+          return 1;
+        }
+        return 0;
+      };
+      if(stop) check(vs_advance(world.get(),2,&cb,&error)==VS_CANCELLED && data.ticks.size()==1);
+      if(vs_advance(world.get(),2,&cb,&error)!=VS_OK) throw std::runtime_error(error.json);
+      check(data.ticks.size()==3);
+      if(stop) check(data.resumed==stop+1);
+      return data.ticks;
+    };
+    // Cancel during a submission in each half of the tick. GPU poll
+    // counts vary with load. Only the current liquid step may finish.
+    auto reference=run(0);
+    check(run(1)==reference);
+    check(run(9)==reference);
+  }
   // A renderer lends its device and receives live sparse pages through ABI 2.
   // Import the returned ranges into the host executor for a shader dispatch.
   {

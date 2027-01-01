@@ -23,6 +23,6 @@ class Solids {
   void update(const Frame &poses, const Frame &animated, bool first, int offset = 0);
   void visit_bounds(const JPH::AABox &path, const std::function<void(const JPH::AABox &)> &visit) const;
   bool crossing(const JPH::Vec3 &from, const JPH::Vec3 &to, Hit &hit,
-                const std::function<bool(size_t)> &accept = {}) const;
+                const std::function<bool(size_t)> &accept = {}, float start = 0) const;
 };
 }

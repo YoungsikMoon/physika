@@ -3,6 +3,7 @@
 #include "device.h"
 #include "core/intent.h"
 #include <algorithm>
+#include <array>
 #include <mutex>
 
 namespace physika::gpu {
@@ -55,8 +56,10 @@ struct Backend : Device, Executor {
   };
   std::map<std::string, Layout> layouts;
   std::map<std::string, double> estimates;
+  std::map<std::string, unsigned> slice_counts;
   std::vector<Timing> samples;
   std::array<size_t, in_flight> counts{};
+  std::array<std::array<uint32_t, batch_limit>, in_flight> slice_units{};
   Value retired = 0;
   size_t pending = 0;
   void validate(const Chunk&) const;

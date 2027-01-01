@@ -24,6 +24,7 @@ extern "C" void cloth_wrong(const char *); // api.cpp: what cloth_error says
 namespace { class OnCard; }
 struct hair_solver {
   std::unique_ptr<Groomed> g;
+  std::vector<Floats> before; // reusable frame rollback storage on the processor
   std::vector<double> drawn; // ordered guide points, before the roots move and the solver packs its rows
   std::shared_ptr<OnCard> card; // none: the processor
   std::string device = "cpu";
@@ -102,7 +103,7 @@ public:
       deal(w.hairs, 32, [&](int64_t h) { lay(w, (int)h, true); });
     }
     deal(w.hairs, 32, [&](int64_t h) { lay(w, (int)h); });
-    deal(w.nz, 1, [&](int64_t k) { for (int c = (int)k * w.nx * w.ny; c < (k + 1) * w.nx * w.ny; c++) settle(w, c); });
+    deal(w.nz, 1, [&](int64_t k) { settlePlane(w, (int)k); });
     deal(w.nz, 1, [&](int64_t k) { for (int c = (int)k * w.nx * w.ny; c < (k + 1) * w.nx * w.ny; c++) push(w, c); });
   }
   void time(double seconds, int steps, int i) {
@@ -200,7 +201,13 @@ public:
   static bool guards(int i, int steps) { return i % 4 == 3 || i == steps - 1; }
   void way(int h, bool solved) { // whether a wall is in the way of a hair
     int a = w.touch[place(w, h, 1)], p = place(w, h, w.count[h] - 1), z = w.touch[p] + w.touchN[p];
-    for (int i = a + 1; i < z; i++) if (meets(w, i, solved)) { w.mark[h] |= BLOCKED; break; }
+    for (int i = a + 1; i < z; i++) {
+      // Before the solve the samples are still at the places just checked.
+      // The first interval starts at a lifted root and needs its own test.
+      const float *q = w.place + TOUCH * i;
+      if (!solved && i > a + 1 && q[4] > 0 && q[4 - TOUCH] > 0) continue;
+      if (meets(w, i, solved)) { w.mark[h] |= BLOCKED; break; }
+    }
   }
   bool mixed(int b) const {
     int first = b * w.lanes, end = std::min(w.hairs, first + w.lanes);
@@ -574,9 +581,12 @@ int hair_step(hair_solver *s, const hair_motion *motion, hair_report *report) {
     finite(m.root, 3 * (size_t)g.hairs, "root"), finite(m.turn, 4 * (size_t)g.hairs, "turn"), finite(m.pull, 3 * (size_t)g.points, "pull"), finite(m.breeze, 3 * (size_t)g.points, "breeze");
     finite(m.body, g.a.body[0].size(), "body"), finite(m.gravity, 3, "gravity"), finite(m.wind, 3, "wind");
     Team::Use use(s->team.get());
-    Arrays before; // back to it if this fails
-    if (!s->card) before = g.a;
-    std::vector<Floats> ends = {g.a.root[1], g.a.turn[1], g.a.body[1]};
+    // A retry needs just the checkpoint, not the solver scratch, topology
+    // or rest shape. On a card the moving rows are already backed up there.
+    auto save = s->card ? std::vector<Floats *>{&g.a.root[1], &g.a.turn[1], &g.a.body[1]} : state(g.a);
+    s->before.resize(save.size());
+    for (size_t i = 0; i < save.size(); i++) s->before[i] = *save[i];
+    auto mark = g.a.mark;
     auto fit = g.fit[1];
     int steps = std::max({1, s->steps, (int)std::ceil(m.seconds * 384 - 1e-6)});
     Did did;
@@ -590,9 +600,10 @@ int hair_step(hair_solver *s, const hair_motion *motion, hair_report *report) {
       did = here.run(m.seconds, steps, s->go_on, s->user);
       for (float f : g.a.x) if (!std::isfinite(f)) throw std::runtime_error("The hair can't be solved: a place is no longer a number.");
     } catch (...) {
-      if (!s->card) g.a = std::move(before);
+      for (size_t i = 0; i < save.size(); i++) save[i]->swap(s->before[i]);
+      g.a.mark.swap(mark);
+      g.fit[1] = fit;
       here.restore();
-      g.a.root[1] = ends[0], g.a.turn[1] = ends[1], g.a.body[1] = ends[2], g.fit[1] = fit;
       throw;
     }
     if (report) {

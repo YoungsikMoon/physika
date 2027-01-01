@@ -71,29 +71,38 @@ def from_controls(mass, tension, shear, bending):
 
     if mass <= 0:
         raise ValueError("Use a positive vertex mass.")
-    knobs = np.log([mass, max(.01, tension), max(.01, shear), max(.0001, bending)])
+    # NumPy's scalar and SIMD paths can round the same inputs differently.
+    # Keep this small calibration in scalar arithmetic so a resume gets the same fabric.
+    controls = mass, max(.01, tension), max(.01, shear), max(.0001, bending)
+    knobs = [math.log(value) for value in controls]
     labels = list(PRESETS) + ['cotton']
     # Modifier properties are stored in binary32. Keep the new modifier's
     # reduced shear out of the calibration of the physical units.
-    units = np.log(np.array([PRESETS[k][:4] for k in labels], np.float32).astype(float))
+    presets = np.array([PRESETS[k][:4] for k in labels], np.float32).tolist()
+    units = [[math.log(value) for value in row] for row in presets]
     centres = units.copy()
-    centres[-1, 2] = math.log(5)
+    centres[-1] = units[-1].copy()
+    centres[-1][2] = math.log(5)
     query = knobs.copy()
-    low = units[:, 0].min()
+    low = min(row[0] for row in units)
     if knobs[0] < low:
-        query[0] = np.interp(knobs[0], [math.log(.08), low], [units[-1, 0], low])
-    distance = np.linalg.norm(centres - query, ord=1, axis=1)
-    weights = np.maximum(distance, 1.e-12) ** -2
-    weights /= weights.sum()
+        light = math.log(.08)
+        cotton = units[-1][0]
+        query[0] = cotton + (low - cotton) / (low - light) * max(0., knobs[0] - light)
+    distance = [math.fsum(abs(a - b) for a, b in zip(row, query)) for row in centres]
+    weights = [max(d, 1.e-12) ** -2 for d in distance]
+    total = math.fsum(weights)
+    weights = [w / total for w in weights]
     result = {}
     for key in FABRICS['cotton']:
-        values = np.array([FABRICS[k][key] for k in labels])
+        values = [FABRICS[k][key] for k in labels]
         if key in SLIDER:
             column = SLIDER[key]
-            result[key] = math.exp((np.log(values) - units[:, column]) @ weights + knobs[column])
+            values = [math.log(value) - row[column] for value, row in zip(values, units)]
+            result[key] = math.exp(math.fsum(v * w for v, w in zip(values, weights)) + knobs[column])
         else:
-            result[key] = float(values @ weights)
-    return labels[distance.argmin()], result
+            result[key] = math.fsum(v * w for v, w in zip(values, weights))
+    return labels[min(range(len(labels)), key=distance.__getitem__)], result
 
 
 def material_area(x, faces):

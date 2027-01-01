@@ -117,11 +117,11 @@ class Writer:
             if "bounds" not in row:
                 center, radius = self.liquid_box(obj)
                 row.update(zip(("x","y","z","sx","sy","sz"),map(float,(*center,*(2*radius)))))
-            schemas[f"liquid.{len(extra)}"] = columns(3,"P:f32x3:m v:f32x3:m/s liquid.weight:f32 liquid.area:f32:m2 liquid.age:f32:s liquid.phase:u32 liquid.id:u64")
+            schemas[f"liquid.{len(extra)}"] = columns(3,"P:f32x3:m v:f32x3:m/s liquid.weight:f32 liquid.area:f32:m2 liquid.gas_volume:f32:m3 liquid.age:f32:s liquid.phase:u32 liquid.id:u64")
             if row.get("transfer") == "APIC":
                 schemas[f"liquid.{len(extra)}"] += columns(2, "liquid.Cx:f32x3 liquid.Cy:f32x3 liquid.Cz:f32x3")
             extra.append(obj)
-        objects, ordered, self.entries, registry = self.allocate(scene, slots, bodies, joints, extra)
+        self.entries = {}
         self.first = first
         self.last = last - first
         self.render = scene.render
@@ -148,10 +148,19 @@ class Writer:
         streams = identity.streams(scene, records)
         self.manifest = dict(vsim=1, physika=2, up="+Z", units="SI", origin=[0, 0, 0], seed="0",
                              intent=[{k: v for k, v in r.items() if k != "bounds" or r["kind"] != "fire"} for r in records if r["kind"] != "force"],
-                             objects=registry, slots=ordered, streams=streams,
+                             objects=[], slots=[], streams=streams,
                              imports=[], dense=[], schemas=schemas, grids=grids, prototypes=[],
                              engine=dict(build="", kernels={}, slang=""))
-        programs = [r for r in records if r["kind"] == "force"]
+        self.extra = extra
+        self.programs = [r for r in records if r["kind"] == "force"]
+        if bodies is not None:
+            self.bind(scene, slots, bodies, joints)
+
+    def bind(self, scene, slots, bodies, joints):
+        """Allocate stable rows once the participating bodies and joints are known."""
+        objects, ordered, self.entries, registry = self.allocate(scene, slots, bodies, joints, self.extra)
+        self.manifest.update(objects=registry, slots=ordered)
+        programs = self.programs
         if programs:
             ids = {entry["key"]: entry["piece"] for entry in self.entries.values()}
             self.manifest["forces"] = [
@@ -235,11 +244,17 @@ class Writer:
     def link(self, obj):
         return int(self.entries[obj]["link"])
 
-    def body(self, obj, order, rb, mode, dynamic, xf, shape, mask, locks, material, parent, mesh=None):
-        key = shape if mesh is None else (shape, mesh)
+    def prototype(self, shape, mesh=None, fluid=None):
+        key = shape, mesh, fluid
         if key not in self.prototypes:
             self.prototypes[key] = len(self.prototypes)
-            self.manifest["prototypes"].append(dict(collision=shape, mesh=mesh, com=[0]*3, inertia=[0]*9))
+            prototype = dict(collision=shape, mesh=mesh, com=[0]*3, inertia=[0]*9)
+            if fluid is not None:
+                prototype["fluid"] = fluid
+            self.manifest["prototypes"].append(prototype)
+        return self.prototypes[key]
+
+    def body(self, obj, order, rb, mode, dynamic, xf, shape, mask, locks, material, parent, mesh=None, *, fluid=None):
         identifier = self.piece(obj)
         asleep = rb.use_start_deactivated
         flags = 1 | (2 if rb.kinematic else 0) | (4 if asleep else 0)
@@ -253,7 +268,7 @@ class Writer:
         PIECE.pack_into(self.pieces, identity.row(identifier) * PIECE.size,
                         identifier, xf[0], xf[1], xf[2], xf[3], xf[4], xf[5], xf[6],
                         0, 0, 0, 0, 0, 0, flags, material[0], xf[7], xf[8], xf[9],
-                        self.prototypes[key], preset, 0, 0, 0, 1, order, rb.type == 'ACTIVE', mode,
+                        self.prototype(shape, mesh, fluid), preset, 0, 0, 0, 1, order, rb.type == 'ACTIVE', mode,
                         rb.use_deactivation, asleep, rb.use_margin, mask, locks,
                         self.piece(parent) if parent else 0, dynamic,
                         material[1], material[2], material[3], material[4],

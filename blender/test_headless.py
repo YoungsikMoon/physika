@@ -405,8 +405,8 @@ def gpu_driver_checks(root):
 
     for detail, admitted, expected in ((driver, False, startup), (driver, True, driver),
                                        (budget, False, budget), (absent, False, absent)):
-        def fail_request(_, command, purpose, output):
-            assert (command, purpose) == ("export", "flows")
+        def fail_request(_, command, source, output, tick):
+            assert command == "liquid" and tick == "-" and source.is_dir()
             if admitted:
                 # Admission publishes the manifest before solving even the first frame.
                 output.mkdir()
@@ -1226,14 +1226,15 @@ def parallel_contours():
     bounds = np.array([[1., 1., 1.], [5., 5., 5.]])
 
     def fit(_):
-        return surface._polygons(grid, 25., 1., bounds, [])
+        return surface._polygons(grid, 25., 1., bounds, [], np.empty((0, 16)))
 
     reference = fit(0)
     assert len(reference[0]) and np.isfinite(reference[0]).all()
     # Hold the first cache miss inside the binding code until all four
     # workers have entered. A shared CDLL attribute would be reconfigured
     # while another worker can already be fitting its first frame.
-    native = surface._native
+    library = import_module(".physika_vsim", addon.__name__)
+    native = library._native
     ready = Barrier(4, timeout=10)
 
     def together():
@@ -1245,7 +1246,7 @@ def parallel_contours():
         sys.setswitchinterval(1e-6)
         with ThreadPoolExecutor(4) as workers:
             surface._kernels.cache_clear()
-            with patch.object(surface, "_native", together):
+            with patch.object(library, "_native", together):
                 bindings = list(workers.map(lambda _: surface._kernels(), range(4)))
             for name in bindings[0]:
                 assert len({id(group[name]) for group in bindings}) == 4, name

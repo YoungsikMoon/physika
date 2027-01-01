@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Stage BPHYSICS frames, then let Blender convert them to its embedded cache."""
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, ExitStack, suppress
 from os.path import normpath
 from pathlib import Path
 import re
@@ -12,6 +12,7 @@ import bpy
 import numpy as np
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 from mathutils import Matrix, Quaternion
+from .physika_vsim import retry_sharing
 from .export import action_bindings, action_curves, root_slot
 
 
@@ -55,6 +56,37 @@ def populate(directory, first, count, indices, poses, animated):
 PARENTS = "_physika_playback_parents"
 SYNC = "_physika_mesh_sync"
 SYNC_PATH = f'["{SYNC}"].constraints['
+COUPLED = "_physika_rigid_liquid_domain"
+WORLD = "_physika_liquid_world"
+ORIGINAL_END = "_physika_liquid_cache_end"
+
+
+@contextmanager
+def limit_range(scene, end):
+    point = scene.rigidbody_world.point_cache
+    original = point.frame_end
+    if end is None or end >= original:
+        yield
+        return
+    # Only a successfully installed bake owns the shorter range. During
+    # conversion Blender can notify handlers while the cache is unbaked.
+    point.frame_end = end
+    try:
+        yield
+    except BaseException:
+        point.frame_end = original
+        raise
+    scene[ORIGINAL_END] = original
+
+
+def disown(scene):
+    for key in (WORLD, COUPLED):
+        if key in scene:
+            del scene[key]
+    if ORIGINAL_END in scene:
+        if scene.rigidbody_world:
+            scene.rigidbody_world.point_cache.frame_end = scene[ORIGINAL_END]
+        del scene[ORIGINAL_END]
 
 
 def scene_action_targets(scene):
@@ -67,7 +99,7 @@ def scene_action_targets(scene):
                         yield getattr(prop, "id_data", None)
 
 
-def sync_meshes(scene):
+def sync_targets(scene):
     # Even a baked world rebuilds Bullet at start + 1. Blender orders
     # evaluated geometry before SIM, but REBUILD also reads mesh bounds.
     # A field's transform precedes REBUILD. Its Shrinkwrap targets give
@@ -88,6 +120,14 @@ def sync_meshes(scene):
             rigid = other.rigidbody_world and other.rigidbody_world.collection
             if other != scene and rigid and (group == rigid or group in rigid.children_recursive):
                 raise ValueError(f"{group.name}: use an effector collection outside other rigid worlds")
+    return targets
+
+
+def sync_meshes(scene):
+    targets = sync_targets(scene)
+    if not targets:
+        return
+    group = scene.rigidbody_world.effector_weights.collection
     helper = bpy.data.objects.new("Physika Mesh Sync", None)
     helper[SYNC] = "Physika Mesh Sync"
     scene[SYNC] = helper
@@ -176,7 +216,12 @@ def reparent(child, parent):
 def restore_parents(scene):
     if PARENTS not in scene:
         return
-    for entry in scene[PARENTS].values():
+    remove_parents(scene[PARENTS])
+    del scene[PARENTS]
+
+
+def remove_parents(parents):
+    for entry in parents.values():
         helper = entry["helper"]
         if helper:
             for child in helper.children:
@@ -185,7 +230,6 @@ def restore_parents(scene):
             bpy.data.objects.remove(helper, do_unlink=True)
             if action and not action.users:
                 bpy.data.actions.remove(action)
-    del scene[PARENTS]
 
 
 def key_transforms(helper, first, samples, offsets):
@@ -220,7 +264,8 @@ def playback_parents(scene, parents, objects, poses, first):
         helper.rotation_mode = 'QUATERNION'
         samples = np.empty((len(poses), 10), dtype=np.float32)
         previous = None
-        for i, matrix in enumerate(matrices):
+        for i in range(len(poses)):
+            matrix = matrices[i]
             if ancestor:
                 # Replace only the simulated ancestor's rigid frame. Keep
                 # inherited scale and animated intermediate parent offsets.
@@ -245,26 +290,74 @@ def roots(scene):
     return [o for o in scene.rigidbody_world.collection.all_objects if root_slot(o)]
 
 
+def authored(scene, slots):
+    from .impact import CACHE
+    generated = {row["object"] for row in scene.get(CACHE, {}).values() if not row["root"]}
+    generated.add(scene.get(SYNC))
+    return [o for o in slots if o not in generated]
+
+
+def release(scene):
+    # Only at publication. Keep all authored and installed objects in
+    # place while exporting, solving, and checking the incoming tracks.
+    point = scene.rigidbody_world and scene.rigidbody_world.point_cache
+    if point and point.is_baked:
+        with bpy.context.temp_override(point_cache=point):
+            if 'FINISHED' not in bpy.ops.ptcache.free_bake():
+                raise RuntimeError("Could not replace the rigid cache")
+    disown(scene)
+    clear_sync(scene)
+    restore_parents(scene)
+
+
 @contextmanager
-def install(scene, objects, poses, animated, first, parents=None, ordered=None):
+def install(scene, objects, poses, animated, first, parents=None, ordered=None, *, domain=None, end=None, reader=None):
+    from . import impact
+    point = scene.rigidbody_world.point_cache
+    last = first + len(poses) - 1
     try:
-        if parents:
-            playback_parents(scene, parents, objects, poses, first)
-        sync_meshes(scene)
-        if SYNC in scene or parents or ordered is None:
-            ordered = roots(scene)
-        install_frames(scene, objects, poses, animated, first, ordered)
+        expected = scene.get(ORIGINAL_END, point.frame_end) if end is not None else last
+        check_settings(point, first, expected, domain)
+        if last > expected or (end is not None and last != end):
+            raise ValueError("Unexpected rigid frame range")
+    except ValueError as exc:
+        raise RuntimeError(f"Unexpected rigid body cache settings. {exc}") from exc
+    # Blender reserves a slot even for an Empty or an impact fragment.
+    # Reserve those rows in collection order before creating either.
+    world = scene.rigidbody_world
+    group = world.collection
+    additions = dict.fromkeys((group, *group.children_recursive), 0)
+    links = impact.placements(scene, reader, additions)
+    fields = world.effector_weights.collection
+    if sync_targets(scene) and fields in additions:
+        additions[fields] += 1
+    ordered = authored(scene, ordered if ordered is not None else roots(scene))
+    if any(additions.values()):
+        from .export import bake_sizes, check_disk, check_memory
+        remaining, ordered = set(ordered), []
+        for collection, extra in additions.items():
+            for obj in collection.objects:
+                if obj in remaining:
+                    ordered.append(obj)
+                    remaining.remove(obj)
+            ordered.extend([None] * extra)
+        _, disk, ram = bake_sizes(len(poses), len(ordered), len(objects))
+        check_disk(Path(bpy.data.filepath), 0, disk)
+        check_memory(ram)
+    with ExitStack() as playback:
+        with ExitStack() as switch, frame_files(scene, objects, poses, animated, first, ordered):
+            if point.is_baked:
+                release(scene)
+                impact.clear(scene)
+            playback.enter_context(impact.install(scene, reader, first, links))
+            playback.push(lambda kind, *_: release(scene) if kind else None)
+            if parents:
+                playback_parents(scene, parents, objects, poses, first)
+            sync_meshes(scene)
+            switch.enter_context(limit_range(scene, end))
+        if domain is not None:
+            scene[COUPLED] = domain
         yield
-    except BaseException:
-        point = scene.rigidbody_world.point_cache
-        if point.is_baked:
-            with bpy.context.temp_override(point_cache=point):
-                if 'FINISHED' not in bpy.ops.ptcache.free_bake():
-                    raise RuntimeError("Could not roll back rigid bake")
-        clear_sync(scene)
-        if parents:
-            restore_parents(scene)
-        raise
 
 
 def frame_count(point):
@@ -274,13 +367,27 @@ def frame_count(point):
     return int(match[0].replace(",", "")) if match else None
 
 
-def install_frames(scene, objects, poses, animated, first, ordered):
-    world = scene.rigidbody_world
-    point = world.point_cache
+def check_settings(point, first, last, domain=None):
+    scene = point.id_data
+    owned = scene.get(COUPLED) == domain if domain is not None else WORLD in scene
+    if (point.is_baked and not owned) or point.is_baking:
+        raise ValueError("Free the rigid cache before baking")
+    if point.use_external:
+        raise ValueError("Disable External in Rigid Body World > Cache")
+    if point.use_disk_cache:
+        raise ValueError("Disable Disk Cache in Rigid Body World > Cache")
+    if point.frame_step != 1:
+        raise ValueError("Set the rigid body cache frame step to 1")
+    if owned:
+        sync_targets(scene)
+    if (point.frame_start, scene.get(ORIGINAL_END, point.frame_end) if owned else point.frame_end) != (first, last):
+        raise ValueError(f"Set the rigid cache range to frames {first} through {last}")
+
+
+@contextmanager
+def frame_files(scene, objects, poses, animated, first, ordered):
+    point = scene.rigidbody_world.point_cache
     last = first + len(poses) - 1
-    if (point.is_baked or point.is_baking or point.use_disk_cache or point.use_external
-            or (point.frame_start, point.frame_end, point.frame_step) != (first, last, 1)):
-        raise RuntimeError("Unexpected rigid body cache settings")
     slots = {obj: i for i, obj in enumerate(ordered)}
     indices = np.array([slots[obj] for obj in objects], dtype=np.intp)
     tracks = [(slots[obj], track) for obj, track in animated.items()]
@@ -301,7 +408,9 @@ def install_frames(scene, objects, poses, animated, first, ordered):
     old_name, old_index = point.name, point.index
     try:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            populate(Path(tmp), first, len(slots), indices, poses, tracks)
+            populate(Path(tmp), first, len(ordered), indices, poses, tracks)
+            # Don't release a complete bake until every replacement file exists.
+            yield
             # Scene caches have no object owner. Never let Blender derive a
             # name, allocate an object index, or delete a nonzero index.
             point.name = name
@@ -314,11 +423,11 @@ def install_frames(scene, objects, poses, animated, first, ordered):
             # Enabling may have exported previous unbaked preview frames.
             try:
                 for frame, path in enumerate(paths, first):
-                    (Path(tmp) / str(frame)).replace(path)
+                    retry_sharing((Path(tmp) / str(frame)).replace, path)
             except OSError:
                 # Never import a partially published sequence on rollback.
                 for path in paths:
-                    path.unlink(missing_ok=True)
+                    retry_sharing(path.unlink, missing_ok=True)
                 raise
             point.use_disk_cache = False
             if point.use_disk_cache or any(path.exists() for path in paths):
@@ -329,7 +438,7 @@ def install_frames(scene, objects, poses, animated, first, ordered):
         point.index = old_index
         point.name = old_name
         for path in paths:
-            path.unlink(missing_ok=True)
+            retry_sharing(path.unlink, missing_ok=True)
         if created:
             with suppress(OSError):
                 folder.rmdir()

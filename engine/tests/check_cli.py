@@ -165,12 +165,54 @@ def check(root):
         reference = motion
         run(source, output, code=1)
         assert inspect(output) == take
+    if sys.platform == "linux":
+        # A short write while copying the first pack must release the path.
+        import resource
+        def limit_output():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+
+        short = root / "short-copy"
+        result = subprocess.run([engine, source, short, "--threads", "1"],
+                                preexec_fn=limit_output, capture_output=True, timeout=30)
+        assert result.returncode == 1 and not short.exists(), result
+
     saved = root / "saved"
     run(source, saved, "--threads", "1", "--checkpoint-every", "1")
+    fire = root / "fire"
+    run(source.with_name("fire.vsim"), fire, "--checkpoint-every", "2")
+    frame = fire / "vdb/fire.0/000000.vdb"
+    original = frame.read_bytes()
+    frame.write_bytes(original[:64])
+    run(fire, root / "damaged-volume", "--resume", "2", code=1)
+    assert not (root / "damaged-volume").exists()
+    frame.write_bytes(original)
+    run(fire, root / "continued-volume", "--resume", "2")
+    assert (root / "continued-volume/vdb/fire.0/000000.vdb").read_bytes() == original
+
     resumed = root / "continued"
+    run(saved, resumed, "--resume", "17", code=1)
+    assert not resumed.exists()
+    checkpoint = saved / "packs/checkpoint-000001.pack"
+    original = checkpoint.read_bytes()
+    checkpoint.write_bytes(original[:16])
+    run(saved, resumed, "--resume", "1", code=1)
+    assert not resumed.exists()
+    checkpoint.write_bytes(original)
     assert run(saved, resumed, "--resume", "1", "--threads", "4").startswith("PROGRESS 3 3")
     assert inspect(resumed)["complete"] and poses(resumed) == reference
     assert (saved / "ticks/000002.json").read_bytes() == (resumed / "ticks/000002.json").read_bytes()
+    # The checkpoint and tick indexes are intact. A byte in an earlier
+    # published position block changed without changing the pack length.
+    index = json.loads((saved / "ticks/000001.json").read_bytes())
+    ref, = index["tables"]["pieces"]["columns"]["P"]
+    pack = saved / "packs" / (ref["pack"] + ".pack")
+    original = pack.read_bytes()
+    changed = bytearray(original)
+    changed[ref["offset"]] ^= 1
+    pack.write_bytes(changed)
+    run(saved, root / "damaged-motion", "--resume", "2", code=1)
+    pack.write_bytes(original)
     manifest = saved / "manifest.json"
     doc = json.loads(manifest.read_bytes())
     doc["clock"]["spans"][0]["ticks"] = 4

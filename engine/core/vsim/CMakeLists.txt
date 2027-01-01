@@ -5,6 +5,9 @@ target_link_libraries(core PRIVATE vsim_json)
 set_target_properties(core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(physika_vsim_native SHARED python.cpp ../../solvers/deformable/delaunay.cpp ../../solvers/liquid/surface.cpp)
+target_sources(physika_vsim_native PRIVATE ../../export/vdb.cpp ../../third_party/lz4.c)
+target_sources(physika_vsim_native PRIVATE ../../solvers/liquid/wetness.cpp)
+target_include_directories(physika_vsim_native PRIVATE ../../third_party)
 target_link_libraries(physika_vsim_native PRIVATE core vsim_json)
 set_target_properties(physika_vsim_native PROPERTIES PREFIX "" SUFFIX ".bin"
   LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

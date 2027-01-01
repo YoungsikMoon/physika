@@ -1109,7 +1109,8 @@ std::string solve(Model &model, Source &source, const std::filesystem::path &raw
     f.service = colliders(f.assets, solids, {.025f, local, 0, 0, samples}, limits);
     charge(estimate(device, f.service->plan(), 0));
     auto uploads = f.service->uploads(0);
-    stageBytes = std::max({stageBytes, uploads.bake, uploads.prepare, uploads.points});
+    demand.host += uploads.host;
+    stageBytes = std::max(stageBytes, uploads.largest);
     reserve(12, Memory::readback); // required
     reserve(4, Memory::readback);  // subdivisions
     for (auto &[hash, bytes] : f.assets.all())

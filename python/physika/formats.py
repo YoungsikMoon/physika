@@ -26,7 +26,7 @@ def chip_rotations(angles):
 
 def usd(take, path):
     try:
-        from pxr import Gf, Tf, Usd, UsdGeom, Vt
+        from pxr import Gf, Sdf, Tf, Usd, UsdGeom, Vt
     except ModuleNotFoundError as exc:
         if exc.name != "pxr":
             raise
@@ -41,9 +41,21 @@ def usd(take, path):
     stage.SetFramesPerSecond(take.fps)
     stage.SetTimeCodesPerSecond(take.fps)
     stage.SetStartTimeCode(1)
+    # A crate can flush samples as we go. An ASCII layer retains all
+    # of them, so keep its animation in one adjacent crate instead.
+    layer = stage.GetRootLayer()
+    companion = None
+    if take.liquids and Path(path).suffix == ".usda":
+        companion = Path(str(path) + ".usdc")
+        layer = Sdf.Layer.CreateNew(str(companion))
+        layer.timeCodesPerSecond = take.fps
+        stage.GetRootLayer().subLayerPaths = ["./" + companion.name]
+        stage.SetEditTarget(layer)
     active = {}
     instancer = None
     for k, births, poses, chips in take.frames():
+        if k and take.liquids:
+            layer.Save()
         frame = k + 1
         for i, (name, points, faces) in enumerate(take.surfaces(k)):
             mesh = UsdGeom.Mesh.Define(stage, f"/World/Surfaces/Surface_{i}_{Tf.MakeValidIdentifier(name)}")
@@ -52,12 +64,15 @@ def usd(take, path):
             mesh.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(points), frame)
             mesh.CreateFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(faces.astype(np.int32).ravel()), frame)
             mesh.CreateFaceVertexCountsAttr().Set([3] * len(faces), frame)
-        for i, (name, phase, xyz, velocity, radii, ids) in enumerate(take.liquid_points(k)):
+        for i, (name, phase, xyz, velocity, radii, ids, counts) in enumerate(take.liquid_points(k)):
             points = UsdGeom.Points.Define(stage, f"/World/Particles/{phase}_{i}_{Tf.MakeValidIdentifier(name)}")
             points.CreatePointsAttr().Set(Vt.Vec3fArray.FromNumpy(xyz), frame)
             points.CreateVelocitiesAttr().Set(Vt.Vec3fArray.FromNumpy(velocity), frame)
             points.CreateIdsAttr().Set(Vt.Int64Array.FromNumpy(ids.view("<i8")), frame)
             points.CreateWidthsAttr().Set(Vt.FloatArray.FromNumpy((2*radii).astype("f")), frame)
+            if phase == "spray":
+                count = UsdGeom.PrimvarsAPI(points).CreatePrimvar("count", Sdf.ValueTypeNames.IntArray, "vertex")
+                count.Set(Vt.IntArray.FromNumpy(counts), frame)
         for i in active.keys() - poses.keys():
             active.pop(i)[0].CreateVisibilityAttr().Set("invisible", frame)
         for i, (name, points, faces) in births.items():
@@ -96,8 +111,10 @@ def usd(take, path):
         instancer.CreatePositionsAttr().Set(Vt.Vec3fArray.FromNumpy(np.asarray(positions)), frame)
         instancer.CreateScalesAttr().Set(Vt.Vec3fArray.FromNumpy(np.asarray(scales)), frame)
         instancer.CreateOrientationsAttr().Set(Vt.QuathArray.FromNumpy(quats.astype(np.float16)), frame)
+    stage.SetEditTarget(stage.GetRootLayer())
     stage.SetEndTimeCode(frame)
-    stage.GetRootLayer().Save()
+    stage.Save()
+    return companion
 
 
 def alembic(take, path):
@@ -106,23 +123,32 @@ def alembic(take, path):
     with tempfile.TemporaryFile() as data:
         data.write(struct.pack("<d", take.fps))
         for k, births, poses, chips in take.frames():
-            surfaces = list(take.surfaces(k))
-            layers = list(take.liquid_points(k))
-            data.write(struct.pack("<5I", len(births), len(poses), len(chips), len(surfaces), len(layers)))
-            for name, phase, xyz, velocity, radii, ids in layers:
+            # Fill the two layer counts after streaming the frame.
+            data.write(struct.pack("<3I", len(births), len(poses), len(chips)))
+            header = data.tell()
+            data.write(bytes(8))
+            layers = surfaces = 0
+            for name, phase, xyz, velocity, radii, ids, counts in take.liquid_points(k):
+                layers += 1
                 label = "".join(c if c.isascii() and c.isalnum() else "_" for c in phase+"_"+name).encode()
-                data.write(struct.pack("<II", len(label), len(ids)))
+                data.write(struct.pack("<II?", len(label), len(ids), phase == "spray"))
                 data.write(label)
-                data.write(ids.astype("<u8", copy=False).tobytes())
-                data.write(xyz.astype("<f4", copy=False).tobytes())
-                data.write(velocity.astype("<f4", copy=False).tobytes())
-                data.write((2*radii).astype("<f4").tobytes())
-            for name, points, faces in surfaces:
+                data.write(np.ascontiguousarray(ids, "<u8"))
+                data.write(np.ascontiguousarray(xyz, "<f4"))
+                data.write(np.ascontiguousarray(velocity, "<f4"))
+                data.write(np.asarray(2*radii, "<f4"))
+                if phase == "spray":
+                    data.write(np.ascontiguousarray(counts, "<i4"))
+            for name, points, faces in take.surfaces(k):
+                surfaces += 1
                 label = "".join(c if c.isascii() and c.isalnum() else "_" for c in name).encode()
                 data.write(struct.pack("<III", len(label), len(points), len(faces)))
                 data.write(label)
                 data.write(points.astype("<f4", copy=False).tobytes())
                 data.write(faces[:, ::-1].astype("<i4").tobytes())
+            data.seek(header)
+            data.write(struct.pack("<II", surfaces, layers))
+            data.seek(0, os.SEEK_END)
             for i, (name, points, faces) in births.items():
                 label = "".join(c if c.isascii() and c.isalnum() else "_" for c in name).encode()
                 data.write(struct.pack("<QIII", i, len(label), len(points), len(faces)))

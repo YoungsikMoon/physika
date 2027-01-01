@@ -9,6 +9,7 @@
 #include <fstream>
 #include <future>
 #include <tuple>
+#include <type_traits>
 
 namespace physika::vdb {
 namespace {
@@ -59,9 +60,9 @@ struct Tile {
 struct Leaf {
   std::array<uint64_t, 8> mask{};
 };
-template <unsigned lanes>
+template <unsigned lanes, class Value = uint16_t>
 void encode(Bytes &block, Leaf &leaf, const Field &f, size_t row) {
-  uint16_t values[1536];
+  Value values[512 * lanes];
   unsigned n = 0;
   const auto background = half(f.background());
   const bool flame = f.name == "flame";
@@ -75,9 +76,16 @@ void encode(Bytes &block, Leaf &leaf, const Field &f, size_t row) {
       auto x = src[j * lanes + c];
       if (flame && std::isfinite(x))
         x = std::clamp(x, 0.f, 1.f);
-      auto h = half(x);
-      values[n++] = h;
-      active |= background ? h != background : (h & 32767) != 0;
+      if constexpr (std::is_same_v<Value, float>) {
+        if (!std::isfinite(x))
+          throw std::runtime_error("Nonfinite VDB value");
+        values[n++] = x;
+        active |= x != f.background();
+      } else {
+        auto h = half(x);
+        values[n++] = h;
+        active |= background ? h != background : (h & 32767) != 0;
+      }
     }
     if (active)
       leaf.mask[i >> 6] |= uint64_t(1) << (i & 63);
@@ -86,17 +94,22 @@ void encode(Bytes &block, Leaf &leaf, const Field &f, size_t row) {
   }
   block.put(leaf.mask);
   block.put(uint8_t(0)); // inactive = background
-  unsigned bytes = 2 * n;
+  unsigned bytes = sizeof(Value) * n;
   if (!bytes)
     return;
+  if constexpr (std::is_same_v<Value, float>) {
+    auto raw = reinterpret_cast<const char *>(values);
+    block.insert(block.end(), raw, raw + bytes);
+    return;
+  }
   // Blosc v1, one unsplit LZ4 block, no shuffle. As in VDB, use
   // a negative size and raw values when the block would grow.
-  char buf[3072];
+  char buf[sizeof(values)];
   auto raw = reinterpret_cast<const char *>(values);
   int size = bytes > 24 ? LZ4_compress_default(raw, buf, bytes, bytes - 24) : 0;
   if (size) {
     block.put(int64_t(size + 24));
-    block.put(std::array<uint8_t, 4>{2, 1, 0x30, 2});
+    block.put(std::array<uint8_t, 4>{2, 1, 0x30, sizeof(Value)});
     block.put(bytes);
     block.put(bytes);
     block.put(uint32_t(size + 24));
@@ -158,10 +171,15 @@ struct Tree {
   }
 
   void grid(std::ofstream &out, const Field &f, double h, unsigned threads,
-            uint64_t limit) {
+            uint64_t limit, const std::array<double,3> &translation) {
     if ((f.lanes != 1 && f.lanes != 3) ||
         f.values.size() != tiles.size() * 512 * f.lanes)
       throw std::runtime_error("Invalid VDB dimensions");
+    // A small wet slot can concentrate a parcel onto one grid node.
+    // Clamping extinction to the largest binary16 value loses area.
+    const bool full = f.componentBytes == sizeof(float) ||
+        (f.lanes == 1 && f.name == "density" &&
+         std::any_of(f.values.begin(), f.values.end(), [](float v) { return std::abs(v) > 65504.f; }));
     leaves.clear();
     leaves.resize(tiles.size());
     constexpr size_t chunk = 32;
@@ -174,7 +192,8 @@ struct Tree {
           break;
         auto &block = blocks[index];
         block.reserve(chunk * (73 + 1024 * f.lanes));
-        auto append = f.lanes == 1 ? encode<1> : encode<3>;
+        auto append = full ? (f.lanes == 1 ? encode<1, float> : encode<3, float>)
+                           : (f.lanes == 1 ? encode<1> : encode<3>);
         for (size_t i = index * chunk;
              i < std::min((index + 1) * chunk, tiles.size()); ++i)
           append(block, leaves[i], f, tiles[i].row);
@@ -189,22 +208,29 @@ struct Tree {
 
     Bytes b;
     b.str(f.name);
-    b.str(f.lanes == 1 ? "Tree_float_5_4_3_HalfFloat"
-                       : "Tree_vec3s_5_4_3_HalfFloat");
+    b.str(f.lanes == 1 ? (full ? "Tree_float_5_4_3" : "Tree_float_5_4_3_HalfFloat")
+                       : (full ? "Tree_vec3s_5_4_3" : "Tree_vec3s_5_4_3_HalfFloat"));
     b.str("");
     auto pos = b.size();
     b.resize(pos + 24);
     int64_t base = out.tellp();
     int64_t offsets[3]{base + int64_t(b.size())};
-    b.put(6u); // BLOSC + ACTIVE_MASK
+    b.put(full ? 2u : 6u); // ACTIVE_MASK, plus BLOSC for binary16
     b.put(3u);
     b.meta("name", f.name);
     b.meta("class", f.lanes == 1 ? "fog volume" : "unknown");
     b.str("is_saved_as_half_float");
     b.str("bool");
     b.put(1u);
-    b.put(uint8_t(1));
-    b.str("UniformScaleMap");
+    b.put(uint8_t(!full));
+    // OpenVDB stores the world translation before the five scale
+    // vectors. Preserve the original map and archive for zero shift.
+    if (translation == std::array<double,3>{}) {
+      b.str("UniformScaleMap");
+    } else {
+      b.str("UniformScaleTranslateMap");
+      b.put(translation);
+    }
     for (double scale : {h, h, 1 / h, 1 / (h * h), .5 / h})
       b.put(std::array<double, 3>{scale, scale, scale});
     b.put(1u);
@@ -260,7 +286,8 @@ void Domain::map(std::vector<Field> &fields) const {
 
 void write(const std::filesystem::path &path, double pitch,
            const std::vector<Key> &keys, const std::vector<Field> &fields,
-           unsigned threads, std::string digest, uint64_t limit) {
+           unsigned threads, std::string digest, uint64_t limit,
+           std::array<double,3> translation) {
   Tree tree(keys);
   std::ofstream out;
   out.exceptions(std::ios::badbit | std::ios::failbit);
@@ -284,7 +311,7 @@ void write(const std::filesystem::path &path, double pitch,
     throw BudgetExceeded{};
   out.write(b.data(), b.size());
   for (auto &f : fields)
-    tree.grid(out, f, pitch, threads, limit);
+    tree.grid(out, f, pitch, threads, limit, translation);
   out.close();
 }
 } // namespace physika::vdb

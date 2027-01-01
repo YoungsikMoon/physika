@@ -9,10 +9,11 @@ import subprocess
 import sys
 import tempfile
 
+import particle_flight
 from refusal import refused
 
 
-def run(path, *, p=(0, 0, 1), positions=(), velocities=(), v=(0, 0, 0), g=0, drag=0, damping=0, wall=None, wind=None,
+def run(path, *, p=(0, 0, 1), positions=(), velocities=(), v=(0, 0, 0), g=0, mass=1, drag=0, damping=0, wall=None, wind=None,
         brownian=0, steps=1, radius=.01, refusal=None, floor=0, frames=2, mode=1, targets=(), count=1, birth=1, neighbors=(), rule=2, ceiling=None, target=(100, 0, 1), distance=0, velocity=(0, 0, 0), motion=(), mesh=(), dt=.04):
     if positions:
         count = len(positions)
@@ -20,7 +21,7 @@ def run(path, *, p=(0, 0, 1), positions=(), velocities=(), v=(0, 0, 0), g=0, dra
         count = len(neighbors)+1
     with (path/"input").open("wb") as f:
         f.write(struct.pack("<9I8f", 0x50303439, count, frames, steps, 42, mode, 1, 0, 1,
-                            dt, 1, drag, damping, brownian, 10, 5, 5))
+                            dt, mass, drag, damping, brownian, 10, 5, 5))
         life = 10 if targets else 50
         for index, values in enumerate((p, v, (radius,), (birth, birth+life, life))):
             if (index == 0 and positions) or (index == 1 and velocities):
@@ -48,7 +49,7 @@ def run(path, *, p=(0, 0, 1), positions=(), velocities=(), v=(0, 0, 0), g=0, dra
                 f.write(struct.pack("<I6f", 1, x, 0, 0, vx, 0, 0))
             if mode in (0, 3):
                 continue
-            f.write(struct.pack("<3f", 0, 0, g))
+            f.write(struct.pack("<3f", *(g if isinstance(g, tuple) else (0, 0, g))))
             if brownian or mode == 2:
                 f.write(struct.pack("<I", 42+frame))
             f.write(struct.pack("<I", len(mesh)+(wall is not None)+(ceiling is not None)))
@@ -113,6 +114,8 @@ with tempfile.TemporaryDirectory() as root:
     row = run(folder, p=(0, 0, .03), v=(2, 0, 0), damping=.1, wall=(1, 0, 0, 0))[0]
     assert 0 < row[3] < 2
     close(row[5], 1)
+    particle_flight.impacts(run, folder)
+    particle_flight.shots(run, folder, 0)
     # Quadratic drag: 1/v grows evenly, and the way is the logarithm of that. A large
     # single step distinguishes midpoint from Euler. The coefficient goes with the
     # setting and with the cross section.
@@ -240,8 +243,88 @@ with tempfile.TemporaryDirectory() as root:
         row = run(folder, p=(0, 0, z), v=(0, 0, boost+speed), radius=0,
                   mesh=plates, steps=steps, dt=1/32)[0]
         assert math.dist(row, (0, 0, boost/32-z, 0, 0, boost-speed)) < 1e-5, row
-    # Non-binary substeps. The first shot just reaches the last
-    # rebound, the second retains a small but representable gap.
+    # Contact 2^-25 s after birth rounds back to the birth time on
+    # the absolute clock. A frictionless floor must preserve x travel.
+    row = run(folder, p=(-.5, 0, -.5+2**-25), v=(1, 0, -1), radius=0, birth=1.5,
+              wall=(0, 1, 0, 0), floor=-.5, steps=2, dt=1)[0]
+    assert row[0] == 0 and row[5] == 1, row
+    # A particle sticks to a rising floor just before the end of the
+    # step. Both finish at z=0, below the ceiling.
+    row = run(folder, p=(0, 0, -7*2**-15), v=(0, 0, 0), radius=0, birth=1.5,
+              wall=(1024, 0, 0, 0), floor=-1024, ceiling=2**-16, steps=2, dt=1)[0]
+    assert row[2] == 0 and row[5] == 1024, row
+    # An elastic impact from below at twice the plate speed leaves
+    # the point stopped. Further wall travel must not move it.
+    row = run(folder, p=(0, 0, -2**-13), v=(0, 0, 8192), radius=0,
+              wall=(4096, 1, 0, 0), dt=1)[0]
+    assert row[2] == 2**-13 and row[5] == 0, row
+    # The floor kills tangential speed after 1/8 s. The high part
+    # of x is identical in all three shots, but only the first sphere
+    # has travelled 2^-25 into the rim's path.
+    rim = (1, -1, .5, 1, 1, .5, 0, 0, .5, *([0]*9), 1, 0, 0)
+    for vx in (-2**-22, 0, 2**-22):
+        row = run(folder, p=(1.125, 0, .25), v=(vx, 0, -1), radius=.125,
+                  wall=(0, 1, 1, 0), mesh=[rim], dt=.625)[0]
+        assert row[3] > 0 if vx < 0 else row[3] == 0, row
+    # A resting grain is smaller than the plate's rounding error.
+    # A fractional speed or height puts the plate between floats.
+    grain = 2**-16
+    for lift, base in ((6144 + 3*2**-11, 0), (6144, 2**-14)):
+        row = run(folder, p=(0, 0, base+grain), v=(0, 0, lift), radius=grain,
+                  g=-16, wall=(lift, 0, 0, 0), floor=base, steps=4, dt=1)[0]
+        assert lift+base <= row[2] <= lift+2**-11 and row[5] == lift, row
+    # On a slope the larger normal component may have far too
+    # fine a position spacing to put the centre back above the plate.
+    base = 2**-14
+    slope = (-3, -5, 4+base, 3, -5, -4+base, 0, 5, base, *((0, 0, 6144)*3), 0, 0, 0)
+    row = run(folder, p=(0, 0, base+grain/.6), v=(0, 0, 6144), radius=grain,
+              g=(-12, 0, -9), mesh=[slope], steps=4, dt=1)[0]
+    assert math.dist(row, (0, 0, 6144, 0, 0, 6144)) < .001, row
+    # With a large x, rounding up in x instead of z would jump .125.
+    # Upward travel needs one z increment. Horizontal travel needs
+    # 1.75 increments, which already rounds to the first clear value.
+    x = 2**20
+    for drift, steps in (((0, 0, 2**-25), 1), ((21*2**-27, 0, 0), 2)):
+        slope = (x, 1, 1, x-3, -1, 5, x+3, -1, -3, *(drift*3), 0, 0, 0)
+        row = run(folder, p=(x, 0, 1), v=drift, radius=2**-30, g=(-4, 0, -3),
+                  mesh=[slope], dt=1)[0]
+        assert row[0] == x and row[2] == 1+steps*2**-23, row
+    # A tiny lateral drift rounds out of the required correction
+    # but survives in the next sweep. A rounded dot product alone
+    # would put the grain on the underside for the second step.
+    drift = (9*2**-49, 0, 4*2**-23)
+    slope = (1, 1, x, 4, -1, x-4, -2, -1, x+4, *(drift*3), 0, 0, 0)
+    row = run(folder, p=(1, 0, x), v=drift, radius=2**-30, g=(-4, 0, -3),
+              mesh=[slope], steps=2, dt=2)[0]
+    assert math.dist(row, (1, 0, x, *drift)) < 2**-18, row
+    # After the rebound at t=3/8 the exact endpoint at t=1/2
+    # rounds below the floor. Do not bounce off its underside.
+    row = run(folder, p=(0, 0, 1+3*2**-23), v=(0, 0, -15*2**-24), radius=0,
+              wall=(2**-24, .125, 0, 0), floor=1, steps=2, dt=1)[0]
+    assert row[5] == 3*2**-24, row
+    # With sideways travel the point leaves that triangle. A
+    # descending ceiling beyond the edge must catch the rebound.
+    u = 2**-24
+    floor = (0, -1, 1, 0, 1, 1, -2, 0, 1, *((0, 0, u)*3), .125, 0, 0)
+    z = 1+2*u
+    ceiling = (0, -1, z, 0, 1, z, 2, 0, z, *((0, 0, -u)*3), 1, 0, 0)
+    row = run(folder, p=(-7/16, 0, 1+6*u), v=(1, 0, -15*u), radius=0,
+              mesh=[floor, ceiling], steps=2, dt=1)[0]
+    assert row[5] == -5*u, row
+    # A coplanar continuation still supports the departing point
+    # after it crosses the shared edge.
+    extension = (0, -1, 1, 0, 1, 1, 2, 0, 1, *((0, 0, u)*3), .125, 0, 0)
+    row = run(folder, p=(-7/16, 0, 1+6*u), v=(1, 0, -15*u), radius=0,
+              mesh=[floor, extension], steps=2, dt=1)[0]
+    assert row[5] == 3*u, row
+    # The plate ends at 127.875. Adding .125 to the stored point
+    # first can round away the one-float clearance at the endpoint.
+    for gap, expected in ((2**-17, 4095.75), (0, 4096.25)):
+        row = run(folder, p=(0, 0, -.1171875+gap), v=(0, 0, 4095.75), radius=0,
+                  wall=(4096, 1, 0, 0), floor=-.125, dt=1/32)[0]
+        assert row[5] == expected, (gap, row)
+    # Non-binary substeps. The first shot rebounds five times and
+    # stops 10 micrometres short of the sixth. The second misses too.
     for z, boost, speed, steps, dt, expected in (
         (-.02347804605960846, 4096, 4140.7509765625, 3, 1/32, 4051.2490234375),
         (-.002462751930579543, 1024, 1020.93701171875, 31, .04, 1020.93701171875),

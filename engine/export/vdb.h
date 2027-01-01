@@ -14,6 +14,7 @@ struct Field {
   unsigned lanes;
   std::vector<float> values; // x fastest, interleaved components
   float ambient = 293.f;
+  unsigned componentBytes = sizeof(uint16_t);
   float background() const { return name == "temperature" ? ambient : 0.f; }
 };
 struct Domain {
@@ -23,5 +24,6 @@ struct Domain {
 struct BudgetExceeded {};
 void write(const std::filesystem::path &, double pitch,
            const std::vector<Key> &, const std::vector<Field> &,
-           unsigned threads, std::string digest, uint64_t limit = UINT64_MAX);
+           unsigned threads, std::string digest, uint64_t limit = UINT64_MAX,
+           std::array<double,3> translation = {});
 } // namespace physika::vdb

@@ -7,7 +7,7 @@
 
 namespace physika::gpu {
 // Recycle scratch across synchronous intervals, never within a command
-// stream. Only the allocation survives, including for pressure scratch.
+// stream. Only returned slices are available for a new request.
 class FrameStorage final : public gpu::Device {
   using Key=std::tuple<uint64_t,gpu::Memory,uint32_t>;
   struct Slot {
@@ -33,10 +33,19 @@ class FrameStorage final : public gpu::Device {
  public:
   explicit FrameStorage(gpu::Device &d, uint64_t bytes = UINT64_MAX) : device(d), limit(bytes) {}
   void begin_frame() {
-    idle.clear();
-    idle.swap(active);
+    // A contact sweep between projections uses only a few pages.
+    // Keep the rest until another allocation needs their space.
+    // The bounded session pool retires unused pages between jobs.
+    if (limit != UINT64_MAX) idle.clear();
+    // A live slice (e.g. static liquid coverage) keeps its contents
+    // and still counts against the budget until the owner releases it.
+    for(auto it=active.begin();it!=active.end();) {
+      if(!it->second.returned) { ++it; continue; }
+      auto c=it->second.cost;
+      retained-=std::max(c.host,c.device);
+      idle.insert(active.extract(it++));
+    }
     released={};
-    retained = 0;
     dirty = false;
   }
   std::unique_ptr<gpu::Buffer> allocate(gpu::Allocation a) override {
@@ -61,28 +70,37 @@ class FrameStorage final : public gpu::Device {
       idle.clear();
       return device.allocate(a);
     }
-    retained += bytes;
-    if (found!=idle.end()) {
-      auto slot=active.insert(idle.extract(found));
-      slot->second.returned = false;
-      return std::make_unique<Slice>(slot->second, dirty);
-    }
+    // Only a live owner can return a slot. Leave no orphan or budget
+    // charge if the backend or the slice allocation fails.
+    auto claim=[&](Pool::iterator slot) {
+      try {
+        auto owner=std::make_unique<Slice>(slot->second,dirty);
+        slot->second.returned=false;
+        retained+=bytes;
+        return owner;
+      } catch(...) {
+        active.erase(slot);
+        throw;
+      }
+    };
+    if(found!=idle.end()) return claim(active.insert(idle.extract(found)));
 
-    // A changed layout must not retain the old pressure grid next to
-    // the new one. Fund growth from retired pages first, largest first.
-    auto it=idle.end();
-    while (it!=idle.begin() && (released.host<need.host || released.device<need.device)) {
-      auto available=(--it)->second.cost;
-      if ((released.host>=need.host || !available.host) &&
-          (released.device>=need.device || !available.device)) continue;
-      released.host+=available.host;
-      released.device+=available.device;
-      it=idle.erase(it);
+    // Fund replacements from retired pages before growing. Start
+    // with the smallest fit so a counter needn't evict a whole grid.
+    auto it=idle.lower_bound(Key{a.bytes,{},0});
+    for (auto left=idle.size(); left && (released.host<need.host || released.device<need.device); --left) {
+      if (it==idle.end()) it=idle.begin();
+      auto available=it->second.cost;
+      if ((released.host<need.host && available.host) ||
+          (released.device<need.device && available.device)) {
+        released.host+=available.host;
+        released.device+=available.device;
+        it=idle.erase(it);
+      } else ++it;
     }
     released.host-=std::min(released.host,need.host);
     released.device-=std::min(released.device,need.device);
-    auto slot=active.emplace(key,Slot{need,device.allocate(a)});
-    return std::make_unique<Slice>(slot->second, dirty);
+    return claim(active.emplace(key,Slot{need,device.allocate(a)}));
   }
   const gpu::Limits &limits() const override { return device.limits(); }
   gpu::Cost overhead() const override { return device.overhead(); }

@@ -146,7 +146,7 @@ def build():
         if source.is_symlink() or (source / "api.py").is_symlink():
             raise ValueError(source)
         for name in ("LICENSE", "__init__.py", "blender_manifest.toml",
-                     "buoyancy.py", "liquid.py", "liquid_surface.py",
+                     "buoyancy.py", "liquid.py", "liquid_air.py", "liquid_playback.py", "liquid_recovery.py", "liquid_surface.py", "liquid_quality.py", "wetness.py", "wet_material.py",
                      "cache.py", "debris.py", "dust.py", "volume.py", "worker.py", "flipbook_render.py", "emitters.py", "manta_import.py", "manta_liquid.py", "cloth.py", "diagonals.py", "cloth_fields.py", "supported.py", "cloth_springs.py", "cloth_panel.py", "soft.py", "soft_panel.py", "strands.py", "strands_curves.py", "strands_panel.py", "tear_playback.py", "dynamics.py", "particles.py", "export.py", "field_data.py", "fields.py", "fracture.py", "impact.py", "preview.py",
                      "cut.py", "records.py", "relief.py", "schema.py", "physika_vsim.py", "identity.py", "intent_v2.py", "take.py"):
             if (source / name).is_symlink():

@@ -18,7 +18,7 @@ _start_fresh(globals())
 del _start_fresh
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import errno
 import json
 import os
@@ -36,10 +36,14 @@ from .dynamics import frame_position
 from .liquid import (bake_liquid, export_liquid, float_box, install as install_liquid, generated as liquid_objects,
                      is_generated as is_liquid_frame,
                      retire as retire_liquid)
+from . import liquid_quality
+from .liquid_quality import liquid_domain
 from . import worker, intent_v2, cache, debris as chips, dust, take, impact, manta_import, particles, cloth as sheets, cloth_panel, soft, soft_panel, strands, strands_curves, strands_panel
 from .records import debris, fire, liquid, force, smoke, intent, remove, old_notes, OWNERS
 from .schema import Error, help, public
 from .preview import preview
+from . import liquid_playback, liquid_recovery, wetness
+from .wetness import bake as bake_wetness, clear as clear_wetness
 from .fracture import PHYSIKA_OT_fracture, fracture
 from .export import bake_sizes, export, mib, root_slot
 
@@ -146,12 +150,21 @@ def baked(scene):
     return bool(scene.rigidbody_world and scene.rigidbody_world.point_cache.is_baked)
 
 
+def _partial_world(scene):
+    return cache.ORIGINAL_END in scene and cache.COUPLED not in scene
+
+
+def _world_playback(scene):
+    return cache.WORLD in scene or _partial_world(scene)
+
+
 def _check_scene(scene):
     if scene != bpy.context.scene or not scene.is_editable or bpy.context.mode != 'OBJECT':
         raise RuntimeError("Use the active editable scene in Object Mode")
     if active_bake is not None:
         raise RuntimeError("A bake is already running")
-    if baked(scene):
+    native_rebake(scene)
+    if baked(scene) and not _world_playback(scene):
         raise RuntimeError("Free the existing rigid body bake first")
 
 
@@ -223,22 +236,24 @@ class _Bake:
     process = timer = temp = sampler = None
     going_on = shown = None # what the panel says until a new frame comes
     changed = False
-    destination = save = None
+    destination = save = saved = None
+    cancelled = False
 
-    def start_engine(self, context):
+    def start_engine(self, context, *, recover=False):
         with bake_resources(context.scene):
-            self.export_and_launch(context)
+            self.export_and_launch(context, recover)
 
-    def export_and_launch(self, context):
+    def export_and_launch(self, context, recover):
         global active_bake
         active_bake = self
+        self.retry = ExitStack()
         self.warnings = old_notes()
         self.start = perf_counter()
         self.scene = context.scene
         self.wm = context.window_manager
         if not bpy.data.filepath:
             raise RuntimeError("Save the .blend file before baking")
-        if self.scene.get(impact.CACHE):
+        if self.scene.get(impact.CACHE) and not _world_playback(self.scene):
             raise RuntimeError("Use Physika Clear to remove the previous impact playback before baking again.")
         engine = executable()
         # Budget the tile stream and VDBs together on the project drive.
@@ -246,18 +261,25 @@ class _Bake:
         self.liquids = [r for r in rows if r["kind"]=="liquid"]
         self.dust = [r for kind in ("smoke", "fire") for r in rows if r["kind"] == kind]
         self.debris = [r for r in rows if r["kind"] == "debris"]
+        if recover and not self.liquids:
+            raise ValueError("No liquid records match the interrupted bake.")
         project = (self.destination or Path(bpy.data.filepath)).parent if self.dust or self.debris else None
         with bake_resources(self.scene, saving=bool(project and self.destination)):
             self.temp = tempfile.TemporaryDirectory(prefix="physika-", dir=project, ignore_cleanup_errors=True)
         root = Path(self.temp.name)
         self.output = root / "result.vsim"
         source = root / "input.vsim"
-        if self.dust:
+        if self.dust and not self.liquids:
             # Fire can sample wooden pieces discovered during body export.
             surfaces = any(r["kind"] == "fire" for r in self.dust)
-            self.launch(engine, "export", "flows" if surfaces else "gas")
-        cache.clear_sync(self.scene)
-        cache.restore_parents(self.scene)
+            self.launch(worker.Request(engine, "export", "flows" if surfaces else "gas", self.output))
+        if _world_playback(self.scene):
+            if not self.liquids:
+                raise ValueError("Clear the existing liquid bake before baking a dry world.")
+            cache.sync_targets(self.scene)
+        else:
+            cache.clear_sync(self.scene)
+            cache.restore_parents(self.scene)
         # Stationary liquid boxes are read from matrix_world before rigid
         # sampling. Flush pending source edits made by scripts in this tick.
         if self.liquids:
@@ -271,15 +293,37 @@ class _Bake:
         # scene before we start watching for edits during the modal bake.
         context.view_layer.update()
         self.exported = perf_counter()
-        if self.dust:
+        if self.liquids:
+            self.saved = self.retry.enter_context(
+                liquid_recovery.session(self.scene, None, engine, source, self.first, None))
+            if host_fields:
+                # Future Blender callbacks aren't part of the serialized scene.
+                self.saved.resume, self.saved.source = -1, source
+            if recover:
+                self.output = self.saved.recover()
+                frames = liquid_recovery.count(self.output)
+                end = self.first + frames - 1
+                if end > self.last:
+                    raise ValueError("The saved take exceeds the rigid frame range.")
+                full = end == self.last
+                if not full and liquid_recovery.protected(self.scene, None, show=True):
+                    raise ValueError("Clear the other playback before showing this incomplete world bake.")
+                self.last = end
+                self.apply(None)
+                self.saved.complete = full
+                return
+            process = self.saved.launch(engine)
+            self.output = self.saved.output
+            self.launch(process)
+        elif self.dust:
             self.process.send(intent_v2.export_path(source))
         else:
-            self.launch(engine, "bake", source)
+            self.launch(worker.Request(engine, "bake", source, self.output))
 
-    def launch(self, engine, command, source):
+    def launch(self, process):
         self.requests = SimpleQueue()
         self.progress = self.error = self.summary = None
-        self.process = worker.Request(engine, command, source, self.output)
+        self.process = process
         self.process.reader = Thread(target=self.drain)
         self.process.reader.start()
 
@@ -322,7 +366,9 @@ class _Bake:
             self.process.send(self.sampler.reply(request))
         return True
 
-    def finish(self):
+    def result(self):
+        if self.cancelled:
+            raise InterruptedError("Bake cancelled")
         if self.process.returncode is None:
             raise RuntimeError("Lost the Physika worker response")
         if self.process.returncode:
@@ -377,7 +423,6 @@ class _Bake:
         if self.summary is None:
             raise ValueError("Missing engine summary")
         summary = json.loads(self.summary)
-        skipped = summary.get("gas_skipped", False)
         breaks = summary["broken"]
         if type(breaks) is not int or breaks < 0:
             raise ValueError("Invalid break count")
@@ -391,6 +436,33 @@ class _Bake:
                 raise ValueError("Invalid diagnostic body ID")
             if summary[key]:
                 self.warnings.append(issue + ": " + ", ".join(self.names[i] for i in summary[key]))
+        return summary
+
+    def finish(self):
+        try:
+            summary = self.result()
+        except (RuntimeError, ValueError, InterruptedError) as exc:
+            if not self.saved:
+                raise
+            frames = liquid_recovery.count(self.output)
+            if not frames:
+                if isinstance(exc, Error) and "liquid." in exc.code:
+                    raise Error.from_engine(exc.report, liquid_recovery.describe(exc, self.scene, self.first)) from exc
+                raise
+            self.last = self.first + frames - 1
+            message = liquid_recovery.describe(exc, self.scene, self.last+1, self.saved)
+            if liquid_recovery.protected(self.scene, None):
+                raise ValueError(liquid_recovery.preserved(message, frames)) from exc
+            self.warnings.append(f"Incomplete bake. Kept frames {self.first}–{self.last}. {message}")
+            self.apply(None)
+            raise liquid_recovery.stopped(exc, self.warnings[-1]) from exc
+        report = self.apply(summary)
+        if self.saved:
+            self.saved.complete = True
+        return report
+
+    def apply(self, summary):
+        skipped = summary.get("gas_skipped", False) if summary else False
         baked = perf_counter()
         global last_report
         with bake_resources(self.scene, len(self.objects)):
@@ -399,7 +471,7 @@ class _Bake:
             # access on the main thread while the native codec checks indexes.
             with ThreadPoolExecutor(1) as pool:
                 loading = pool.submit(Reader, self.output)
-                roots = cache.roots(self.scene)
+                roots = cache.authored(self.scene, cache.roots(self.scene))
                 # Collect both kinds of mesh output in one scene traversal
                 # while the native reader validates the cache. Keep the
                 # exact same frame set for slot checks and replacement.
@@ -411,19 +483,34 @@ class _Bake:
                         fragments.append(obj)
                 previous = dust.cached(self.scene, lambda _: fragments)
                 reader = loading.result()
+                if self.saved:
+                    self.saved.bind(reader)
                 changing = self.liquids or water or previous or self.debris or self.dust or bpy.data.volumes
                 if changing:
                     take.check_slots(self.scene, reader.manifest["slots"], roots)
-            with (install_liquid(self.liquids, reader, self.scene, self.first, self.last, water),
+            count = 0
+            if self.debris:
+                count = (summary["chips"] if summary else
+                         sum(reader.index(k)["tables"]["debris"]["count"] for k in reader.ticks()))
+            with (install_liquid(self.liquids, reader, self.scene, self.first, self.last, water,
+                                 destination=self.destination) as liquid_frames,
                   dust.install([] if skipped else self.dust, reader, self.scene, self.first, self.last, self.destination) as commit_dust,
-                  chips.install(self.scene, reader, summary["chips"] if self.debris else 0,
+                  chips.install(self.scene, reader, count,
                                 self.first, self.last, self.destination, previous) as commit_chips):
                 if changing:
-                    roots = cache.roots(self.scene)
+                    roots = cache.authored(self.scene, cache.roots(self.scene))
                 poses = take.motion(reader, self.scene, roots, self.objects, self.last - self.first + 1)
-                with (impact.install(self.scene, reader, self.first, self.output, len(self.objects)),
-                      cache.install(self.scene, self.objects, poses, self.animated, self.first, self.parents,
-                                    cache.roots(self.scene) if impact.CACHE in self.scene else roots)):
+                point = self.scene.rigidbody_world.point_cache
+                if summary is None and self.last < self.scene.get(cache.ORIGINAL_END, point.frame_end):
+                    for frame in liquid_frames:
+                        frame["physika_incomplete"] = self.last+1
+                with cache.install(self.scene, self.objects, poses, self.animated, self.first, self.parents,
+                                   roots, reader=reader, end=self.last if summary is None else None):
+                    if self.liquids:
+                        self.scene[cache.WORLD] = True
+                    if summary is None:
+                        return
+                    breaks = summary["broken"]
                     timings = dict(export=self.exported-self.start, engine=baked-self.exported,
                                    cache=perf_counter()-baked)
                     emitted = summary["emitted_chips"] if self.debris else []
@@ -439,8 +526,11 @@ class _Bake:
                     for key in ("pressure_relative_l2", "pressure_discarded_divergence", "recoveries"):
                         if key in summary:
                             report[key] = summary[key]
+                    if self.saved and self.saved.resume >= 0:
+                        report["resume_tick"] = self.saved.resume
                     if self.save:
                         def commit():
+                            liquid_frames.commit()
                             commit_dust()
                             commit_chips()
                         self.save(report, commit)
@@ -460,6 +550,7 @@ class _Bake:
             if self.temp:
                 self.temp.cleanup()
         finally:
+            self.retry.close()
             if self.timer:
                 self.wm.event_timer_remove(self.timer)
                 _redraw_properties()
@@ -488,7 +579,7 @@ class PHYSIKA_OT_bake(bpy.types.Operator):
             cls.poll_message_set("Switch to Object Mode before baking")
             return False
         return (active_bake is None and context.scene and context.scene.is_editable
-                and not baked(context.scene))
+                and (not baked(context.scene) or _world_playback(context.scene)))
 
     def execute(self, context):
         try:
@@ -506,11 +597,18 @@ class PHYSIKA_OT_bake(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         except Exception as exc:
             self.cancel(context)
+            if getattr(exc, "kept", False):
+                self.report({'WARNING'}, str(exc))
+                return {'FINISHED'}
             self.report({'ERROR'}, _operator_error(exc))
             return {'CANCELLED'}
 
     def modal(self, context, event):
         job = self.job
+        if active_bake is job and event.type == 'ESC' and job.saved:
+            job.cancelled = True
+            job.process.child.kill()
+            return {'RUNNING_MODAL'}
         if active_bake is not job or event.type == 'ESC':
             self.cancel(context)
             return {'CANCELLED'}
@@ -529,6 +627,9 @@ class PHYSIKA_OT_bake(bpy.types.Operator):
                         break
             except Exception as exc:
                 self.cancel(context)
+                if getattr(exc, "kept", False):
+                    self.report({'WARNING'}, str(exc))
+                    return {'FINISHED'}
                 self.report({'ERROR'}, _operator_error(exc))
                 return {'CANCELLED'}
         return {'RUNNING_MODAL'}
@@ -554,9 +655,19 @@ def stop_bake(*_):
 
 
 @persistent
+def native_rebake(scene, *_):
+    # Blender can replace a freed bake without a depsgraph update in
+    # between. The first frame of its native bake ends our ownership.
+    if (cache.COUPLED in scene or _world_playback(scene)) and scene.is_editable and not baked(scene):
+        cache.disown(scene)
+
+
+@persistent
 def scene_updated(scene, graph):
     global _last_update
     _last_update = perf_counter()
+    native_rebake(scene)
+    liquid_quality.edited(graph)
     if active_bake is not None and active_bake.timer and scene == active_bake.scene and graph.updates:
         active_bake.changed = True
 
@@ -575,13 +686,14 @@ def _can_clear(context):
     return _may_clear(context) and (_rigid_baked(context.scene) or any(sheets.baked(context.scene))
                                     or any(manta_import.playback(context.scene))
                                     or any("physika_particles" in o for o in context.scene.objects) or any(strands.baked(context.scene))
-                                    or any(liquid_objects(context.scene)))
+                                    or any(liquid_objects(context.scene)) or any(liquid_playback.runoff(context.scene))
+                                    or any(liquid_recovery.roots(context.scene)))
 
 
 @public("clear", "Use the active editable scene in Object Mode, and pass nothing or one object of it.")
 def clear(of=None, *, scene=None):
-    """Delete the scene's rigid, smoke, fire, debris, gas and liquid bakes, or the bake that one object has of its own: cloth, soft body, hair, particles, a gas or liquid domain.
-    If something selected belongs to the rigid bake, or has a bake of its own other than hair, clear() deletes only what is selected of the rigid bake, gas and liquid.
+    """Delete the scene's rigid, smoke, fire, debris, gas and liquid bakes, or the bake that one object has of its own: cloth, soft body, hair, particles, wetness, a gas or liquid domain.
+    If something selected belongs to the rigid bake, or has a bake of its own other than hair, clear() deletes only what is selected of the rigid bake, gas, liquid and wetness.
     The report's `cleared` lists what is gone, nothing if there was no such bake."""
     context = bpy.context
     of = scene if of is None else of # by this name scripts pass the scene
@@ -591,9 +703,11 @@ def clear(of=None, *, scene=None):
     if one and scene not in of.users_scene:
         raise RuntimeError(f"{of.name} isn't in this scene")
     if one:
-        return dict(ok=True, cleared=_clear(context, scene, *_own_bakes(scene, {of})))
-    _, _, _, gas, liquids, rigid = _meant(scene, set(context.selected_objects), hair=False)
-    return dict(ok=True, cleared=_clear(context, scene, [], [], [], gas, liquids, rigid))
+        own = _own_bakes(scene, {of})
+        roots = _take_roots(scene, {of}, own[4], False)
+        return dict(ok=True, cleared=_clear(context, scene, *own, roots=roots))
+    _, _, _, gas, liquids, wet, rigid, roots = _meant(scene, set(context.selected_objects), hair=False)
+    return dict(ok=True, cleared=_clear(context, scene, [], [], [], gas, liquids, wet, rigid, roots))
 
 
 def _owner(obj):
@@ -602,7 +716,7 @@ def _owner(obj):
 
 
 def _liquid_key(obj):
-    return obj.get("physika_domain") or obj.get("physika_liquid")
+    return obj.get("physika_domain") or obj.get("physika_liquid") or obj.get("physika_mist")
 
 
 def _own_bakes(sc, objs):
@@ -611,22 +725,62 @@ def _own_bakes(sc, objs):
     keys = {_liquid_key(o) for o in liquids if o in objs or _owner(o) in objs}
     return ([o for o in sc.objects if _owner(o) in owners and "physika_particles" in o], [o for o in sheets.baked(sc) if _owner(o) in owners],
             list(dict.fromkeys(o for o, *_ in strands.baked(sc) if o in objs)), [o for o in manta_import.playback(sc) if _owner(o) in owners],
-            [o for o in liquids if _liquid_key(o) in keys])
+            [o for o in liquids if _liquid_key(o) in keys], wetness.selected(sc, objs))
+
+
+def _take_roots(sc, objs, liquids, rigid):
+    owners = {(_owner(o), None) for o in objs if not is_liquid_frame(o)}
+    coupled = sc.get(cache.COUPLED)
+    if rigid and coupled:
+        owners.add((coupled, None))
+    world = rigid and not coupled
+    for head in liquids:
+        if not head.get("physika_first"):
+            continue
+        if "physika_domain" in head or "physika_take_owner" in head:
+            owners.add((_owner(head), head["physika_liquid"] if "physika_take_owner" in head else None))
+        else:
+            world = True
+    return set(liquid_recovery.roots(sc, owners, world))
 
 
 def _meant(sc, objs, hair=True):
     """What Clear takes with these objects selected: the bakes of their own, and whether the rigid one goes, which it does with any part of it.
-    If none of them has a bake, all gas and liquid and the rigid bake. As in 0.4.0, where hair didn't count: `hair` says whether it does."""
+    If no bake or domain is selected, all gas and liquid and the rigid bake. As in 0.4.0, where hair didn't count: `hair` says whether it does."""
     own = _own_bakes(sc, objs)
     rigid = _rigid_baked(sc) and any(
         o.rigid_body or o.rigid_body_constraint or o.get("physika_dust_cache") or chips.is_generated(o) or "physika_birth" in o for o in objs)
-    if rigid or any(some for some in own if hair or some is not own[2]):
-        return *own, rigid
-    return [], [], [], list(manta_import.playback(sc)), list(liquid_objects(sc)), _rigid_baked(sc)
+    roots = _take_roots(sc, objs, own[4], rigid)
+    # A selected domain always scopes Clear, even a new copy with no take.
+    if (rigid or roots or any(some for some in own if hair or some is not own[2])
+            or any(liquid_quality.modifier(o) for o in objs)):
+        return *own, rigid, roots
+    return ([], [], [], list(manta_import.playback(sc)), list(liquid_objects(sc)), wetness.selected(sc, sc.objects),
+            _rigid_baked(sc), set(liquid_recovery.roots(sc)))
 
 
-def _clear(context, sc, emitters, cloths, hair, gas, liquids, rigid=False):
+def _clear(context, sc, emitters, cloths, hair, gas, liquids, wet, rigid=False, roots=()):
+    with liquid_recovery.clearing(roots):
+        return _clear_playback(context, sc, emitters, cloths, hair, gas, liquids, wet, rigid)
+
+
+def _clear_playback(context, sc, emitters, cloths, hair, gas, liquids, wet, rigid):
     """Delete these bakes, and with `rigid` the rigid one with all that came of it but liquid. Returns what is gone."""
+    # A coupled domain and its rigid motion are one take. Resolve either
+    # selection before detaching anything, including after a domain rename.
+    owner = sc.get(cache.COUPLED)
+    if owner is not None:
+        if rigid:
+            liquids = list(dict.fromkeys([*liquids, *(o for o in liquid_objects(sc)
+                                                     if o.get("physika_domain") == owner)]))
+        elif any(o.get("physika_domain") == owner for o in liquids):
+            rigid = True
+    if _partial_world(sc):
+        studies = {_liquid_key(o) for o in liquid_objects(sc) if "physika_take_owner" in o}
+        water = [o for o in liquid_objects(sc) if "physika_domain" not in o and _liquid_key(o) not in studies]
+        if rigid or set(water).intersection(liquids):
+            rigid = True
+            liquids = list(dict.fromkeys([*liquids, *water]))
     before = _bakes(sc)
     gone = [dict(kind="rigid", name=None, object=None)] if rigid and baked(sc) else []
     gas_links, water = dust.cached(sc, lambda _: gas), dust.cached(sc, lambda _: liquids)
@@ -650,6 +804,10 @@ def _clear(context, sc, emitters, cloths, hair, gas, liquids, rigid=False):
         manta_import.restore(sc, gas_links + water)
     dust.cleanup(dust.retire, gas_links)
     retire_liquid(water)
+    if water and not any(liquid_objects(sc)):
+        gone.extend(clear_wetness(sc))
+    elif wet:
+        gone.extend(clear_wetness(sc, wet))
     left = _bakes(sc)
     return gone + [o for o in before if o not in left]
 
@@ -669,20 +827,15 @@ def _bakes(scene):
 
 def _clear_rigid(context, sc, links, chip_links):
     with dust.detached(links), chips.detached(sc, chip_links):
-        if baked(sc):
-            with context.temp_override(point_cache=sc.rigidbody_world.point_cache):
-                if 'FINISHED' not in bpy.ops.ptcache.free_bake():
-                    raise RuntimeError("Could not free bake")
+        cache.release(sc)
         impact.clear(sc)
-        cache.clear_sync(sc)
-        cache.restore_parents(sc)
     dust.retire(links)
 
 
 class PHYSIKA_OT_clear(bpy.types.Operator):
     bl_idname = "physika.clear"
     bl_label = "Clear"
-    bl_description = ("Delete the bakes of what is selected. If nothing selected has one, delete the scene's rigid, smoke, fire, gas and liquid bakes. "
+    bl_description = ("Delete the bakes of what is selected. If no domain or bake is selected, delete the scene's rigid, smoke, fire, gas and liquid bakes. "
                       "Cloth, soft bodies, hair and particles lose theirs only if they are selected")
     bl_options = {'UNDO'}
 
@@ -693,7 +846,11 @@ class PHYSIKA_OT_clear(bpy.types.Operator):
     def execute(self, context):
         meant = _meant(context.scene, set(context.selected_objects))
         if any(meant):
-            _clear(context, context.scene, *meant)
+            try:
+                _clear(context, context.scene, *meant)
+            except (OSError, ValueError) as exc:
+                self.report({'ERROR'}, str(exc))
+                return {'CANCELLED'}
             return {'FINISHED'}
         self.report({'INFO'}, "Nothing selected has a bake to clear. Select the cloth, soft body or emitter whose bake should go")
         return {'CANCELLED'}
@@ -762,6 +919,112 @@ def _draw_fire_preview(layout, scene, domain=None):
         layout.label(text="Fireballs may split or fade early.", icon='ERROR')
 
 
+class _ModalBake:
+    def start(self, context, operator):
+        global active_bake
+        active_bake = self
+        self.work = self.run()
+        self.window = context.window
+        self.view_layer = context.view_layer
+        self.wm = context.window_manager
+        self.timer = self.wm.event_timer_add(.01, window=self.window)
+        if not self.wm.modal_handler_add(operator):
+            raise RuntimeError("Could not start the bake")
+        _redraw_properties()
+
+    def cleanup(self):
+        global active_bake
+        if active_bake is self:
+            active_bake = None
+            try:
+                self.work.close()
+            finally:
+                if self.timer:
+                    self.wm.event_timer_remove(self.timer)
+                    _redraw_properties()
+
+
+class _WetBake(_ModalBake, wetness.Bake):
+    pass
+
+
+class _ModalOperator:
+    def modal(self, context, event):
+        job = self.job
+        if active_bake is not job:
+            return {'CANCELLED'}
+        if event.type == 'ESC':
+            if not hasattr(job, "cancelled"):
+                self.cancel(context)
+                return {'CANCELLED'}
+            job.cancelled = True
+        if event.type == 'TIMER':
+            try:
+                if context.scene != job.scene or context.view_layer != job.view_layer:
+                    raise RuntimeError("Scene changed during the bake. Run the bake again.")
+                deadline = perf_counter() + .008
+                while perf_counter() < deadline:
+                    if next(job.work) is False:
+                        break
+                _redraw_properties()
+            except StopIteration as done:
+                job.cleanup()
+                return self.complete(*done.value) if done.value else {'FINISHED'}
+            except Exception as exc:
+                return self.failed(context, exc)
+        return {'RUNNING_MODAL'}
+
+    def cancel(self, context):
+        if hasattr(self, "job"):
+            self.job.cleanup()
+
+    def failed(self, context, exc):
+        self.cancel(context)
+        if getattr(exc, "kept", False):
+            # Blender must record the installed prefix as an undo step.
+            self.report({'WARNING'}, str(exc))
+            return {'FINISHED'}
+        self.report({'ERROR'}, _operator_error(exc))
+        return {'CANCELLED'}
+
+
+class PHYSIKA_OT_bake_wetness(_ModalOperator, bpy.types.Operator):
+    bl_idname = "physika.bake_wetness"
+    bl_options = {"UNDO", "BLOCKING"}
+    bl_label = "Bake Wetness"
+    bl_description = "Bake water tracks on selected surfaces from the current liquid bake"
+
+    @classmethod
+    def poll(cls, context):
+        return (_may_clear(context) and any(o.type == 'MESH' and not o.get("physika_liquid")
+                                            for o in context.selected_objects))
+
+    def invoke(self, context, event):
+        try:
+            self.estimate = _WetBake(context.selected_objects).estimate()
+            return context.window_manager.invoke_props_dialog(self, width=490)
+        except Exception as exc:
+            self.report({'ERROR'}, _operator_error(exc))
+            return {'CANCELLED'}
+
+    def draw(self, context):
+        self.layout.label(text=self.estimate)
+        self.layout.label(text="Estimates cover the receivers. Liquid and modifiers cost extra.")
+        self.layout.label(text="Keep the water folders with this project. Esc cancels the bake.")
+
+    def execute(self, context):
+        try:
+            if bpy.app.background:
+                bake_wetness(context.selected_objects)
+                return {'FINISHED'}
+            self.job = _WetBake(context.selected_objects)
+            self.report({'INFO'}, self.job.estimate())
+            self.job.start(context, self)
+            return {'RUNNING_MODAL'}
+        except Exception as exc:
+            return self.failed(context, exc)
+
+
 class PHYSIKA_PT_scene(bpy.types.Panel):
     bl_label = "Physika"
     bl_space_type = 'PROPERTIES'
@@ -781,20 +1044,100 @@ class PHYSIKA_PT_scene(bpy.types.Panel):
         elif baked(context.scene):
             point = context.scene.rigidbody_world.point_cache
             rigid_bodies.label(text=_bake_label(point))
+            if cache.ORIGINAL_END in context.scene:
+                rigid_bodies.label(text=f"Incomplete at frame {point.frame_end+1}. Bake again to continue.", icon='ERROR')
         else:
             rigid_bodies.label(text="No bake")
+        if not active_bake and (size := liquid_recovery.pending(context.scene, None)):
+            rigid_bodies.label(text=f"Kept liquid take · {liquid_quality.kept_size(size)}", icon='INFO')
+            rigid_bodies.operator("physika.recover_liquid").world = True
         rigid_bodies.operator("physika.fracture")
+        if issue := liquid_playback.warning(context.scene):
+            self.layout.label(text=issue, icon='ERROR')
         _draw_fire_preview(self.layout, context.scene)
         self.layout.operator("physika.bake")
         self.layout.operator("physika.clear")
+        self.layout.operator("physika.bake_wetness")
         self.layout.operator("physika.export_flipbook")
 
 
-class PHYSIKA_OT_bake_gas(bpy.types.Operator):
-    bl_idname = "physika.bake_gas"
+def bake_domain(domain=None, *, quality=None):
+    """Bake an existing Fluid domain, optionally choosing liquid quality first."""
+    domain = domain or bpy.context.object
+    if not domain or not any(m.type == "FLUID" and m.fluid_type == "DOMAIN" for m in domain.modifiers):
+        raise ValueError("Select a liquid or gas domain.")
+    engine = executable()
+    if quality is None:
+        return manta_import.bake_domain(bpy.context, domain, engine)
+    with liquid_quality.for_bake(domain, quality) as fields:
+        return manta_import.bake_domain(bpy.context, domain, engine, liquid_fields=fields)
+
+
+class _LiquidBake(_ModalBake):
+    completed = 0
+    cancelled = False
+    going_on = timer = None
+
+    def __init__(self, context, quality):
+        self.scene = context.scene
+        self.domain = context.object
+        self.quality = quality
+        d = liquid_quality.modifier(self.domain).domain_settings
+        self.first, self.last = d.cache_frame_start, d.cache_frame_end
+
+    def run(self):
+        if self.quality:
+            with liquid_quality.for_bake(self.domain, self.quality) as fields:
+                return (yield from manta_import.domain_steps(bpy.context, self.domain, executable(),
+                                                             liquid_fields=fields, job=self))
+        return (yield from manta_import.domain_steps(bpy.context, self.domain, executable(), job=self))
+
+
+class PHYSIKA_OT_recover_liquid(bpy.types.Operator):
+    bl_idname = "physika.recover_liquid"
+    bl_label = "Show finished frames"
+    world: bpy.props.BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    bl_description = "Show the finished water and rigid frames from the interrupted bake"
     bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _may_clear(context)
+
+    def execute(self, context):
+        try:
+            if self.world:
+                _check_scene(context.scene)
+                job = _Bake()
+                try:
+                    job.start_engine(context, recover=True)
+                finally:
+                    job.cleanup()
+                suffix = "" if job.saved.complete else " Bake again to continue."
+                self.report({'INFO'}, f"Recovered through frame {job.last}.{suffix}")
+                return {'FINISHED'}
+            if not context.object or not liquid_quality.modifier(context.object):
+                raise ValueError("Select the liquid domain to recover.")
+            name = liquid_recovery.requested(context.scene, context.object)
+            with ExitStack() as stack:
+                fields = stack.enter_context(liquid_quality.for_bake(context.object, name)) if name else None
+                _, path = manta_import.bake_domain(context, context.object, executable(),
+                                                   liquid_fields=fields, recover=True)
+        except (ValueError, RuntimeError, OSError, MemoryError) as exc:
+            self.report({'ERROR'}, _operator_error(exc))
+            return {'CANCELLED'}
+        for warning in json.loads(path.read_text(encoding="utf8")).get("warnings", ()):
+            self.report({'WARNING'}, warning)
+        return {'FINISHED'}
+
+
+class PHYSIKA_OT_bake_gas(_ModalOperator, bpy.types.Operator):
+    bl_idname = "physika.bake_gas"
+    bl_options = {"UNDO", "BLOCKING"}
     bl_label = "Bake with Physika"
     bl_description = "Bake a gas or liquid domain with its existing material"
+
+    quality: bpy.props.StringProperty(name="Quality", options={'SKIP_SAVE', 'HIDDEN'})
 
     @classmethod
     def poll(cls, context):
@@ -804,12 +1147,16 @@ class PHYSIKA_OT_bake_gas(bpy.types.Operator):
             and m.domain_settings.domain_type in {"GAS", "LIQUID"} for m in obj.modifiers)
 
     def execute(self, context):
-        from .manta_import import bake_domain
         try:
-            volume, report = bake_domain(context, context.object, executable())
-        except (ValueError, RuntimeError, OSError, Error) as exc:
-            self.report({'ERROR'}, _operator_error(exc))
-            return {'CANCELLED'}
+            if not bpy.app.background and liquid_quality.modifier(context.object):
+                self.job = _LiquidBake(context, self.quality)
+                self.job.start(context, self)
+                return {'RUNNING_MODAL'}
+            return self.complete(*bake_domain(context.object, quality=self.quality or None))
+        except Exception as exc:
+            return self.failed(context, exc)
+
+    def complete(self, volume, report):
         for warning in json.loads(report.read_text(encoding="utf8")).get("warnings", ()):
             self.report({'WARNING'}, warning)
         self.report({'INFO'}, f"Baked {volume.name}. Translation report saved to {report}")
@@ -859,6 +1206,14 @@ def draw_gas_bake(self, context):
     if mod and mod.fluid_type == "DOMAIN" and mod.domain_settings.domain_type in {"GAS", "LIQUID"}:
         if mod.domain_settings.domain_type == "GAS":
             _draw_fire_preview(self.layout, context.scene, mod.domain_settings)
+        else:
+            from .manta_liquid import step_notice
+            d = mod.domain_settings
+            for line in step_notice(d.use_adaptive_timesteps, d.cfl_condition, d.timesteps_min, d.timesteps_max):
+                self.layout.label(text=line)
+            if getattr(context, "object", None):
+                liquid_quality.draw(self.layout, context, mod)
+                return
         self.layout.operator("physika.bake_gas")
 
 
@@ -946,7 +1301,8 @@ def draw_particles(self, context):
             self.layout.operator("physika.resume_particles", text="Resume particle bake…")
 
 
-classes = (PHYSIKA_OT_particles, PHYSIKA_OT_free_particles, PHYSIKA_OT_resume_particles, PHYSIKA_OT_export_flipbook, PHYSIKA_OT_bake_gas, PHYSIKA_OT_fracture, PHYSIKA_OT_bake, PHYSIKA_OT_clear, PHYSIKA_PT_scene)
+classes = (liquid_quality.PHYSIKA_OT_liquid_domain, liquid_quality.PHYSIKA_OT_liquid_quality, PHYSIKA_OT_bake_wetness,
+           PHYSIKA_OT_particles, PHYSIKA_OT_free_particles, PHYSIKA_OT_resume_particles, PHYSIKA_OT_export_flipbook, PHYSIKA_OT_bake_gas, PHYSIKA_OT_recover_liquid, PHYSIKA_OT_fracture, PHYSIKA_OT_bake, PHYSIKA_OT_clear, PHYSIKA_PT_scene)
 stop_handlers = (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre)
 # Older Blender versions call unregister() on quit without an exit_pre handler.
 if hasattr(bpy.app.handlers, "exit_pre"):
@@ -970,7 +1326,11 @@ def _exit(*_):
 
 
 def register():
+    liquid_playback.register()
+    bpy.app.handlers.save_pre.append(liquid_recovery.identify)
     bpy.app.handlers.load_post.append(particles.load_playback)
+    for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.append(liquid_quality.forget)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.append(particles.sync_playback)
     particles.sync_playback()
@@ -978,6 +1338,7 @@ def register():
         bpy.utils.register_class(cls)
     if hasattr(bpy.types, "PHYSICS_PT_fluid"):
         bpy.types.PHYSICS_PT_fluid.append(draw_gas_bake)
+        bpy.types.PHYSICS_PT_add.append(liquid_quality.draw_add)
     cloth_panel.register()
     soft_panel.register()
     strands_panel.register()
@@ -986,6 +1347,7 @@ def register():
     for handlers in stop_handlers:
         handlers.append(stop_bake)
     bpy.app.handlers.depsgraph_update_post.append(scene_updated)
+    bpy.app.handlers.frame_change_pre.append(native_rebake)
     if hasattr(bpy.app.handlers, "exit_pre"):
         bpy.app.handlers.exit_pre.append(_exit)
     # Blender extracts the executable without its execute bit. On macOS
@@ -1002,7 +1364,11 @@ def register():
 
 
 def unregister():
+    liquid_playback.unregister()
+    bpy.app.handlers.save_pre.remove(liquid_recovery.identify)
     bpy.app.handlers.load_post.remove(particles.load_playback)
+    for handlers in (bpy.app.handlers.load_post, bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        handlers.remove(liquid_quality.forget)
     for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
         handlers.remove(particles.sync_playback)
     if particles.playback in bpy.app.handlers.frame_change_post:
@@ -1017,10 +1383,13 @@ def unregister():
         bpy.app.handlers.exit_pre.remove(_exit)
     worker.stop()
     bpy.app.handlers.depsgraph_update_post.remove(scene_updated)
+    bpy.app.handlers.frame_change_pre.remove(native_rebake)
     for handlers in stop_handlers:
         handlers.remove(stop_bake)
     if hasattr(bpy.types, "PHYSICS_PT_fluid"):
         bpy.types.PHYSICS_PT_fluid.remove(draw_gas_bake)
+        bpy.types.PHYSICS_PT_add.remove(liquid_quality.draw_add)
+    liquid_quality.stop()
     strands_panel.unregister()
     soft_panel.unregister()
     cloth_panel.unregister()

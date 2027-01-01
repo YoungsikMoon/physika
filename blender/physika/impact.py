@@ -10,15 +10,19 @@ from mathutils import Vector, Quaternion
 from bpy_extras.anim_utils import action_get_channelbag_for_slot
 
 from .cache import key_transforms
-from .export import action_bindings, bake_sizes, check_disk, check_memory, root_slot
+from .export import action_bindings
 from .fracture import geometry, surface
-from .intent_v2 import impact_samples as samples
+from .intent_v2 import impact_samples as samples, impact_column
 
 CACHE = "physika_impact_playback"
 
 
 def impact_geometry(obj):
-    if obj.animation_data or obj.hide_viewport or obj.hide_render or obj.parent or obj.children:
+    scene = bpy.context.scene
+    generated = any(entry["root"] and entry["object"] == obj and obj.animation_data
+                    and entry.get("visibility") == obj.animation_data.action
+                    for entry in scene.get(CACHE, {}).values())
+    if (not generated and (obj.animation_data or obj.hide_viewport or obj.hide_render)) or obj.parent or obj.children:
         raise ValueError(f"{obj.name}: use a visible standalone unanimated impact mesh")
     _, points = geometry(obj)
     return points, [tuple(t.vertices) for t in obj.data.loop_triangles]
@@ -134,21 +138,40 @@ def visibility(obj, frame, hidden):
         obj.keyframe_insert(path, frame=frame)
 
 
-@contextmanager
-def install(scene, reader, first, path, recorded):
-    if "impact.births" not in reader.manifest["schemas"]:
-        yield
-        return
+def placements(scene, reader, additions):
+    """Resolve fragment links before any visibility keys or slots change."""
+    if reader is None or "impact.births" not in reader.manifest["schemas"]:
+        return {}
     from . import shared_collections
     local, shared = shared_collections(scene)
-    rigid = scene.rigidbody_world.collection
-    display = local.difference({rigid, *rigid.children_recursive})
-    extra_slots = False
+    names = {int(o["piece"]): o["name"] for o in reader.manifest["objects"] if o["piece"] != "0"}
+    links = {}
+    for tick in reader.ticks():
+        for i, parent in zip(impact_column(reader, tick, "births", "id"),
+                             impact_column(reader, tick, "births", "parent"), strict=True):
+            if parent not in links:
+                src = scene.objects[names[parent]]
+                groups = [c for c in src.users_collection if c in local]
+                if shared.intersection(groups):
+                    raise ValueError(f"{src.name}: put the impact source in a single-scene, non-instanced collection.")
+                links[parent] = src, groups
+            links[i] = links[parent]
+            for group in additions:
+                if group in links[i][1]:
+                    additions[group] += 1
+                    break
+    return links
+
+
+@contextmanager
+def install(scene, reader, first, links):
+    if not links:
+        yield
+        return
     scene[CACHE] = {}
     roots, objects, retired, previous = {}, {}, set(), {}
     tracks = {}
     try:
-        names = {int(o["piece"]): o["name"] for o in reader.manifest["objects"] if o["piece"] != "0"}
         for i, frame, birth, pose in samples(reader, first):
             if pose:
                 x, y, z, a, b, c, w = pose
@@ -164,13 +187,8 @@ def install(scene, reader, first, path, recorded):
                 continue
             parent, mass, vertices, faces = birth
             if parent not in objects:
-                src = objects[parent] = scene.objects[names[parent]]
-                # A view layer can exclude an ordinary collection and
-                # show only a scene-linked rigid collection, or vice versa.
-                collections = [c for c in src.users_collection if c in local]
-                if shared.intersection(collections):
-                    raise ValueError(f"{src.name}: put the impact source in a single-scene, non-instanced collection.")
-                extra_slots |= any(c not in display for c in collections)
+                src, collections = links[parent]
+                objects[parent] = src
                 roots[parent] = src, geometry(src)[1], collections
                 scene[CACHE][str(parent)] = dict(object=src, root=True)
             if parent not in retired:
@@ -183,7 +201,7 @@ def install(scene, reader, first, path, recorded):
                     objects[parent].hide_render = objects[parent].hide_viewport = True
                 else:
                     visibility(objects[parent], frame, True)
-                    if parent in names:
+                    if parent not in tracks:
                         ad = objects[parent].animation_data
                         entry = scene[CACHE][str(parent)]
                         entry["slot"] = ad.action_slot.handle
@@ -193,8 +211,8 @@ def install(scene, reader, first, path, recorded):
             mesh = bpy.data.meshes.new(src.name + " fragment")
             obj = objects[i] = bpy.data.objects.new(mesh.name, mesh)
             # The scene master is embedded and cannot be stored as an ID property.
-            links = {str(j): c for j, c in enumerate(collections) if c != scene.collection}
-            scene[CACHE][str(i)] = dict(object=obj, root=False, links=links, master=scene.collection in collections)
+            groups = {str(j): c for j, c in enumerate(collections) if c != scene.collection}
+            scene[CACHE][str(i)] = dict(object=obj, root=False, links=groups, master=scene.collection in collections)
             mesh.from_pydata(vertices, [], [f[1:] for f in faces])
             surface(src, mesh, Vector(), faces, positions)
             for collection in collections:
@@ -205,13 +223,6 @@ def install(scene, reader, first, path, recorded):
             obj["physika_birth"] = frame
             tracks[i] = array("f")
             visibility(obj, frame, False)
-        if extra_slots:
-            point = scene.rigidbody_world.point_cache
-            _, cache_bytes, ram = bake_sizes(point.frame_end - point.frame_start + 1,
-                                             sum(map(root_slot, rigid.all_objects)), recorded)
-            # Motion already occupies its bytes on the temporary drive.
-            check_disk(path, 0, cache_bytes)
-            check_memory(ram)
         for i, track in tracks.items():
             if track:
                 obj = objects[i]

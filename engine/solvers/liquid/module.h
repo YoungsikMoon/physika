@@ -3,6 +3,10 @@
 #include "solvers/smoke/module.h"
 #include <filesystem>
 namespace physika::liquid {
+inline constexpr unsigned liquidBindings=30;
+// Required liquid storage before world, body and driver overhead.
+struct InitialMemory { uint64_t device, largest; };
+InitialMemory initial_memory(core::Record);
 void study(const std::filesystem::path &, const std::filesystem::path &, gpu::Session *);
 void warm_liquid(gpu::Device &);
 std::unique_ptr<world::Module> create(core::Record, std::string, std::shared_ptr<smoke::Feedback>);

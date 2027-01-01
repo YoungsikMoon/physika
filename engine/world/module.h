@@ -42,7 +42,7 @@ inline WorldInfo defaults(WorldInfo info) {
   if (!info.disk_budget) info.disk_budget = 16ull << 30;
   return info;
 }
-struct StepResult { enum Kind { ok, overflow, refine } kind = ok; Demand need; };
+struct StepResult { enum Kind { ok, overflow, refine, paused } kind = ok; Demand need; };
 using HostField = std::function<void(std::string_view, const float *, size_t, float *)>;
 struct DeviceContext {
   gpu::Step step;
@@ -55,6 +55,7 @@ struct DeviceContext {
   std::function<void(const std::string&, uint32_t)> reserve_grid;
   bool sample = false;
   float wall_travel = 0; // collider cells per tick
+  std::function<bool(int)> liquid_progress; // accepted steps before the next solve
 };
 struct Context {
   const Intent &intent;
@@ -92,10 +93,13 @@ class Module {
   virtual void warm(gpu::Device &) {}
   virtual void admit(const Intent &) {}
   virtual void init(Context &) = 0;
-  // Complete coupled velocity updates after all consumers of the
-  // predicted trajectory have finished, before publication and checkpoint.
-  virtual void finish_interval(Generation &) {}
   virtual StepResult step(Context &, const Tick &) = 0;
+  // Liquid domains consume a provisional trajectory before rigid drift.
+  virtual size_t liquid_domains() const { return 0; }
+  // Return true when all liquid domains must run the next rigid interval.
+  virtual bool drift(Context &, const Tick &) { return false; }
+  // Resolve any error between the water sweep and the accepted rigid step.
+  virtual void finish_contacts(Context &, bool) {}
   virtual uint64_t retained() const { return 0; }
   virtual bool host_sampled() const { return false; }
   virtual std::map<std::string,double> metrics(uint64_t) const { return {}; }

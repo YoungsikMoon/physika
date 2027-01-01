@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "input.h"
+#include <algorithm>
 #include <tuple>
 namespace physika::core::vsim {
 namespace {
@@ -71,6 +72,7 @@ void prototypes(const Intent &in, uint64_t scratch) {
     if (p.mesh && meshes.insert(*p.mesh).second)
       mesh(in.assets.at(*p.mesh));
     std::vector<std::pair<Hash, bool>> stack{{p.collision, false}};
+    if (p.fluid) stack.emplace_back(*p.fluid, false);
     while (!stack.empty()) {
       auto [key, done] = stack.back();
       stack.pop_back();
@@ -132,7 +134,8 @@ Scene::Scene(Value scene, Catalog &catalog, Intent &in, Ledger &ledger,
   in.lineage = std::move(spans);
   identities(in, ledger);
   for (auto &p : in.prototypes)
-    check(assets.count(p.collision) && (!p.mesh || assets.count(*p.mesh)),
+    check(assets.count(p.collision) && (!p.mesh || assets.count(*p.mesh)) &&
+          (!p.fluid || assets.count(*p.fluid)),
           "prototype asset");
 }
 Table sample(const Track &t, const TableDecl &decl, const Read &read,
@@ -186,7 +189,8 @@ Snapshot snapshot(const Intent &in, string_view text, const Read &read, uint64_t
   int64_t k = v["tick"].tick();
   check(k <= in.clock.last() && v["checkpoint"].number() == 1, "checkpoint tick/version");
   if (v["key"].str() != checkpoint_key(in, k))
-    throw Error("world.checkpoint", "Checkpoint build or inputs differ", "Rebake from tick zero.");
+    throw Error("world.checkpoint", "This checkpoint is from a different build or scene. Bake again from the first frame.",
+                "Bake the full scene with this version of Physika.");
   Catalog catalog;
   Layout layout{catalog, "checkpoint-" + pack_name(k)};
   auto blocks = layout.blocks(v["state"]);
@@ -244,6 +248,18 @@ Intent load(string_view m, string_view s, const Read &read, uint64_t budget,
   prototypes(in, scratch);
   for (auto &[name, t] : scene.tables)
     in.initial.emplace(name, sample(t, in.schemas.at(name), read));
+  // Liquid can publish a whole keyed trajectory to the device before
+  // the first rigid drift. Size that ring for the highest clock, without
+  // changing the initial step or reading any piece trajectories.
+  if (std::any_of(in.records.begin(),in.records.end(),[](auto &r){return r.kind=="liquid";})) {
+    for (auto &track:in.tracks) if (track.table=="rigid.world") {
+      check(track.count==1,"world sample");
+      auto t=sample(track,in.schemas.at(track.table),read,budget);
+      auto steps=*t.get<uint32_t>("substeps");
+      check(steps>0 && steps<=32767,"world sample");
+      in.keyed_substeps=std::max(in.keyed_substeps,steps);
+    }
+  }
   if (catalog)
     *catalog = std::move(known);
   return in;

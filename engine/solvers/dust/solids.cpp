@@ -89,7 +89,7 @@ struct Solids::Data {
     Vec3 point, normal;
   };
   const Body *cast(Vec3 a, Vec3 b,
-                   const std::function<bool(size_t)> &accept, Contact &contact) const {
+                   const std::function<bool(size_t)> &accept, Contact &contact, float start) const {
     auto &[fraction, point, normal] = contact;
     AABox path(Vec3::sMin(a,b), Vec3::sMax(a,b));
     const Body *solid = nullptr;
@@ -109,10 +109,19 @@ struct Solids::Data {
         return pose.Multiply3x3Transposed(p-pose.GetTranslation());
       };
       int steps = int(body.intermediate.size()) + 1;
-      Vec3 start_local = local(body.from, a);
+      // A newly emitted tracer traverses only the remaining collider path.
+      int first = std::min(steps-1, int(start*steps));
+      float t = start*steps-first;
+      auto &pose = body.at(first);
+      Vec3 start_local = local(pose, a);
+      if (t > 0) {
+        auto &next = body.at(first+1);
+        auto rotation = pose.GetQuaternion().SLERP(next.GetQuaternion(), t);
+        start_local = rotation.Conjugated() * (a - lerp(pose.GetTranslation(), next.GetTranslation(), t));
+      }
       float begin = 0;
-      for (int k = 0; k < steps && begin <= fraction; ++k) {
-        float finish = float(k+1)/steps;
+      for (int k = first; k < steps && begin <= fraction; ++k) {
+        float finish = (float(k+1)/steps-start)/(1-start);
         Vec3 target = local(body.at(k+1), k+1 == steps ? b : lerp(a,b,finish));
         RayCast ray(start_local, target-start_local);
         RayCastResult hit;
@@ -350,9 +359,9 @@ void Solids::visit_bounds(const AABox &path, const std::function<void(const AABo
 }
 
 bool Solids::crossing(const Vec3 &from, const Vec3 &to, Hit &hit,
-                      const std::function<bool(size_t)> &accept) const {
+                      const std::function<bool(size_t)> &accept, float start) const {
   Data::Contact contact;
-  auto *body = data->cast(from, to, accept, contact);
+  auto *body = data->cast(from, to, accept, contact, start);
   if (!body) return false;
   hit = {body->owner, contact.fraction, body->to * contact.point, body->to.Multiply3x3(contact.normal)};
   return true;

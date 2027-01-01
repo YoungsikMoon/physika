@@ -881,6 +881,28 @@ def motors_and_tracks(run):
     run.success(replace(world, scale=1e-30), body, passive, replace(motor, axes="1 1 0 0 0 0"),
                 ("joint", 2, "C", 1, 1, 0, 0, "1 1 1e9 0 0 0"), ("gravity", 2, (0, 0, -10), 1))
 
+    # Change both motors on a heavy load and resume with unlimited
+    # drive active. Changing the time step rebuilds both limits.
+    load = replace(body, settings="1000000 0 0 0 0 0 0 0 0 1 .4 .5")
+    clock = World((0, 0, 0), 240, 1, 10, 1, 1, 7)
+    for limit in ("1e9", "inf"):
+        run.success(clock, load, passive, replace(motor, axes=f"1 2 {limit} 1 -4 {limit}"),
+                    ("joint", 3, "C", 1, 1, 0, 0, "1 0 0 1 0 0"),
+                    ("joint", 4, "C", 1, 1, 0, 0, f"1 -3 {limit} 1 5 {limit}"),
+                    ("gravity", 6, (0, 0, 0), .5))
+        take = codec.Reader(run.output)
+        speeds = np.array([[np.frombuffer(take.column(t, "pieces", key), "<f4")[0] for key in ("v", "w")]
+                           for t in range(1, 7)])
+        if limit == "1e9":
+            assert np.allclose(speeds, [[2, -4]] * 2 + [[-3, 5]] * 4), speeds
+            reference = speeds
+        else:
+            assert np.allclose(speeds, reference), speeds
+
+    for bad in ("nan", "-inf", "-1", "1.1e9"):
+        result = run(clock, load, passive, motor, ("joint", 3, "C", 1, 1, 0, 0, f"0 0 0 1 1 {bad}"))
+        assert result.returncode == 1 and "invalid motor" in result.stderr, result
+
     # Turn 90 degrees around Y, brake, then drive world Z (locked) or X
     # (free). A body-relative swing lock would swap the two responses.
     y_axis = "0 0 2 0 0 .70710678 .70710678 1 1 1"

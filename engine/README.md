@@ -129,7 +129,8 @@ No effect setup is required. Declare `linear_impulse` as f32x3, unit
   toward b, and `v` incoming point velocity of a minus b in m/s.
   For discrete contacts project the midpoint of the patch centroids
   along N onto the static body's contact plane, or a's if neither is static.
-  The earliest patch supplies the geometry, with ties ordered by point,
+  At startup use the incoming patch and its centre of pressure.
+  Otherwise the earliest patch supplies the geometry, with ties ordered by point,
   normal, impulse and velocity.
 * For ending tick k = `tick`, time is T[k−1] + `frac` × (T[k] − T[k−1]).
   Discrete contacts use the start of the detecting substep. A resolved
@@ -144,9 +145,10 @@ a touching or loaded patch, resolved cast or recovery impulse ends the episode. 
 existing episode, the closest point counts as touching within penetration slop.
 Sleeping pairs retain their episode. The solver checkpoints this state.
 A pair can produce multiple rows in a tick after intervening separation.
-Tick zero has no impacts. Pairs already touching at initialization or load
-start inside an episode and stay silent until they separate and return.
-There is no closing-speed threshold. Restore preserves ongoing episodes.
+Tick zero has no impacts. A pair already touching at load reports an
+onset in the first substep only when a closing patch receives a normal
+impulse. Closing uses incoming point velocity before gravity, so resting
+support stays silent. Restore preserves ongoing episodes.
 
 Kind 0 remains fracture. Kind 4 carries contact emission samples for
 debris and dust from solved crushing impacts. A sustained slide by itself
@@ -221,6 +223,8 @@ Pass the block reader to both `vs_load` and `vs_advance`. Check `table`, `name`,
 
 ### Joint frames, limits and contact rules
 
+For each enabled linear or angular motor, positive infinity in `rigid.motor_impulse` removes the impulse limit, including in `rigid.joint` changes.
+
 ABI 2 hosts can use the [joint scene](tests/joints.vsim/manifest.json) as a
 schema example. In the feature release after 0.2.0, omit both
 `rigid.anchor_P` and `rigid.anchor_orient` to author two independent frames.
@@ -261,6 +265,11 @@ The manifest's `rigid` object accepts `friction_combine` and
 accepts `average`. Friction inputs are finite and nonnegative. Only the
 Bullet product rule caps the combined friction at 10. Restitution inputs
 are in [0, 1]. Rules apply to individual pieces and compound contacts.
+
+At restitution 1 a swept impact can show a small rise in mechanical
+energy between consecutive samples under gravity. Gravity changes the
+velocity for the whole substep before the sweep stops the body at impact.
+Use a smaller substep to reduce this timing error when measuring rebounds.
 
 ### Declared forces
 

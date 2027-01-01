@@ -44,7 +44,7 @@ use the cloth library.
 Hard welds, plastic cages, growing cracks and permanent folds still use the earlier solver.
 Ordinary sheets use the same library as the [Blender modifier](cloth.md).
 
-For hard welds on the processor, keep the whole bake within 2,048 vertices and
+For hard welds on the processor (CPU), keep the whole bake within 2,048 vertices and
 4,096 triangles, with no static or prescribed rigid colliders or force fields.
 Count both copies of each vertex where Physika splits the seam. A bake that
 exceeds either limit needs a usable Metal or Vulkan GPU.

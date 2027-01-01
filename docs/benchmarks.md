@@ -1,12 +1,13 @@
 # Benchmarks
 
-[Cloth](#cloth-against-blender) and [soft bodies](#soft-bodies-against-blender) were measured with the Physika 0.4 solvers in December 2026.
-Everything else on this page comes from 0.3.0 and predates the 0.4.0 bending and collision changes. Measure your own scene before you estimate a bake budget.
+[Water](#liquid-against-mantaflow) uses 0.6 development builds on different
+machines. [Cloth](#cloth-against-blender) and [soft bodies](#soft-bodies-against-blender)
+use the 0.4 solvers from December 2026. The other timings come from 0.3.0.
 
-The older Blender 5.2.1 measurements come from development builds. Each table
-compares the same shot on the same host. Times exclude rendering. A ratio of
-2× means Physika took half the native bake time. Start with the
-[short scenes](#default-scenes) to see how startup affects a first bake.
+Times exclude rendering. In the older comparisons both solvers ran on
+the same host. Some used development builds of Blender 5.2.1. A ratio of
+2× means Physika took half the native bake time. See the
+[short scenes](#default-scenes) for the cost of starting a bake.
 
 ## Cloth against Blender
 
@@ -220,24 +221,61 @@ There is no such table for hair yet.
 
 ## Liquid against Mantaflow
 
-At 12 cm spacing the three shots ran **1.9–2.4× as fast as Mantaflow**.
-Each time is the median of three runs with alternating solver order. The
-ratio divides Mantaflow's median by Physika's. All 18 pairs completed.
+**Seconds per frame**, including simulation, surface mesh, spray, foam,
+bubbles and cache writes. A 0.6 development build of Physika ran at
+[Standard](water.md#choosing-quality) on an NVIDIA L4 with six AMD EPYC 7R13
+CPU threads. Blender 5.2.1 LTS ran Mantaflow on four AMD EPYC 9R14 CPU
+threads, eight for the glass. The runs used different shared Linux machines.
 
-| Host | Shot | Physika (s) | Mantaflow (s) | Ratio |
-| --- | --- | ---: | ---: | ---: |
-| Apple M2 Pro | Dam break | 1.608 | 3.333 | 2.07× |
-| Apple M2 Pro | Crate splash | 4.892 | 9.753 | 1.99× |
-| Apple M2 Pro | Pour | 3.019 | 5.870 | 1.94× |
-| NVIDIA L4 | Dam break | 2.784 | 6.594 | 2.37× |
-| NVIDIA L4 | Crate splash | 7.650 | 18.559 | 2.43× |
-| NVIDIA L4 | Pour | 4.912 | 11.591 | 2.36× |
+| Scene | Cell (mm) | Frames judged | Physika | Mantaflow |
+| --- | ---: | --- | ---: | ---: |
+| Glass pour | 1.6667 | 5, 32 | 13.41 | 25.06 |
+| Ball into pool | 15.625 | 5, 10 | 13.56 | 10.81 |
+| Gate | 6.9444 | 8, 18 | 38.29 | 52.82 |
+| Boat | 50 | 10, 34 | 4.21 | 6.56 |
+| Crates | 24.306 | 14, 20 | 9.21 | 19.68 |
+| Mill | 11.806 | 10, 34 | 20.56 | 14.21 |
+| River with rocks | 18.75 | 24, 48 | 41.98 | 22.10 |
+| Beach | 145.83 | 49, 77 | 11.03 | 10.96 |
 
-We timed simulation and surface meshing. Both solvers followed prescribed
-collider motion. [Two-way coupling](standalone.md#bake-liquid), where water
-pushes a floating body, adds work outside this comparison. The Mac used six
-threads and Linux used the available CPU count. Changing spacing can change
-both the cost and the splash. Spray, foam and bubble counts differ between solvers.
+Physika baked the glass, gate, boat and crates faster. The beach took about
+the same time in both. Blender baked the other three faster. Physika took
+about 1.9 times as long on the river over frames 1–48, 1.4 times as long
+on the mill and 1.3 times as long on the pool.
+
+**What we matched.** Both used 288 divisions along the longest side, 24 fps
+and one metre per Blender unit. We kept the same geometry, starting fill,
+inlets, drains, gravity and closed sides. Equal settings can give different
+amounts of water. In this setup Blender's river carried less water.
+
+* In the pool, gate, crates and mill, Physika calculated how the water
+  moved the bodies. Mantaflow followed those paths with one key per frame.
+  Its time excludes making the paths. Motion between keys can differ.
+* Mantaflow used FLIP at 0.97, adaptive steps with CFL 2 and 1 to 8 steps
+  per frame. The glass used 1 to 4. Its narrow stream is sensitive to that
+  limit. Mesh upres was 3, particle radius 2 and secondary upres 1.
+  Mantaflow took 10 extra collision samples per frame for the ball and
+  4 for the boat.
+* We timed frames through the last still. The pool timing ran through
+  frame 14. For Physika we added mean simulation time per solved frame
+  to mean surface time per output frame.
+  Some simulations ran one extra frame for motion blur. Checkpoints,
+  restarts, rereading spray history and checks during surface generation
+  count. Waiting for a card, transferring files and rendering do not.
+
+**How we judged the pictures.** We used the same camera, light, exposure,
+motion blur settings and water materials in Cycles. The crate stills use
+the updated surface step. Mantaflow supplied separate
+spray, foam and bubble samples without individual drop sizes. We drew one point
+per sample with a radius of 0.04885 cell. Physika used its own drop sizes,
+films and mist.
+
+AI judges compared two unlabelled stills per scene in four blind
+rounds. They looked at stills only. They preferred Physika for the glass,
+pool, gate, mill, river and beach in all four rounds. Crates and boat were
+even, with two of four votes for each solver. In the boat scene Blender
+showed more foam behind the stern and finer ripples. Physika showed a
+clearer bow wave.
 
 ## Default scenes
 

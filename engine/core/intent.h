@@ -48,6 +48,11 @@ struct MeshFlow {
     sample[14]=float(mode);
   }
 };
+struct LiquidTimesteps {
+  float cfl;
+  int minimum, maximum;
+  bool adaptive=true;
+};
 struct Whitewater {
   uint32_t types = 7; // spray, foam, bubbles
   float airMin = 5, airMax = 20, crestMin = 2, crestMax = 8, energyMin = 1, energyMax = 5;
@@ -69,12 +74,15 @@ struct Record {
   uint32_t closed = 0;
   float buoyancy = 1, heatLift = 1;
   Whitewater whitewater;
+  std::optional<LiquidTimesteps> timesteps;
 };
 struct Prototype {
   Hash collision;
   std::optional<Hash> mesh;
   Vec3 com{};
   std::array<float, 9> inertia{};
+  // Coupled scenes can use a different obstacle from the rigid proxy.
+  std::optional<Hash> fluid{};
 };
 struct Shape {
   std::string kind;
@@ -129,5 +137,6 @@ struct Intent {
   Assets assets;
   std::vector<std::string> slots;
   Hash initial_key{};
+  uint32_t keyed_substeps=0;
 };
 } // namespace physika::core

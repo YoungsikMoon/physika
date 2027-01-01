@@ -81,4 +81,5 @@ inline bool smoke_vorticity(float v) { return v >= 0.0f && v <= 100.0f; }
 inline bool smoke_amount(float v) { return v >= 0.0f && v <= 100.0f; }
 inline bool smoke_voxel(float v) { return v >= 0.01f && v <= 1.0f; }
 inline bool smoke_turbulence(float v) { return v >= 0.0f && v <= 10.0f; }
+inline bool liquid_voxel(float v) { return v >= 0.0001f && v <= 1.0f; }
 }

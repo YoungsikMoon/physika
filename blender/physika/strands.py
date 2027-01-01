@@ -76,23 +76,71 @@ def fibre(own, mass=1., stiff=1., air=1.):
     return f
 
 
-def air_factor(f, roots, stands):
-    """Interpolate from a single fibre to the groom calibration as the roots get closer."""
+def air_factor(f, point, first, stands):
+    """Estimate fibre spacing locally where the moving part of each guide meets the air."""
     single = .5 * 8.13 * 1.8e-5 # Kida's transverse resistance at Reynolds number 1
-    if len(roots) == 1:
-        return single / DRAG if stands == 1 else 1.
-    tree = KDTree(len(roots))
-    for i, p in enumerate(roots):
-        tree.insert(p, i)
-    tree.balance()
-    apart = math.fsum(tree.find_n(p, 2)[1][2] for p in roots) / len(roots)
-    # Over a fibre response time tau, momentum diffuses about sqrt(4 nu tau)
-    # on either side in air. Estimate how much of the root patch that covers.
+    # On a swinging strand speed grows with distance from the root. Linear
+    # drag then acts two thirds of the way along it. Use arc length so extra
+    # keys near the root don't move the sample. The groom can fan out or taper.
+    length = np.linalg.norm(np.diff(point, axis=0), axis=1)
+    length[first[1:-1] - 1] = 0
+    s = np.concatenate(([0.], np.cumsum(length, dtype=np.float64)))
+    # A rendered child can be cut all the way back to its root.
+    total = s[first[1:] - 1] - s[first[:-1]]
+    bases = first[:-1][total > 0]
+    if len(bases) < 2:
+        return np.array([single / DRAG])
+    at = s[bases] + (2. / 3.) * total[total > 0]
+    i = np.searchsorted(s, at) - 1
+    p = point[i] + (point[i + 1] - point[i]) * ((at - s[i]) / length[i])[:, None]
+
+    def tree(samples):
+        t = KDTree(len(samples))
+        # Blender 4.5 picks a pivot from the end. A row in X order
+        # takes quadratic time to balance. Give every ordering of this
+        # groom the same shuffled pivots, including at the moving ends.
+        order = np.lexsort(samples.T[::-1])
+        np.random.default_rng(0).shuffle(order)
+        for j in order:
+            t.insert(samples[j], j)
+        t.balance()
+        return t
+
+    # Use up to six neighbours as for volume. Keep a distant clump out
+    # by stopping at a gap wider than the current root patch.
+    roots = point[bases]
+    start, end = tree(roots), tree(p)
+    k = min(7, len(p))
+    hits = np.array([[(j, r) for _, j, r in start.find_n(x, k)] for x in roots])
+    d = hits[:, 1:, 1]
+    together = d[:, 1:] <= 2 * d[:, :-1]
+    # A coincident pair needs the next neighbour to estimate pitch.
+    # Three or more already make a patch. Measure their spread directly
+    # instead of multiplying it by zero over a distant root's radius.
+    if k > 2:
+        together[:, 0] |= d[:, 0] == 0
+    count = 1 + np.cumprod(together, axis=1).sum(axis=1)
+
+    # Estimate spacing with the second neighbour. It is still one step
+    # away at a corner of a square grid and tolerates coincident pairs
+    # on particle emitters. Scale by the spread of the whole patch.
+    row = np.arange(len(p))
+    radius = d[row, count - 1]
+    spread = np.array([end.find_n(x, k)[n][2] for x, n in zip(p, count)])
+    pitch = d[row, np.minimum(2, count) - 1]
+    spacing = spread * np.divide(pitch, radius, out=np.ones_like(radius), where=radius > 0)
+    # Neighbours share the air. Average locally, tapering to zero weight
+    # at the edge so tied neighbours can be returned in any order.
+    local = spacing[hits[:, :, 0].astype(int)]
+    weights = np.maximum(0., radius[:, None]**2 - hits[:, :, 1]**2)
+    patch = np.divide((weights * local).sum(1), weights.sum(1), out=spacing, where=radius > 0)**2
+
+    # Air momentum diffuses about sqrt(4 nu tau) on either side during
+    # one fibre response time. The drawn fibres share the guide's area.
     tau = f['density'] * math.pi * (.5 * f['diameter']) ** 2 / single
-    area = 16 * 1.5e-5 * tau * stands
-    if area >= apart ** 2:
-        return 1.
-    return (single + (DRAG - single) * area / apart ** 2) / DRAG
+    area = 16 * 1.5e-5 * tau
+    fraction = area / np.maximum(area, patch / stands)
+    return single / DRAG + (1 - single / DRAG) * fraction
 
 
 def turned(a, b, c):
@@ -169,13 +217,13 @@ class Groom(cloth.Read):
             self.seek(self.first)
             self.about() # with keyframes the settings are those of the first frame, wherever the timeline stands
             self.seconds = (cloth.CLOCK if self.own.clock else 1 / self.fps) * self.speed
+            self.lock_air = None
             self.draw()
             enabled = [o for o in dict.fromkeys(cloth.shown(context.view_layer.layer_collection)) if not o.hide_viewport]
             self.bodies = [(o, self.met(o), by) for o, by in cloth.bodies([o for o in enabled if o not in self.grown()], self.only)] if self.meets else []
             if any(cloth.switched(o) for o, _, _ in self.bodies):
                 raise Refused("A body's Collision is switched by keyframes. Hair can't follow that yet: clear them.")
             self.fields = cloth_fields.Fields(enabled, self, self.copies, self.walls)
-            self.under()
             self.rests(obj, mod) # or Blender's own hair is computed on the way
         except BaseException:
             self.close()
@@ -201,17 +249,75 @@ class Groom(cloth.Read):
         """Objects that are no body to the hair but, perhaps, its skin."""
         return self.obj,
 
-    def under(self):
-        """The object whose mesh is the skin."""
-        self.skin = before_modifier(self.obj, self.obj.modifiers.find(self.mod.name), self, self.copies)
-        for m in [m for m in self.skin.modifiers if m.type == 'PARTICLE_SYSTEM']:
-            self.skin.modifiers.remove(m)
-        self.skin.hide_viewport = False
-
     def draw(self):
-        """The hair as it was combed, in the world at the first frame: there Blender shows it so, dynamics or not."""
+        """Read the combed guides and keep a copy of the skin below the hair."""
         go_to(self.scene, self.first)
         e = self.obj.evaluated_get(self.evaluated())
+        particles = e.modifiers[self.mod.name].particle_system.particles
+        lock = self.fibre['air'] and self.stands > 1 and sum(p.is_exist for p in particles) == 1
+        # Blender can collapse hidden guides to a point. Read the whole
+        # groom on the copy whenever the display percentage hides any.
+        sample = lock or self.settings.display_percentage < 100
+        at = self.obj.modifiers.find(self.mod.name)
+        if not sample:
+            self.guides(e)
+        self.skin = before_modifier(self.obj, at + 1 if sample else at, self, self.copies)
+        self.skin.hide_viewport = False
+        if sample:
+            self.sample(at, lock)
+        for m in [m for m in self.skin.modifiers if m.type == 'PARTICLE_SYSTEM']:
+            self.skin.modifiers.remove(m)
+
+    def sample(self, at, lock):
+        """Read every guide on the skin copy. Only a single guide
+        needs its children to measure the width of the lock."""
+        settings = self.settings.copy()
+        try:
+            mod = self.skin.modifiers[at]
+            mod.show_viewport = True
+            mod.particle_system.settings = settings
+            mod.particle_system.use_hair_dynamics = False
+            settings.display_percentage = 100
+            # Reading the guide keys needs no tessellated display paths.
+            settings.display_method = 'RENDER' if lock else 'NONE'
+            settings.child_percent = settings.rendered_child_count if lock else 0
+            if lock:
+                settings.display_step = settings.render_step
+            e = self.skin.evaluated_get(self.evaluated())
+            self.guides(e)
+            if not lock or self.stub[0]:
+                return
+            ps = e.modifiers[at].particle_system
+            # co_hair returns (0, 0, 0) beyond the cached tip. At the
+            # origin, ask for that key in a translated frame as well.
+            # Only a missing key gives zero in both frames.
+            frame = bpy.data.objects.new('Hair coordinates', None)
+            try:
+                matrix = e.matrix_world.copy()
+                matrix.translation.x = -1. if matrix.translation.x > 0 else 1.
+                frame.matrix_world = matrix
+                paths = [self.drawn]
+                for i in range(len(ps.child_particles)):
+                    child, path = len(ps.particles) + i, []
+                    while True:
+                        v = ps.co_hair(object=e, particle_no=child, step=len(path))
+                        if not any(v) and not any(ps.co_hair(object=frame, particle_no=child, step=len(path))):
+                            break
+                        path.append(v)
+                    if len(path) > 1:
+                        paths.append(path)
+                self.measure_lock(np.vstack(paths), [len(path) for path in paths])
+            finally:
+                bpy.data.objects.remove(frame)
+        finally:
+            self.skin.modifiers.remove(self.skin.modifiers[at])
+            bpy.data.particles.remove(settings)
+
+    def measure_lock(self, x, counts):
+        first = np.concatenate(([0], np.cumsum(counts)))
+        self.lock_air = air_factor(self.fibre, (x - x[0]) * self.metres, first, 1.).mean()
+
+    def guides(self, e):
         # A texture under Density takes hairs out that stay in the list all the same. Blender's hair cache has no rows for them.
         hairs = [p for p in e.modifiers[self.mod.name].particle_system.particles if p.is_exist]
         count = np.array([len(p.hair_keys) for p in hairs], 'i4')
@@ -238,12 +344,13 @@ class Groom(cloth.Read):
         new = step > 1e-6
         new[first[:-1]] = True
         n = np.add.reduceat(new, first[:-1])
-        end = np.cumsum(n + (n < 2)) # with the stubs' tips
+        self.stub = n < 2
+        end = np.cumsum(n + self.stub) # with the stubs' tips
         begin = np.concatenate(([0], end[:-1]))
         self.of = np.cumsum(new) - 1 + np.repeat(begin - np.concatenate(([0], np.cumsum(n)[:-1])), np.diff(first))
         self.point, self.solved = np.empty((end[-1], 3)), np.concatenate(([0], end)).astype('i4')
         self.point[self.of[new]] = x[new]
-        self.point[begin[n < 2] + 1] = x[first[:-1][n < 2]] + np.array([0, 0, .001 / self.metres])
+        self.point[begin[self.stub] + 1] = x[first[:-1][self.stub]] + np.array([0, 0, .001 / self.metres])
 
     def look(self, frame):
         self.graph = graph = self.evaluated()
@@ -276,9 +383,17 @@ class Groom(cloth.Read):
         q = dict(first=first, point=self.local(self.point), fibre=self.fibre, hold=hold, gap=own.gap * self.metres,
                  gravity=np.array(self.scene.gravity) * self.heeds.gravity * self.metres * self.scene.use_gravity)
         q['stands_for'] = np.full(len(first) - 1, float(self.stands))
-        if self.fibre['air']:
-            factor = air_factor(self.fibre, q['point'][first[:-1]], self.stands)
-            q['fibre'] = dict(self.fibre, air=self.fibre['air'] * factor)
+        if self.fibre['air'] and not self.stub.all():
+            # The solver needs a second point even on a collapsed guide.
+            # Those synthetic segments displace no air around real hairs.
+            points, starts = q['point'], first
+            if self.stub.any():
+                counts = np.diff(first)
+                points = points[np.repeat(~self.stub, counts)]
+                starts = np.concatenate(([0], np.cumsum(counts[~self.stub])))
+            factors = np.ones(len(self.stub))
+            factors[~self.stub] = self.lock_air if self.lock_air is not None else air_factor(self.fibre, points, starts, self.stands)
+            q['fibres'] = [dict(self.fibre, air=air) for air in self.fibre['air'] * factors]
         if self.pins > 0:
             q['stay'] = np.zeros(first[-1])
             q['stay'][self.of] = self.pins * self.weight
@@ -309,7 +424,8 @@ class Locks(cloth.Take):
     def files(self, frame, x, v, held):
         rows = []
         for k, off in (x, self.place), (v, 0):
-            a = np.empty((len(x) + len(self.root), 3), '<f4')
+            # Blender keeps every drawn key, including those the solver merged.
+            a = np.empty((len(self.of) + len(self.root), 3), '<f4')
             k = k[self.of] / self.metres + off
             a[self.rows], a[self.extra] = k, 2 * k[self.root] - k[self.root + 1]
             rows.append(a.tobytes())
@@ -490,7 +606,7 @@ def baked(scene):
                 yield obj, system.name, c.frame_start, min(cloth.reach(c), end(c)), end(c)
         if obj.type == 'CURVES' and (mod := strands_curves.modifier(obj)):
             b = mod.bakes[0]
-            yield obj, obj.name, b.frame_start, min(cloth.end_of(b.directory), b.frame_end), b.frame_end
+            yield obj, obj.name, b.frame_start, min(strands_curves.through(mod), b.frame_end), b.frame_end
 
 
 def free(obj):

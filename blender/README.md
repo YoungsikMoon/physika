@@ -16,7 +16,7 @@ Select the ZIP in Preferences → Add-ons → menu → Install from Disk and ena
 
 ## Use
 
-See [particles and bake fixes](../docs/particles.md), [cloth](../docs/cloth.md) for pinned meshes and [game engines](../docs/game-engines.md) for export.
+See [water in Blender](../docs/water.md), [particles and bake fixes](../docs/particles.md), [cloth](../docs/cloth.md) for pinned meshes and [game engines](../docs/game-engines.md) for export.
 To apply a force at every substep, call `v.force(ball, "-inputs.k * p.velocity", inputs={"k": 2})`
 on an active rigid body before baking. See [force programs](../docs/standalone.md#apply-forces).
 
@@ -305,9 +305,10 @@ Presets include concrete_dust, wood_dust, glass_dust, debris_dust, demolition_du
 
 One stationary axis-aligned box without a rigid body. Set inflow=1 and a nonzero velocity for a continuous inlet.
 
-Native animated meshes from the world bake. Liquid pressure and viscous shear act on dynamic rigid bodies, whose motion displaces the liquid.
+Finished meshes stream from physika_water_* with Physika enabled. Liquid pressure and viscous shear act on dynamic rigid bodies, whose motion displaces the liquid.
+To avoid an air gap, the render mesh slightly overlaps solid walls. For a film one fifth of a voxel deep this adds about 0.5% to its mesh volume. The solver reports the original water volume.
 
-Presets include water, honey, mud. Water, with 24 voxels along the longest dimension.
+Presets include water, honey, mud. Water, with 24 voxels along the longest dimension and an automatic minimum width of 1 cm.
 
 | Preset | density (kg/m³) | viscosity (m²/s) |
 | --- | --- | --- |
@@ -317,11 +318,74 @@ Presets include water, honey, mud. Water, with 24 voxels along the longest dimen
 
 | Override | Unit | Range | Defaults in preset order |
 | --- | --- | --- | --- |
-| voxel | m | 0.01–1 | size, size, size |
+| voxel | m | 0.0001–1 | size, size, size |
 | inflow | 0 or 1 | 0–1 | 0, 0, 0 |
 | vx | m/s | -100–100 | 0, 0, 0 |
 | vy | m/s | -100–100 | 0, 0, 0 |
 | vz | m/s | -100–100 | 0, 0, 0 |
+
+### Wetness
+
+[Bake the water and select the surfaces to wet](../docs/water.md#whitewater-and-wet-surfaces).
+To include fractured timber, select the original or its pieces. In Object Mode,
+choose **Bake Wetness**, check the estimate and confirm. Press **Esc** to cancel.
+A failed or cancelled rebake keeps the previous result. Undo restores it in one step.
+
+Drying follows the recorded time between liquid frames, including empty frames.
+Beyond the last one it uses the last interval. This needs at least two liquid
+frames. Older takes without timing need a fresh liquid bake.
+
+The Wetness modifier reads the live mesh, including shape keys, armatures and render
+modifiers. Wetness adds simple subdivision on coarse surfaces only when the result fits
+within 200,000 quads per receiver. This limit follows the live render detail and leaves
+denser meshes intact. Keep vertex order and connectivity stable during the bake. A render
+modifier that changes point or corner counts samples the nearest baked face within the
+contact range. More distant copies stay dry. Geometry visible only at render time receives
+no independent contact test. Detailed cuts appear wherever Fracture surface is enabled.
+
+Spray wets every face and vertex touched by the drop on the exposed side of a surface.
+The film tapers across the cut edges, up to one cell past the drop.
+
+Bulk water wets nearby vertices on the faces meeting at the nearest contact
+point. The closest corner receives the hit. The lengths of its two adjacent edges
+set how far the hit spreads. A narrow stream can therefore leave a wider trace.
+On a 10 m square made from one quad, the default settings give 256 faces across,
+about 39 mm each. A 20 mm stream inside one row leaves a 39 mm band of full contact,
+tapering to zero over another 39 mm on each side. A stream straddling two rows wets
+both. The stain can spread farther as film drains.
+On a long face with a clipped corner, one hit can wet the entire face.
+
+Use local, editable receivers owned by one scene. A local object can use a linked mesh
+and materials. Make collection instances real and realize Geometry Nodes instances first.
+
+The modifier assigns material copies on the evaluated surface, including materials assigned
+by upstream Geometry Nodes. Other objects keep their original shaders. Edits to a wet copy
+survive rebaking while its original material stays assigned. Assigning a different material
+starts a new copy. To rebuild from edits to the original shader, clear wetness first.
+Early development bakes recorded object-linked materials by slot alone. Rebake these
+once before changing slot assignments so the source identities are recorded.
+
+On a copy with an unanimated Principled BSDF connected directly to Material
+Output, the **Wetness** shader group controls **Wet brightness**, **Film roughness** and
+**Relief (mm)**. Look for the copy in the modifier’s Geometry Nodes tree. For custom shaders,
+use a Geometry **Attribute** node named `liquid.wetness` and **Separate Color** on its Color
+output. Red gives absorbed moisture, green the mobile film and blue current bulk contact.
+All three range from 0 to 1. Rebake after changing materials, geometry, motion, timing or liquid.
+
+Save the project and keep each [water folder](../docs/bake-with-physika.md#moving-a-liquid-bake)
+with it. Enable Physika on render machines. Playback loads one wetness frame per receiver,
+including after a seek. Allow up to 24 bytes per sampled point per frame plus file overhead,
+about 288 MB on disk for 100,000 points over 120 frames. The project stores one
+triangulated reference mesh per receiver to interpolate the samples at render time.
+The estimates cover receiver geometry and working buffers. Allow extra RAM and time
+for liquid, modifiers and scene evaluation. Rebaking needs space for a new copy. Clear and Undo leave published folders on
+disk so saved copies and earlier bakes can still play.
+
+**Clear** on a selected receiver removes its wetness along with its other selected bakes.
+Clearing the last liquid removes wetness throughout the scene. Original material slots
+and collision meshes stay intact. In Python, `v.bake_wetness([wall, board], reach=.005)`
+sets the contact range in scene units and returns the estimates. Keep the range smaller
+than gaps that should stay dry. Coarse liquid surfaces and splashes between ticks can miss.
 
 ### Chip playback
 
@@ -345,6 +409,12 @@ chips over 200 frames use 4.8 GB. Allow space for both the temporary engine outp
 the PC2 files during baking. The engine supports up to 4,194,304 moving chips at once.
 Clear and rebake leave published caches on disk so older saves and backups still play.
 Use Remap Relative on Save As and archive referenced folders with the project.
+
+### Liquid quality
+
+See [choosing quality](../docs/water.md#choosing-quality) for the three
+presets and their costs. For scripts and the command line, see
+[Blender Python](../docs/water.md#blender-python).
 
 ### Volume playback
 

@@ -51,6 +51,10 @@ class BPLayerInterfaceImpl final : public BroadPhaseLayerInterface {
 };
 class ObjectVsBroadPhaseLayerFilterImpl : public ObjectVsBroadPhaseLayerFilter {
  public:
+  const Settings *mesh_settings = nullptr;
+  float GetMeshStep(BroadPhaseLayer layer) const override {
+    return layer == BPLayers::NON_MOVING && mesh_settings ? mesh_settings->step_seconds() : 0;
+  }
   bool ShouldCollide(ObjectLayer a, BroadPhaseLayer b) const override {
     return a == Layers::NON_MOVING ? b == BPLayers::MOVING : true;
   }
@@ -189,6 +193,9 @@ struct Solver::State {
   void index_statics();
   bool near_static(Vec3 origin, Vec3 delta, float fraction) const;
   std::vector<ConstraintRec> cons;
+  // Candidate supported velocity rows. Sampled settings replace the
+  // constraint in its original slot and breakage changes its live bit.
+  std::vector<std::pair<uint32_t,size_t>> support_slots;
   struct Break { size_t link; int64_t tick; };
   std::vector<Break> breaks;
   std::vector<size_t> closed_welds;
@@ -212,7 +219,11 @@ struct Solver::State {
   std::vector<Resize> resizing;
   // Only animated resizing creates intermediate geometry within a tick.
   std::vector<RefConst<Shape>> collider_shapes;
+  void wake_neighbors(BodyID id, AABox affected);
   void reshape(size_t i);
+  int prepared=-1;
+  void move_tracks(float u,bool followers);
+  std::pair<RVec3,Quat> target(size_t i,float u) const;
   void resize_step(float fraction);
   void apply_changes(int frame);
   ConstraintRec make_constraint(LinkSetup c, size_t a, size_t b, float dt);

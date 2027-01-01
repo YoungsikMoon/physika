@@ -207,6 +207,8 @@ def write(path, world, *rows):
         xf = poses[k]
         rel = offsets[k] if offsets is not None else (0, 0, 0, 0, 0, 0, 1, 1, 1, 1)
         return xf[:3], xf[3:7], xf[7:10], xf[10] if len(xf) == 11 else 1, rel[:3], rel[3:7], rel[7:]
+    for friction, restitution in groups["contact"]:
+        w.manifest["rigid"].update(friction_combine=friction, restitution_combine=restitution)
     w.write(path, pose_sample)
     return recorded
 

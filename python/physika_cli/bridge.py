@@ -47,7 +47,7 @@ def inspect_install(repair):
                 engine=str(engine), engine_present=present, engine_runnable=runnable)
 
 
-def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
+def process(source, output=None, frames=None, *, overwrite=False, cloth=None, quality=None):
     if 'FINISHED' not in bpy.ops.wm.open_mainfile(filepath=source):
         raise RuntimeError(f"Cannot load {source}")
     if command == "inspect":
@@ -68,6 +68,9 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
     if cross_drive and 'FINISHED' not in bpy.ops.file.make_paths_absolute():
         raise RuntimeError(f"Cannot resolve paths in {source}")
 
+    # Older installed extensions predate the sharing retry.
+    retry = getattr(getattr(addon, "physika_vsim", None), "retry_sharing", lambda op, *args: op(*args))
+
     def windows_output(*args):
         with subprocess.Popen([addon.ENGINE, *args, target], stderr=subprocess.PIPE) as proc:
             try:
@@ -81,16 +84,21 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
                 message = error.decode(errors="replace").strip()
                 if message.startswith("ERROR {"):
                     message = json.loads(message[6:])["message"]
-                raise addon.Error("bake", "output_path", message or f"Cannot publish {output}",
-                                  "Close programs using the destination or choose another writable output folder.")
+                error = addon.Error("bake", "output_path", message or f"Cannot publish {output}",
+                                    "Close programs using the destination or choose another writable output folder.")
+                # windows_output.h reports ERROR_SHARING_VIOLATION separately.
+                if message.startswith("Bake output is in use."):
+                    error.winerror = 32
+                raise error
 
     def save(result, commit_dust=lambda: None):
-        cache = scene.rigidbody_world.point_cache if cloth is None else None
-        if cloth is None and (not cache.is_baked or cache.use_disk_cache or not scene.rigidbody_world.enabled):
+        world = cloth is None and quality is None
+        cache = scene.rigidbody_world.point_cache if world else None
+        if world and (not cache.is_baked or cache.use_disk_cache or not scene.rigidbody_world.enabled):
             raise RuntimeError("Missing embedded rigid body bake")
         print("Saving", output, flush=True)
         resources = (addon.bake_resources(scene, result["bodies"], saving=True)
-                     if cloth is None and hasattr(addon, "bake_resources") else nullcontext())
+                     if world and hasattr(addon, "bake_resources") else nullcontext())
         with resources:
             # Save a sibling copy so relative assets resolve exactly as they
             # will after publication. Never let Blender rotate the live file.
@@ -111,7 +119,7 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
                     if not overwrite:
                         try:
                             if sys.platform == "win32":
-                                stage.rename(target)  # Windows rename refuses an existing file.
+                                retry(stage.rename, target)  # Windows rename refuses an existing file.
                             else:
                                 target.hardlink_to(stage)
                         except FileExistsError as exc:
@@ -123,7 +131,7 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
                                 stage.unlink()
                         return
                     if sys.platform == "win32":
-                        windows_output("--publish", stage)
+                        retry(windows_output, "--publish", stage)
                     else:
                         stage.replace(target)
                     commit_dust()
@@ -143,7 +151,7 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
             except BaseException:
                 for path in (stage, Path(str(stage) + "@")):
                     with suppress(OSError):
-                        path.unlink()
+                        retry(path.unlink)
                 raise
 
     def embed(sheet, parked):
@@ -183,8 +191,19 @@ def process(source, output=None, frames=None, *, overwrite=False, cloth=None):
         return dict(note=f"The cache files in {folder} stay as they were. The new frames are in {output}.") if found and folder.is_dir() else {}
 
     if overwrite and sys.platform == "win32":
-        windows_output("--check-replacement")
-    if cloth is not None:
+        retry(windows_output, "--check-replacement")
+    if quality is not None:
+        if not hasattr(addon, "bake_domain"):
+            raise RuntimeError("Update the Physika extension to select liquid quality.")
+        obj = bpy.context.object
+        if not obj or not addon.liquid_quality.modifier(obj):
+            domains = [o for o in bpy.context.view_layer.objects if addon.liquid_quality.modifier(o)]
+            if len(domains) != 1:
+                raise ValueError("Save the scene with the liquid domain active.")
+            obj = domains[0]
+        _, path = addon.bake_domain(obj, quality=quality)
+        save(dict(ok=True, domain=obj.name, quality=quality, translation=str(path)))
+    elif cloth is not None:
         sheet = scene.objects.get(cloth)
         kinds = {m.type: m for m in sheet.modifiers} if sheet else {}
         if "SOFT_BODY" in kinds or "CLOTH" in kinds:
@@ -223,14 +242,14 @@ def write_report(result):
 
 report, command, *paths = sys.argv[sys.argv.index("--") + 1:]
 try:
-    cloth = None
-    if command == "bake" and len(paths) >= 4 and paths[2] == "--cloth":
-        cloth = paths.pop(3)
-        paths.pop(2)
+    options = {}
+    if command == "bake" and len(paths) >= 4 and paths[2] in {"--cloth", "--quality"}:
+        options[paths[2][2:]] = paths[3]
+        del paths[2:4]
     overwrite = command == "bake" and paths[-1] == "--overwrite"
     if overwrite:
         paths.pop()
-    result = process(*paths, overwrite=overwrite, cloth=cloth) if paths else inspect_install(command == "install-blender")
+    result = process(*paths, overwrite=overwrite, **options) if paths else inspect_install(command == "install-blender")
 except Exception as exc:
     result = getattr(exc, "report", dict(ok=False, code="cli.failed", module="cli", message=str(exc),
                                          fix="Check the project and run physika doctor --json."))

@@ -2095,8 +2095,8 @@ struct Smoke final : Module {
           body.impulse[a]=float(loads[i].linear[a]*0x1p-32);
           body.moment[a]=float(loads[i].angular[a]*0x1p-32);
         }
-        body.closing=loads[i].closing*0x1p-32 + loads[i].closingFine*0x1p-64;
-        body.magnitude=loads[i].magnitude*0x1p-32 + loads[i].magnitudeFine*0x1p-64;
+        body.closing=loads[i].gasSum(0);
+        body.magnitude=loads[i].gasSum(1);
         if (combustible.count(body.id)) {
           if (body.hot<.25f && loads[i].exposure>=.25f)
             body.remaining=effects::fire_profiles[0].life;

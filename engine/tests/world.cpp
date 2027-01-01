@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "world/runtime.h"
+#include "solvers/liquid/coupling.h"
+#include "solvers/liquid/capacity.h"
+#include "solvers/liquid/solve.h"
 #include "solvers/rigid/solver.h"
 #include "solvers/dust/powder.h"
 #include <algorithm>
@@ -351,7 +354,7 @@ static void twins(bool coupled) {
   std::map<int64_t, double> total;
   for (Up up : {Up::Z, Up::Y}) {
     auto in = scene();
-    Frame to_host{Up::Z, up}, from_host{up, Up::Z};
+    physika::core::Frame to_host{Up::Z, up}, from_host{up, Up::Z};
     in.up = up;
     in.gravity = to_host.vector(in.gravity);
     auto rotate = [&](Table &table, const char *name) {
@@ -665,7 +668,798 @@ static void attachment(bool hinged, bool damped = false) {
   }
 }
 
+// Run just the rigid producer of a water tick. The next liquid boundary
+// needs the new triangles and their IDs before it queries the pose ring.
+static void wet_fracture() {
+  auto in=scene();
+  in.substeps=4;
+  in.initial.at("links").resize(0);
+  auto &body=in.initial.at("pieces");
+  body.get<float>("P",3)[2]=3.001f;
+  body.get<float>("v",3)[2]=-6;
+  body.get<float>("mass")[0]=1000;
+  // The supporting box moves under gravity and the incoming blow.
+  // After the sweep is rebuilt its pose must match the new origin used
+  // to bound correction queries, even though its own shape is unchanged.
+  body.get<uint8_t>("rigid.dynamic")[1]=body.get<uint8_t>("rigid.active")[1]=1;
+  body.get<float>("mass")[1]=10000;
+  auto root=body.get<Id>("id")[0];
+  auto input=[&](TableDecl t) -> Table& {
+    auto &table=in.initial.try_emplace(t.name,t).first->second;
+    table.resize(t.capacity);
+    return table;
+  };
+  auto &src=input({"impact.sources",{{"id",Type::u64},{"minimum",Type::f32},{"stress",Type::f32},
+                  {"work",Type::f32},{"seed",Type::u32},{"points",Type::u32},{"faces",Type::u32}},1});
+  src.get<Id>("id")[0]=root;
+  src.get<float>("minimum")[0]=.25f;
+  src.get<float>("stress")[0]=5.e5f;
+  src.get<float>("work")[0]=25;
+  src.get<uint32_t>("seed")[0]=7;
+  src.get<uint32_t>("points")[0]=8;
+  src.get<uint32_t>("faces")[0]=12;
+  auto &p=input({"impact.points",{{"P",Type::f32,3}},8});
+  for(int i=0;i<8;++i) for(int a=0;a<3;++a)
+    p.get<float>("P",3)[3*i+a]=(i>>a)&1 ? .5f:-.5f;
+  auto &f=input({"impact.triangles",{{"vertices",Type::u32,3}},12});
+  uint32_t tris[]={0,2,3,0,3,1,4,5,7,4,7,6,0,1,5,0,5,4,
+                   2,6,7,2,7,3,0,4,6,0,6,2,1,3,7,1,7,5};
+  std::copy_n(tris,36,f.get<uint32_t>("vertices",3));
+  auto schema=[&](TableDecl t){ in.schemas.emplace(t.name,t); };
+  schema({"impact.births",{{"id",Type::u64},{"parent",Type::u64},{"mass",Type::f32},
+                            {"points",Type::u32},{"faces",Type::u32}}});
+  schema({"impact.vertices",{{"P",Type::f32,3}}});
+  schema({"impact.faces",{{"vertices",Type::u32,3},{"source",Type::i32}}});
+  schema({"impact.poses",{{"id",Type::u64},{"P",Type::f32,3},{"orient",Type::f32,4}}});
+  schema({"impact.motion",{{"id",Type::u64},{"P",Type::f32,3},{"orient",Type::f32,4},{"frac",Type::f32}}});
+  auto &water=in.records.emplace_back();
+  water.kind="liquid";
+  water.parameters["voxel"]=.05;
+  std::vector<std::unique_ptr<Module>> modules;
+  add_modules(modules,in,false);
+  auto &rigid=*modules.front();
+  WorldInfo info{1,1,0,0,0};
+  Ledger ledger;
+  ledger.commit(in.lineage);
+  auto decl=rigid.declare(in,info);
+  rigid.admit(in);
+  Generation start{},end{};
+  for(auto &t:decl.owns) {
+    start.tables.try_emplace(t.name,t);
+    end.tables.try_emplace(t.name,t);
+    if(in.initial.count(t.name)) start.tables.at(t.name)=std::move(in.initial.at(t.name));
+  }
+  Tables inputs;
+  HostField host;
+  Read read;
+  auto context=[&](Generation &g,Generation *prev) {
+    g.tick=in.clock.at(prev ? 1:0);
+    return Context{in,info,ledger,prev,g,inputs,host,read,1ull<<30,
+                   [](Table &t,uint32_t n){t.reserve(n);},{}};
+  };
+  auto init=context(start,nullptr);
+  rigid.init(init);
+  auto ctx=context(end,&start);
+  rigid.step(ctx,end.tick);
+  uint32_t early=0,boundary=0,step=0;
+  float z=0;
+  while(rigid.drift(ctx,end.tick)) {
+    auto &births=end.tables.at("impact.births");
+    ++step;
+    if(births.count()>early) {
+      z=end.tables.at("pieces").get<float>("P",3)[5];
+      boundary=step;
+    }
+    if(!births.count()) continue;
+    require(end.tables.at("impact.poses").count()>=2);
+    require(end.tables.at("impact.vertices").count() && end.tables.at("impact.faces").count());
+    early=births.count();
+  }
+  auto &all=end.tables.at("impact.births");
+  require(all.count()>=2 && all.count()==end.births.size());
+  require(early>=2);
+  auto &knots=end.tables.at("knots");
+  require(z==knots.get<float>("P",3)[3*(in.substeps-1+boundary-1)+2]);
+  for(uint32_t i=0;i<all.count();++i)
+    require(all.get<Id>("id")[i]==make_id(stream(root),ledger.next(stream(root))+i));
+}
+
+// The second mass is dry. A pressure increment on the first must see
+// both inertias, even if the other end of the link has no wet faces.
+static void linked_water(physika::gpu::Device &device,const std::string &kind,bool ground,bool reverse) {
+  using namespace physika;
+  RigidSetup setup{};
+  uint32_t rows[]={0,1,2,3};
+  float zeros[12]{};
+  setup.rows=rows;
+  setup.v=setup.w=zeros;
+  setup.settings.substeps=setup.settings.f1=1;
+  setup.settings.dt=.01f;
+  setup.settings.iterations=64;
+  setup.settings.time_scale=1;
+  bool child=kind=="child" || kind=="follow";
+  for(int i=0;i<(child ? 4:3);++i) {
+    PieceSetup p{};
+    p.id=i+1;
+    p.active=i<2;
+    if(i>=2 && (kind=="key" || child)) {
+      p.kinematic=1;
+      p.samples=std::make_unique<PieceSetup::Track>();
+      p.samples->animated={1,1};
+      p.samples->track[0]={{float(2*i),0,0},{0,0,0,1},{1,1,1}};
+      p.samples->track[1]={{2*i+.01f,0,0},{0,0,0,1},{1,1,1}};
+      if(kind=="follow") {
+        p.parent=i-1;
+        for(auto &pose:p.samples->relative) pose={{2,0,0},{0,0,0,1},{1,1,1}};
+      } else if(child && i==2) {
+        p.parent=3;
+        for(auto &pose:p.samples->relative) pose={{-2,0,0},{0,0,0,1},{1,1,1}};
+      }
+    }
+    p.mass=i==1 ? 3:1;
+    p.mask=1;
+    p.xf={{float(i)*2,0,0},{0,0,0,1},{1,1,1}};
+    p.shape=std::make_shared<CollisionShape>(CollisionShape{"BOX",{.5f,.5f,.5f}});
+    setup.bodies.push_back(std::move(p));
+  }
+  auto add=[&](unsigned i,std::string type) {
+    LinkSetup joint{};
+    joint.a=i+reverse;
+    joint.b=i+!reverse;
+    joint.type=type;
+    joint.enabled=joint.nocoll=1;
+    joint.xf={{2.f*i+1,0,0},{0,0,0,1},{1,1,1}};
+    if(type=="slider" || type=="piston") {
+      joint.type=type=="slider" ? "SLIDER":"PISTON";
+      joint.xf.q[2]=joint.xf.q[3]=std::sqrt(.5f); // slide along Y
+    }
+    if(type=="GENERIC" || type=="GENERIC_SPRING") joint.axes[0].hi=0;
+    if(type=="CONE_TWIST") {
+      joint.swing[0]=.001f; // inside Jolt's half-degree lock
+      if(ground && !reverse) {
+        joint.local_frames=true;
+        joint.frame_b={{-1,0,0},{0,0,.38268343f,.92387953f},{1,1,1}};
+      }
+      joint.swing[1]=1;
+      joint.twist[0]=-1;
+      joint.twist[1]=1;
+      if(ground && reverse) {
+        joint.local_frames=true;
+        joint.xf.p[0]=-1;
+        joint.frame_b={{1,0,0},{.14943813f,0,0,.98877108f},{1,1,1}};
+        joint.twist[0]=joint.twist[1]=.3f;
+      }
+    }
+    if(type=="taut" || type=="slack" || type=="shorten" || type=="rod") {
+      joint.type="DISTANCE";
+      joint.local_frames=true;
+      joint.xf=joint.frame_b={{0,0,0},{0,0,0,1},{1,1,1}};
+      joint.distance[0]=type=="rod" ? 2:0;
+      joint.distance[1]=type=="slack" ? 3:2;
+    }
+    setup.joints.push_back(joint);
+  };
+  if(kind!="follow") add(0,kind=="key" || child ? "FIXED":kind);
+  if(ground) add(1,"FIXED");
+  rigid::Solver solver(std::move(setup),1);
+  solver.begin_frame(0);
+  solver.prepare_water(0);
+  std::vector<liquid::Mobility> bodies;
+  for(int i=0;i<3;++i) bodies.push_back(solver.mobility(i));
+  require(bodies[0].group!=bodies[1].group);
+  if(kind=="follow") {
+    solver.pressure(1,{},{},0,0,{3,0,0},{});
+    solver.step(0,0,{},0,[](rigid::Solver &live) {
+      for(int i=1;i<=3;++i) require(std::abs(live.mobility(i).linear[0]-1)<5.e-5);
+    });
+    return;
+  }
+  if(kind=="CONE_TWIST" && ground) {
+    liquid::Wrenches load(3),speed(3);
+    if(reverse) load[0][3]=1;
+    load[0][4]=load[0][5]=1;
+    liquid::Response(bodies).apply(load,speed);
+    if(reverse) require(std::abs(speed[0][3])<1.e-6);
+    require(std::abs(speed[0][4]-(reverse ? 0:speed[0][3]))<1.e-6 && speed[0][5]>.1);
+  }
+  if(kind=="key" || child) {
+    PressureLoad zero[3]{};
+    auto movement=liquid::recoil(bodies,zero,std::vector<physika::smoke::Receiver>(3),1);
+    for(int i=0;i<2;++i) require(std::abs(movement[i][0]-1)<5.e-5);
+    solver.step(0,0,{},0);
+    for(int i=0;i<2;++i) require(std::abs(solver.motion(i,-1).v[0]-movement[i][0])<1.e-4);
+    return;
+  }
+  liquid::Joint chamber(1,bodies,1);
+  double sign=(kind=="taut" || kind=="slack") ? -1:1;
+  chamber.wall(0,0,0,sign,{});
+  chamber.vent(0,1);
+  chamber.rhs[0]=5;
+  auto result=chamber.solve(1.e-10,device,{});
+  bool loose=kind=="slack" || kind=="shorten" || kind=="SLIDER" || kind=="PISTON";
+  require(std::abs(result.q[0]-(loose ? 2.5:ground ? 5.:4.))<1.e-7);
+  for(int i=0;i<2;++i) {
+    double speed=loose ? (i ? 0.:2.5) : ground ? 0.:1.;
+    require(std::abs(result.velocity[i][0]-sign*speed)<1.e-7);
+  }
+  solver.pressure(0,{},{},0,0,{float(result.impulse[0][0]),0,0},{});
+  solver.step(0,0,{},0);
+  for(int i=0;i<2;++i)
+    require(std::abs(solver.motion(i,-1).v[0]-result.velocity[i][0])<1.e-4);
+}
+
+// A vented cell presses a 1 kg gate. At either travel limit an inward
+// impulse sees the fixed-wall load, while the opposite kick releases it.
+static void travel_stop(physika::gpu::Device &device,bool hinge,bool upper,bool reverse,bool driven=false) {
+  using namespace physika;
+  RigidSetup setup{};
+  uint32_t rows[]={0,1};
+  float zeros[6]{};
+  setup.rows=rows;
+  setup.v=setup.w=zeros;
+  setup.settings.substeps=setup.settings.f1=1;
+  setup.settings.dt=.01f;
+  setup.settings.iterations=64;
+  setup.settings.time_scale=1;
+  for(int i=0;i<2;++i) {
+    PieceSetup p{};
+    p.id=i+1;
+    p.active=i==0;
+    if(!i && driven) p.locks=32;
+    else if(driven) {
+      p.kinematic=1;
+      p.samples=std::make_unique<PieceSetup::Track>();
+      p.samples->animated={1,1};
+      p.samples->track[0]={{2,0,0},{0,0,0,1},{1,1,1}};
+      p.samples->track[1]={{2,0,0},{0,0,.005f,.9999875f},{1,1,1}};
+    }
+    p.mass=p.mask=1;
+    p.xf={{2.f*i,0,0},{0,0,0,1},{1,1,1}};
+    p.shape=std::make_shared<CollisionShape>(CollisionShape{"BOX",{.5f,.5f,.5f}});
+    setup.bodies.push_back(std::move(p));
+  }
+  LinkSetup link{};
+  link.a=reverse;
+  link.b=!reverse;
+  link.type=hinge ? "HINGE":"SLIDER";
+  link.enabled=link.nocoll=1;
+  link.xf={{0,0,0},{0,0,0,1},{1,1,1}};
+  auto &axis=link.axes[hinge ? 5:0];
+  axis.lo=upper ? -1:0;
+  axis.hi=upper ? 0:1;
+  setup.joints.push_back(link);
+  rigid::Solver solver(std::move(setup),1);
+  solver.begin_frame(0);
+  solver.prepare_water(0);
+  auto m=solver.mobility(0);
+  // The anchor rotates into the stop at 1 rad/s. Z is independently
+  // locked, so the pressure solve cannot restore the prescribed angle.
+  if(driven) {
+    bool closing=false;
+    for(auto &r:m.supports) closing |= r.unilateral && r.deficit>.99;
+    require(closing);
+  }
+  for(bool into:{true,false}) {
+    // Jolt measures body 2 relative to body 1. A load at y=-1
+    // about the hinge has the same sign as the force along X.
+    double sign=(upper==reverse ? 1.:-1.)*(into ? 1.:-1.);
+    liquid::Joint cell(1,{m},1);
+    cell.wall(0,0,0,sign,{0.,hinge ? -1.:0.,0.});
+    cell.vent(0,1);
+    cell.rhs[0]=5;
+    auto result=cell.solve(1.e-10,device,{});
+    double mobility=into || driven ? 0.:(hinge ? m.inverseInertia[2][2]:m.inverseMass);
+    double load=5./(1.+mobility);
+    require(std::abs(result.q[0]-load)<1.e-6);
+    require(std::abs(result.velocity[0][hinge ? 5:0]-sign*load*mobility)<1.e-6);
+  }
+}
+
+static void pressure_order(physika::gpu::Device &device) {
+  using namespace physika;
+  core::Grid grid({"liquid",1,{},2});
+  grid.resize(2);
+  auto keys=static_cast<core::Key*>(grid.keys.data(0));
+  keys[0]={-8,0,0};
+  keys[1]={0,0,0};
+  grid.rebuild();
+  float data[4096]{},wet[1024]{};
+  unsigned expected=0;
+  for(int i=0;i<1024;++i) {
+    wet[i]=(i%9!=0);
+    expected+=unsigned(wet[i]);
+  }
+  liquid::ProjectionRows rows(grid,data,wet);
+  require(rows.count==expected);
+  // The nearest neighbours of a cell on a diagonal are on previous
+  // diagonals. A lower-triangular sweep needn't wait on a whole x row.
+  std::vector<unsigned> order(expected);
+  for(unsigned i=0;i<1024;++i) {
+    if(wet[i]) order.at(rows.index[i])=i;
+    else require(rows.index[i]==core::absent);
+  }
+  unsigned prev=0;
+  for(unsigned k=0;k<expected;++k) {
+    auto i=order[k];
+    require(rows.index[i]==k);
+    unsigned depth=22*(i/512)+(i&7)+((i>>3)&7)+((i>>6)&7);
+    require(depth>=prev);
+    prev=depth;
+  }
+  // Five cells across a tile seam. q(x) = 1 + x, a unit vent at
+  // either end, and net flux six on the right.
+  std::fill(wet,wet+1024,0);
+  for(int i:{6,7,512,513,514}) {
+    wet[i]=1;
+    data[4*i]=i==6 ? -1:1;
+  }
+  data[4*515]=-1;
+  data[4*514+3]=6;
+  liquid::ProjectionRows line(grid,data,wet);
+  auto result=line.assemble({},1,nullptr,0).solve(1.e-10,device,{});
+  int x=0;
+  for(int i:{6,7,512,513,514}) require(std::abs(result.q[line.index[i]]-++x)<1.e-8);
+}
+
+static void pressure_cases(physika::gpu::Device &device) {
+  device.warm(physika::liquid::liquidPressure());
+  pressure_order(device);
+  for(bool hinge:{false,true}) for(bool upper:{false,true}) for(bool reverse:{false,true})
+    travel_stop(device,hinge,upper,reverse);
+  travel_stop(device,true,true,false,true);
+  for(auto kind:{"FIXED","POINT","HINGE","taut","shorten","slack","rod",
+                 "slider","piston","SLIDER","PISTON","GENERIC","GENERIC_SPRING","CONE_TWIST"})
+    for(bool ground:{false,true}) for(bool reverse:{false,true})
+      linked_water(device,kind,ground,reverse);
+  linked_water(device,"key",true,true);
+  linked_water(device,"child",true,false);
+  linked_water(device,"follow",false,false);
+}
+
+static void liquid_schema(Intent &in) {
+  in.schemas["liquid.0"]={"liquid.0",{{"P",Type::f32,3,BOTH},{"v",Type::f32,3,BOTH},
+    {"liquid.weight",Type::f32,1,BOTH},{"liquid.gas_volume",Type::f32,1,BOTH},{"liquid.age",Type::f32,1,BOTH},
+    {"liquid.area",Type::f32,1,BOTH},{"liquid.phase",Type::u32,1,BOTH},{"liquid.id",Type::u64,1,BOTH}}};
+}
+
+// Measure the actual accessible fraction before the pressure threshold.
+// Populate the complete distance stencil, including the back of a plate.
+static void gap_entry(physika::gpu::Device &device) {
+  using namespace physika::gpu;
+  physika::liquid::warm_liquid(device);
+  physika::liquid::Config config{2,512,0,512,1};
+  std::vector<std::unique_ptr<Buffer>> buffers;
+  Pages pages(physika::liquid::liquidBindings);
+  auto input=[&](int slot,size_t bytes) {
+    auto &b=buffers.emplace_back(device.allocate({bytes,Memory::upload}));
+    pages[slot]=b->view();
+    return std::memset(b->mapped(),0,bytes);
+  };
+  for(unsigned i=0;i<pages.size();i++) input(i,16);
+  auto parameters=input(0,sizeof(config));
+  std::memcpy(parameters,&config,sizeof(config));
+  // A tile near lattice coordinate 32 exercises endpoint rounding.
+  static_cast<int*>(input(1,12))[0]=32;
+  static_cast<uint32_t*>(input(2,8))[0]=4*73856093u;
+  auto mass=static_cast<uint32_t*>(input(5,512*11*4));
+  input(27,512*11*4);
+  auto distance=static_cast<float*>(input(12,512*4));
+  auto normal=static_cast<float*>(input(13,512*3*4));
+  std::fill_n(distance,512,1.22f);
+  std::fill_n(static_cast<float*>(input(16,1728*4)),1728,1.f);
+  for(int i:{6,7}) pages[i]=buffers.emplace_back(device.allocate({512*16}))->view();
+  auto result=device.allocate({512*16,Memory::readback});
+  Dispatch draw{"liquid_step",{4,1,1},pages};
+  constexpr int centre=2+8*2+64*2;
+  mass[11*centre+6]=512;
+  mass[11*centre+10]=3*4096;
+  struct Plane { float d,x,y=0,z=0; };
+  auto fraction=[&](Plane a,Plane b=Plane{2,0},float backDepth=0,Plane bevel=Plane{-4,0}) {
+    for(int z=-1;z<=1;z++) for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+      int i=centre+x+8*y+64*z;
+      auto sample=[&](Plane p) { return p.d+x*p.x+y*p.y+z*p.z; };
+      Plane back={-backDepth,-1};
+      if(sample(bevel)>sample(back)) back=bevel;
+      Plane left=backDepth>0 && sample(back)>sample(a) ? back:a;
+      Plane p=sample(left)<sample(b) ? left:b;
+      distance[i]=std::min(1.22f,sample(p));
+      normal[3*i]=p.x;
+      normal[3*i+1]=p.y;
+      normal[3*i+2]=p.z;
+    }
+    device.wait(device.executor().run({{"gap",512,{draw,Barrier{},Copy{pages[6],result->view()}}}},
+                                      device.completed(),0,{}).signal);
+    float fill=static_cast<const float*>(result->mapped())[4*centre+3];
+    require(fill>=512 && fill<32768);
+    return mass[11*centre+6]/fill;
+  };
+  auto sweep=[&](auto geometry) {
+    float last=geometry(-.001f);
+    for(float d:{-1.e-6f,0.f,1.e-6f,.001f}) {
+      float f=geometry(d);
+      require(std::abs(f-last)<(d==0 || d==1.e-6f ? 3.e-6f:.0021f));
+      last=f;
+    }
+  };
+  sweep([&](float d){return fraction({.30f,1},{1+d,-1});});
+  sweep([&](float d){return fraction({.30f,.8f,.6f},{.8f+d,-.8f,-.6f});});
+  sweep([&](float d){return fraction({1+d,1},{.8f,-.8f,-.6f});});
+  sweep([&](float d){return fraction({.75f+d,1},{.75f,0,.8f,.6f});});
+  sweep([&](float d){return fraction({.5f,-.39f,std::sqrt(1-.39f*.39f)},{.91f+d,-.8f,0,.6f});});
+  sweep([&](float d){return fraction({.8f+d,.8f,.6f});});
+  sweep([&](float d){return fraction({.79f,.8f,.48f,.36f},{.79f+d,-.72f,std::sqrt(1-.72f*.72f)});});
+  sweep([&](float d){return fraction({.5f,1},{1+d,0,1});});
+  sweep([&](float d){
+    float a=.785398163f+d, x=std::cos(a), y=std::sin(a);
+    return fraction({.4f,x,y},{.4f,-y,x});
+  });
+  sweep([&](float d){
+    float n=1/std::sqrt(3.f);
+    return fraction({1.22f+d,n,n,n});
+  });
+  // Both endpoints are buried. Moving the back face past the
+  // equidistant position must not remove the front face.
+  sweep([&](float d){return fraction({.30f,1},{.30f,-1},1.7f+d);});
+  sweep([&](float d){return fraction({.30f,1},{.30f,-1},1.65f,{-1.45f+d,-.8f,.6f});});
+  // Independent axial walls clip separate hat marginals. The nearer
+  // wall also covers one of the farther wall's transverse probes.
+  require(std::abs(fraction({.15f,1},{.75f,0,1})-.43245f*.88955f)<1.e-6f);
+  float boxes=1,plate=1;
+  for(int k=0;k<20;k++) {
+    float gap=.5f-.025f*k;
+    float b=fraction({gap,1},{gap,-1});
+    float p=fraction({.30f,1},{.99f-.01f*k,-1},.99f);
+    require(b<=boxes && p<=plate+2.e-7f);
+    boxes=b;
+    plate=p;
+  }
+  // Half a hat on a single plane through the clearance. In the
+  // narrow slit the two physical planes bound the remaining volume.
+  require(std::abs(fraction({.22f,1})-.5f)<1.e-6f);
+  float n=1/std::sqrt(2.f);
+  require(std::abs(fraction({.22f,n,n})-.5f)<1.e-6f);
+  require(std::abs(boxes-.049375f)<1.e-6f && fraction({.30f,1},{1.001f,-1})<.65f);
+  // A full column between walls at ±.7 h has two marker layers
+  // at ±.45 h with weight 1.4. Its .77 deposit must not draw
+  // diffusive inflow from the free surface above it.
+  mass[11*centre+6]=std::lround(.77f*32768);
+  require(fraction({.7f,1},{.7f,-1})>.77f);
+  config.op=3;
+  std::memcpy(parameters,&config,sizeof(config));
+  device.wait(device.executor().run({{"column",512,{draw,Barrier{},Copy{pages[7],result->view()}}}},
+                                    device.completed(),0,{}).signal);
+  require(static_cast<const float*>(result->mapped())[4*centre+3]==0);
+  // Only the far corner sees this marker around a wall. Its density
+  // sample is 1/16 of a quantum, but each face stencil transfers the
+  // full 4096 quanta and so does the nearest-centre occupancy count.
+  config.op=1;
+  config.count=1;
+  std::memcpy(parameters,&config,sizeof(config));
+  float marker[]={34.5f,2+0x1p-14f,2.5f,0x1p-32f,2,3,4,0};
+  std::memcpy(input(4,sizeof(marker)),marker,sizeof(marker));
+  *static_cast<uint32_t*>(input(26,4))=0x7f000000;
+  input(15,20);
+  std::fill_n(mass,512*11,0u);
+  auto counts=device.allocate({512*11*4,Memory::readback});
+  auto flags=device.allocate({20,Memory::readback});
+  draw.bindings=pages;
+  device.wait(device.executor().run({{"deposit",1,{draw,Barrier{},Copy{pages[27],counts->view()},
+                    Copy{pages[15],flags->view()}}}},device.completed(),0,{}).signal);
+  auto q=static_cast<const uint32_t*>(counts->mapped());
+  uint32_t sum[7]={};
+  for(int i=0;i<512;i++) for(int a=0;a<7;a++) sum[a]+=q[11*i+a];
+  for(int a=0;a<3;a++) require(sum[a+3]==4096 && sum[a]==4096u*(a+2));
+  constexpr int farCorner=centre+1+8+64;
+  require(sum[6]==0 && q[11*farCorner+10]==4096);
+  // A pressure kick from other water in that cell cannot act on
+  // this marker. The unrounded hat would give it an extra 1 m/s.
+  config.op=6;
+  config.receivers=1;
+  config.density=1000;
+  std::memcpy(parameters,&config,sizeof(config));
+  for(int slot:{6,7,8}) input(slot,512*16);
+  for(int slot:{10,11}) input(slot,512*4);
+  for(int slot:{19,21}) input(slot,1728*4);
+  static_cast<float*>(input(9,512*4))[farCorner]=65536;
+  static_cast<uint32_t*>(input(15,20))[4]=1;
+  draw.bindings=pages;
+  auto returned=device.allocate({sizeof(marker),Memory::readback});
+  device.wait(device.executor().run({{"gather",1,{draw,Barrier{},Copy{pages[4],returned->view()}}}},
+                                    device.completed(),0,{}).signal);
+  require(std::memcmp(marker,returned->mapped(),sizeof(marker))==0);
+  require(*static_cast<const uint32_t*>(flags->mapped())==0);
+}
+
+// The final gap is narrower than two marker clearance layers. A drop
+// cannot pressurise the whole gap just because its centre no longer fits.
+enum class Squeeze { boxes, wall, drum, filled };
+static void squeeze(std::shared_ptr<physika::gpu::Device> device,Squeeze test) {
+  bool floor=test==Squeeze::wall, filled=test==Squeeze::filled;
+  auto in=scene();
+  in.clock=Clock({},{{1,Rational("1/48")}});
+  in.substeps=5;
+  in.gravity={};
+  in.initial.at("links").resize(0);
+  auto &body=in.initial.at("pieces");
+  constexpr float speed=.425f, mass=30, h=.025f, shift=.0021f;
+  in.prototypes.resize(2);
+  for(int i=0;i<2;i++) {
+    float sign=i ? 1:-1;
+    Shape shape{"BOX",2,{.15f,.15f,.15f}};
+    if(test==Squeeze::drum && !i) {
+      shape={"CONVEX_HULL"};
+      for(int k=0;k<16;k++) for(float z:{-.15f,.15f}) {
+        float a=k*6.2831853f/16;
+        shape.data.insert(shape.data.end(),{.15f*std::cos(a),.15f*std::sin(a),z});
+      }
+    }
+    in.prototypes[i].collision=in.assets.insert(encode_shape(shape));
+    body.get<uint32_t>("proto")[i]=i;
+    body.get<uint8_t>("rigid.dynamic")[i]=body.get<uint8_t>("rigid.active")[i]=1;
+    body.get<float>("mass")[i]=mass;
+    auto p=body.get<float>("P",3)+3*i;
+    p[0]=sign*.1635f+shift;
+    p[1]=p[2]=0;
+    body.get<float>("v",3)[3*i]=-sign*speed;
+  }
+  liquid_schema(in);
+  auto &water=in.records.emplace_back();
+  water.kind="liquid";
+  water.parameters["voxel"]=h;
+  water.profile={{"density",1000},{"viscosity",0}};
+  water.liquidBounds=std::array<Vec3,2>{{{-1,-1,floor ? -.15f:-1.f},{1,1,1}}};
+  water.closed=floor ? 16:0;
+  water.whitewater.types=0;
+  if(filled) water.liquidBoxes.push_back({{shift,0,0},{.017f,.1f,.1f},{},"GEOMETRY"});
+  else water.liquidBoxes.push_back({{shift,.003f,floor ? -.1375f:.004f},{.003f,.003f,.003f},{},"GEOMETRY"});
+  World world({1,1,2ull<<30,2ull<<30,0,nullptr,device});
+  world.load(std::move(in));
+  Callbacks cb;
+  cb.sample=[&](const Generation &g) {
+    if(!g.tick.k) return true;
+    const auto &t=g.tables.at("liquid.0");
+    auto v=t.get<float>("v",3), w=t.get<float>("liquid.weight");
+    auto b=g.tables.at("pieces").get<float>("v",3);
+    double kg=0, energy=0, momentum[3]={}, outflow=0;
+    for(unsigned i=0;i<t.count();i++) {
+      double m=w[i]*1000.*h*h*h/8;
+      kg+=m;
+      for(int a=0;a<3;a++) {
+        double u=v[3*i+a];
+        momentum[a]+=m*u;
+        energy+=m*u*u;
+        if(a!=0) outflow+=m*std::abs(u);
+      }
+    }
+    require(std::abs(kg-(filled ? .17:27.e-6))<1.e-6*kg);
+    // A filled gap must still discharge sideways and slow both bodies.
+    if(filled) require(outflow>.01 && b[0]<speed && b[3]>-speed);
+    for(int a=0;a<3;a++) {
+      if(!floor || a!=2) require(std::abs(momentum[a]+mass*(b[a]+b[a+3]))<1.e-5);
+      energy+=mass*(b[a]*b[a]+b[a+3]*b[a+3]);
+    }
+    require(.5*energy<=mass*speed*speed+1.e-5);
+    return true;
+  };
+  require(world.advance(1,cb));
+}
+
+static void small_tank(std::shared_ptr<physika::gpu::Device> device) {
+  auto in=scene();
+  Record water;
+  water.kind="liquid";
+  water.parameters["voxel"]=.05f;
+  water.profile={{"density",1000},{"viscosity",1.e-6f}};
+  water.liquidBounds=std::array<Vec3,2>{{{0,0,0},{.1f,.1f,.1f}}};
+  water.liquidBoxes.push_back({{.05f,.05f,.05f},{.1f,.1f,.1f},{},"GEOMETRY"});
+  liquid_schema(in);
+  physika::gpu::Limits card{};
+  card.budget=2ull<<30;
+  card.binding_bytes=128ull<<20;
+  card.bindings=32;
+  WorldInfo info{1,1,2ull<<30,card.budget,0,&card,device};
+  auto module=physika::liquid::create(water,"liquid.0",{});
+  in.keyed_substeps=129;
+  auto plan=module->declare(in,info);
+  require(plan.demand.poses.knots>=129*in.initial.at("pieces").count());
+  require(plan.demand.device<card.budget && plan.demand.host<info.host_budget);
+  // On a unified device the upload and readback both count towards
+  // the device budget. Check full, independently padded allocations.
+  auto contactCost=[&](uint32_t steps) {
+    using physika::gpu::Memory;
+    auto bodies=in.initial.at("pieces").count();
+    auto times=sizeof(TimedImpulse)*steps;
+    auto directory=16+32*bodies+times;
+    auto page=sizeof(PressureLoad)*bodies+directory+40ull*physika::liquid::markerBlock;
+    auto cost=device->cost({page,Memory::device});
+    auto upload=device->cost({directory,Memory::upload});
+    auto readback=device->cost({times,Memory::readback});
+    cost.device+=upload.device+readback.device;
+    cost.host+=directory+upload.host+readback.host;
+    return cost;
+  };
+  in.keyed_substeps=513;
+  auto before=contactCost(129),after=contactCost(513);
+  auto longer=module->declare(in,info);
+  require(longer.demand.device==plan.demand.device+after.device-before.device);
+  require(longer.demand.host==plan.demand.host+after.host-before.host);
+  info.device_budget=longer.demand.device-1;
+  refuses("liquid.capacity",[&]{module->declare(in,info);});
+  info.device_budget=card.budget;
+  in.keyed_substeps=129;
+  // A fracture adds receivers without changing the authored pieces.
+  // No extra device scratch remains for the new reaction directory.
+  {
+    auto group=std::make_shared<physika::smoke::Feedback>();
+    group->substeps=in.substeps;
+    group->mobility=[](Id) -> physika::rigid::Mobility {
+      throw std::runtime_error("Started the contact sweep without funding the shard buffers");
+    };
+    auto wet=physika::liquid::create(water,"liquid.0",group);
+    wet->declare(in,info);
+    auto shape=in.assets.insert(encode_shape({"BOX",2,{1,1,1}}));
+    std::vector<Solid> shards;
+    for(Id i=1;i<=512;++i) shards.push_back({i,shape,{1,1,1},0});
+    auto walls=colliders(in.assets,shards,{1,16,1024,1024,128},device->limits());
+    physika::gpu::Views views;
+    physika::gpu::Chunks chunks;
+    DeviceContext gpu{{views,views,chunks,{}},nullptr,walls.get(),nullptr};
+    Generation prev{},next{};
+    auto &fill=prev.tables.try_emplace("liquid.0",in.schemas.at("liquid.0")).first->second;
+    fill.reserve(1);
+    fill.resize(1);
+    auto &pieces=prev.tables.try_emplace("pieces",in.initial.at("pieces").schema()).first->second;
+    pieces.reserve(in.initial.at("pieces").count());
+    pieces.resize(in.initial.at("pieces").count());
+    prev.tables.try_emplace("links",in.initial.at("links").schema());
+    next.tables.try_emplace("pieces",in.initial.at("pieces").schema());
+    Ledger ledger;
+    Tables inputs;
+    HostField host;
+    Read read;
+    Context ctx{in,info,ledger,&prev,next,inputs,host,read,1ull<<30,{},{},1,&gpu};
+    refuses("liquid.capacity",[&]{wet->step(ctx,in.clock.at(1));});
+    // Fund the additional host intervals exactly. The contact upload
+    // and readbacks still need their own space on the host.
+    info.device_scratch=1ull<<30;
+    ctx.remaining=(shards.size()-pieces.count())*(2*sizeof(physika::smoke::WaterHit)+
+        sizeof(size_t)+(127+in.substeps)*sizeof(physika::smoke::WaterLoad));
+    refuses("world.memory",[&]{wet->step(ctx,in.clock.at(1));});
+    info.device_scratch=0;
+    require(chunks.empty());
+  }
+  // A 512-cubed tank surrounding the same wet box must cost no
+  // extra pressure storage, even at the minimum binding range.
+  water.liquidBounds=std::array<Vec3,2>{{{0,0,0},{25.6f,25.6f,25.6f}}};
+  auto sparse=physika::liquid::create(water,"liquid.0",{})->declare(in,info);
+  require(sparse.demand.device==plan.demand.device && sparse.demand.host==plan.demand.host);
+  // The same eight tiles meet at the origin even for a single
+  // untanked voxel. A second, distant voxel needs its own halo.
+  auto &box=water.liquidBoxes.front();
+  box.center={};
+  box.size={.05f,.05f,.05f};
+  auto bounded=physika::liquid::create(water,"liquid.0",{})->declare(in,info);
+  water.liquidBounds.reset();
+  // At the origin, both feeds have one seed and eight tiles. Only
+  // a prescribed velocity stages the port and the pressure mask.
+  {
+    using physika::gpu::Memory;
+    auto feed=water;
+    auto &b=feed.liquidBoxes.front();
+    b.size={.025f,.025f,.025f};
+    b.behavior="RESERVOIR";
+    auto reservoir=physika::liquid::create(feed,"liquid.0",{})->declare(in,info).demand;
+    b.behavior="REFILL";
+    b.velocity={0,0,1};
+    auto jet=physika::liquid::create(feed,"liquid.0",{})->declare(in,info).demand;
+    auto mask=device->cost({8*512*4,Memory::readback});
+    auto upload=device->cost({8,Memory::upload});
+    require(jet.host==reservoir.host+sizeof(physika::liquid::Joint::Port)+mask.host+upload.host);
+    require(jet.device==reservoir.device+mask.device+upload.device);
+  }
+  auto free_plan=physika::liquid::create(water,"liquid.0",{})->declare(in,info);
+  require(free_plan.demand.device>=bounded.demand.device);
+  auto far=box;
+  far.center={4,0,0};
+  water.liquidBoxes.push_back(far);
+  require(physika::liquid::create(water,"liquid.0",{})->declare(in,info).demand.device>free_plan.demand.device);
+  info.device_budget=1;
+  refuses("liquid.capacity",[&]{module->declare(in,info);});
+}
+
+static void paddle() {
+  using namespace physika;
+  RigidSetup setup{};
+  uint32_t rows[]={0,1};
+  float zeros[6]{};
+  setup.rows=rows;
+  setup.v=setup.w=zeros;
+  setup.settings.substeps=2;
+  setup.settings.f1=1;
+  setup.settings.dt=1.f/24;
+  setup.settings.iterations=10;
+  setup.settings.time_scale=1;
+  for(int i=0;i<2;++i) {
+    PieceSetup p{};
+    p.id=i+1;
+    p.mass=1;
+    p.kinematic=1;
+    p.mask=1;
+    p.samples=std::make_unique<PieceSetup::Track>();
+    p.samples->animated={1,1};
+    p.xf={{float(i),0,0},{0,0,0,1},{1,1,1}};
+    p.samples->track[0]=p.xf;
+    float q=std::sqrt(.5f);
+    p.samples->track[1]={{0,float(i),0},{0,0,q,q},{1,1,1}};
+    if(i) {
+      p.parent=0;
+      for(auto &pose:p.samples->relative) pose=p.xf;
+    }
+    p.shape=std::make_shared<CollisionShape>(CollisionShape{"BOX",{.05f,.05f,.05f}});
+    setup.bodies.push_back(std::move(p));
+  }
+  rigid::Solver solver(std::move(setup),1);
+  solver.begin_frame(0);
+  auto mid=solver.predict(1,.5f);
+  solver.prepare_water(0);
+  solver.step(0,0,{},0);
+  auto actual=solver.motion(1,-1);
+  for(int i=0;i<2;++i) {
+    require(std::abs(actual.pose[i]-std::sqrt(.5f))<1.e-5f);
+    require(std::abs(mid.pose[i]-actual.pose[i])<1.e-5f);
+  }
+}
+
+
+static void rebound(bool drop) {
+  using namespace physika;
+  RigidSetup setup{};
+  uint32_t rows[]={0,1};
+  float v[6]={0,0,drop ? 0.f:-5.f},w[6]{};
+  setup.rows=rows;
+  setup.v=v;
+  setup.w=w;
+  setup.settings.substeps=10;
+  setup.settings.f1=1;
+  setup.settings.dt=drop ? .01f:.004f;
+  if(drop) setup.settings.gravity[2]=-9.81f;
+  setup.settings.iterations=10;
+  setup.settings.time_scale=1;
+  for(int i=0;i<2;++i) {
+    PieceSetup p{};
+    p.id=i+1;
+    p.active=i==0;
+    p.mass=p.mask=1;
+    p.restitution=1;
+    p.xf={{0,0,i ? -.05f:(drop ? .0623f:.14f)},{0,0,0,1},{1,1,1}};
+    p.shape=std::make_shared<CollisionShape>(CollisionShape{"BOX",{.05f,.05f,.05f}});
+    setup.bodies.push_back(std::move(p));
+  }
+  rigid::Solver solver(std::move(setup),1);
+  solver.begin_frame(0);
+  int boundaries=rigid::waterSteps(solver,2,false,drop ? .1f:.05f);
+  require(boundaries>1 && 10%boundaries==0);
+  // Two equal slices average 27 mm of travel. The last one covers
+  // 39 mm under gravity, beyond a quarter of a 120 mm cell.
+  if(drop) require(rigid::waterSteps(solver,2,false,.12f)==5);
+  // A low-speed release can be below the restitution threshold.
+  // Check the upward impulse during the tick and the fast rebound.
+  float before=v[2],kick=0;
+  for(int j=0;j<10;++j) {
+    solver.step(0,j,{},0);
+    auto after=solver.motion(0,-1).v[2];
+    kick=std::max(kick,after-before);
+    before=after;
+  }
+  require(kick>.2f);
+  require(drop ? solver.motion(0,-1).pose[2]>.048f : before>0);
+}
+
 int main() {
+  rebound(false);
+  rebound(true);
+  paddle();
+  wet_fracture();
   attachment(false);
   attachment(true);
   attachment(false,true);
@@ -704,5 +1498,16 @@ int main() {
   held_seam(true, false, true);
   require(effects(false) == effects(true));
   effects(false,true);
+  try {
+    std::shared_ptr<physika::gpu::Device> device=physika::gpu::open();
+    gap_entry(*device);
+    small_tank(device);
+    for(auto test:{Squeeze::boxes,Squeeze::wall,Squeeze::drum,Squeeze::filled})
+      squeeze(device,test);
+    pressure_cases(*device);
+  } catch(const physika::core::Error &e) {
+    if(e.code!="gpu.absent") throw;
+    return 77;
+  }
   std::cout << "PASS world\n";
 }

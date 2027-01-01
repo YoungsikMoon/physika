@@ -83,14 +83,16 @@ inline Block reference(Value v) {
 struct Layout {
   Catalog &known;
   string current;
-  std::map<uint64_t, uint64_t> ranges;
+  // Stable catalog entries, ordered as stored. A shared block belongs
+  // to exactly one pack, regardless of how many ticks refer to it.
+  std::map<uint64_t, const Block *> ranges;
   Blocks blocks(Value a) {
     Blocks out;
     a.each([&](Value v) {
       auto b=reference(v);
       auto [it, fresh] = known.emplace(b.hash, b);
       if (fresh) {
-        check(b.pack == current && ranges.emplace(b.offset, b.bytes).second,
+        check(b.pack == current && ranges.emplace(b.offset, &it->second).second,
               "pack location");
       } else {
         auto &old = it->second;
@@ -105,9 +107,9 @@ struct Layout {
   }
   uint64_t size() const {
     uint64_t offset = 0;
-    for (auto [start, n] : ranges) {
+    for (auto [start, block] : ranges) {
       check(start == offset, "pack gap or overlap");
-      offset += n;
+      offset += block->bytes;
     }
     return offset;
   }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "world/storage.h"
+#include "gpu/frame_storage.h"
 #include "world/poses.h"
 #include <cstring>
 #include <cmath>
@@ -22,6 +23,7 @@ struct BlockBuffer : Buffer {
 struct TestDevice : Device, Executor {
   Limits caps{};
   Cost allocated{};
+  bool reject = false;
   Value done = 0, signal = 0;
   TestDevice(bool unified) { caps.unified = unified; caps.binding_bytes = 16; }
   const Limits &limits() const override { return caps; }
@@ -30,6 +32,7 @@ struct TestDevice : Device, Executor {
     return a.memory == Memory::device ? Cost{0,a.bytes+8} : Cost{a.bytes+8,0};
   }
   std::unique_ptr<Buffer> allocate(Allocation a) override {
+    if(reject) throw std::bad_alloc();
     allocated.host += cost(a).host;
     allocated.device += cost(a).device;
     return std::make_unique<BlockBuffer>(a.bytes);
@@ -55,6 +58,55 @@ struct TestDevice : Device, Executor {
     return {++signal,n,false};
   }
 };
+static void scratch() {
+  TestDevice dev(false);
+  FrameStorage pool(dev);
+  // The projection and its contact correction share only a counter.
+  // The two grids coexist until the command stream has completed.
+  pool.allocate({4096});
+  pool.allocate({4096});
+  pool.allocate({64});
+  pool.allocate({128});
+  check(dev.allocated.device==2*4104+72+136);
+  pool.begin_frame();
+  pool.allocate({64});
+  pool.allocate({100});
+  auto cost=dev.allocated.device;
+  pool.begin_frame();
+  pool.allocate({4096});
+  pool.allocate({4096});
+  check(dev.allocated.device==cost);
+  // Replacing the grid spends the retired pages.
+  pool.begin_frame();
+  pool.allocate({16384});
+  pool.begin_frame();
+  cost=dev.allocated.device;
+  pool.allocate({4096});
+  check(dev.allocated.device==cost+4104);
+  // A retained wall can borrow retired scratch, but another allocation
+  // must not overwrite it until the last view is released.
+  pool.begin_frame();
+  auto wall=pool.allocate({4096});
+  check(dev.allocated.device==cost+4104);
+  pool.begin_frame();
+  auto other=pool.allocate({4096});
+  check(other->view().buffer!=wall->view().buffer);
+  wall.reset();
+  pool.begin_frame();
+  auto next=pool.allocate({4096});
+  check(next->view().buffer!=other->view().buffer && dev.allocated.device==cost+8208);
+  // A failed request must not consume the next job's pool allowance.
+  FrameStorage session(dev,72);
+  dev.reject=true;
+  try { session.allocate({64}); check(false); } catch(const std::bad_alloc &) {}
+  dev.reject=false;
+  session.begin_frame();
+  session.allocate({64});
+  cost=dev.allocated.device;
+  session.begin_frame();
+  session.allocate({64});
+  check(dev.allocated.device==cost);
+}
 static void exercise(bool unified) {
   auto read = [](const char *name) {
     std::ifstream file(name);
@@ -128,12 +180,28 @@ static void exercise(bool unified) {
   }
   t.get<float>("P",3)[0] += 1;
   if (!unified) check(!ring->publish(g,dev,[](Progress){return false;}));
+  // A high keyed clock can fill the shared fragment trajectory ring.
+  auto &motion=g.tables.try_emplace("impact.motion",TableDecl{"impact.motion",{column("id",SCRATCH)},3}).first->second;
+  motion.resize(3);
+  std::fill_n(motion.get<Id>("id"),3,ids[0]);
+  try {
+    ring->publish(g,dev,{});
+    check(false);
+  } catch (const Error &e) {
+    check(e.code=="world.poses" && std::strstr(e.what(),"Substeps Per Frame"));
+  }
+  g.tables.erase("impact.motion");
   auto end = ring->publish(g,dev,{});
   check(end && end->knots.count == 1 && bool(end->ready) != unified);
   ring->retire(0,1000);
   g.tick = in.clock.at(2);
   t.get<float>("orient",4)[4] = 1;
   t.get<float>("orient",4)[7] = 0;
+  check(ring->publish(g,dev,{})->knots.count == 2 && dev.done == 1000);
+  ring->retire(2,0);
+  flags[0] |= kinematic;
+  t.get<float>("orient",4)[4] = std::sin(.02f);
+  t.get<float>("orient",4)[7] = std::cos(.02f);
   check(ring->publish(g,dev,{})->knots.count == 2 && dev.done == 1000);
   ring->retire(2,0);
   flags[1] = 0;
@@ -147,4 +215,4 @@ static void exercise(bool unified) {
   auto jumps = reinterpret_cast<uint32_t *>(born->pieces.columns.at("jump").pages[0].buffer);
   check(jumps[0] == 1 && jumps[1] == 0);
 }
-int main() { exercise(true); exercise(false); }
+int main() { scratch(); exercise(true); exercise(false); }

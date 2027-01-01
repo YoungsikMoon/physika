@@ -2202,10 +2202,11 @@ reverse = solve(field_triangle(100, "MAGNET", 3e38, speed=1))
 assert math.dist(reverse[3], (-1/720, 0, 0)) * 720 < 1e-4
 
 # Opposite samples on prescribed vertices of a large triangle cancel
-# before multiplication by area. The free vertex must remain stationary.
+# before multiplication by area. Give the free vertex transverse
+# speed so like signs would reverse it. A resting vertex feels neither.
 opposed = """0 0 1 3 0 2 1 2 0 720 1
 3 1 1 1 .5 .001 0 0 0 0 0 0 0 0 0 0
-0 8 0 0 0 0 0 0 1 1 1
+0 8 0 0 0 1 0 0 1 1 1
 16 0 0 0 0 0 1 0 1 1 1
 -16 0 0 0 0 0 1 0 1 1 1
 0 1 2
@@ -2215,14 +2216,23 @@ MAGNET PLANE SPHERE 0 0 0 0 -16 0 0 1 0 0 0 .1 0 0 -1 0 1 1 -4e37 0 0 0 0
 16 0 0
 -16 0 0
 """
-magnet_rest = (0, 8, 0)
+# Keep both records so the neutral control uses the same device
+# constraints, including their rounding, as the opposing pair.
+neutral_position = solve(opposed.replace("4e37", "0"))[3]
 magnet_position = solve(opposed)[3]
-magnet_failed = magnet_position != magnet_rest
+like_position = solve(opposed.replace("-4e37", "4e37"))[3]
+magnet_failed = magnet_position != neutral_position
 print(f"{'FAIL' if magnet_failed else 'PASS'} opposing magnetic fields "
-      f"{math.dist(magnet_position, magnet_rest)!r} 0.0", flush=True)
+      f"{math.dist(magnet_position, neutral_position)!r} 0.0", flush=True)
 if magnet_failed:
-    print(f"Opposing magnetic fields x error {magnet_position[0]!r} m, "
-          f"position {magnet_position}, expected {magnet_rest}", flush=True)
+    print(f"Opposing magnetic fields x error {magnet_position[0]-neutral_position[0]!r} m, "
+          f"position {magnet_position}, expected {neutral_position}", flush=True)
+
+for name, position, speed in (("neutral", neutral_position, 1), ("like", like_position, -1)):
+    error = math.dist(position, (0, 8, speed/720))*720
+    if error >= 1e-4:
+        print(f"FAIL {name} magnetic fields {error!r} 0.0001", flush=True)
+        magnet_failed = True
 
 # Only the origin sees linear Drag. Interpolating the sampled forces
 # would do positive work on the two corners moving the other way.

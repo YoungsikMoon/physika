@@ -104,6 +104,63 @@ void test(Device& d, Value host) {
   auto verify = e.run({c[2]}, split.signal, 0, {});
   d.wait(verify.signal);
   check(static_cast<unsigned*>(out->mapped())[0] == before + 8 && e.collect().size() == 1);
+  // Independent slices of different widths share a timestamp only after
+  // calibration, and only while both fit the live submission budget.
+  auto x = d.allocate({8, Memory::upload}), y = d.allocate({4, Memory::upload});
+  static_cast<unsigned*>(x->mapped())[0] = static_cast<unsigned*>(x->mapped())[1] = 0;
+  *static_cast<unsigned*>(y->mapped()) = 0;
+  Chunks pair{{"pair", 1, {Dispatch{"increment", {2, 1, 1}, {x->view()}}}},
+              {"pair", 1, {Dispatch{"increment", {1, 1, 1}, {y->view()}}, Barrier{}}}};
+  auto& backend = static_cast<Backend&>(d);
+  double budget = backend.budget_ns;
+  auto measure = [&] {
+    auto receipt = e.run(pair, d.completed(), 0, {});
+    d.wait(receipt.signal);
+    check(receipt.submitted == 2);
+    return e.collect();
+  };
+  pair[0].independent = pair[1].independent = true;
+  check(measure().size() == 2);
+  backend.budget_ns = 1e12;
+  pair[0].independent = pair[1].independent = false;
+  check(measure().size() == 2); // Same labels alone do not imply independence.
+  pair[0].independent = pair[1].independent = true;
+  // One dispatch may account for the entire interval. A later pair
+  // separated by barriers still needs the full standalone budget.
+  const auto standalone = backend.predicted_ns(pair.front());
+  auto joined = measure();
+  check(joined.size() == 1 && joined.front().units == 2 && joined.front().nanoseconds > 0);
+  check(backend.predicted_ns(pair.front()) == std::max(standalone, double(joined.front().nanoseconds)));
+  backend.budget_ns = 1;
+  check(measure().size() == 2);
+  // A very cheap cold slice must not conceal later expensive work
+  // even when every subsequent sample is joined.
+  backend.budget_ns = 1e12;
+  for (auto& c : pair) { c.kind = "cheap"; c.units = UINT32_MAX / 2; }
+  check(measure().size() == 2);
+  for (auto& c : pair) c.units = 1;
+  auto expensive = measure();
+  check(expensive.size() == 1 &&
+        backend.predicted_ns(pair.front()) >= expensive.front().nanoseconds);
+  backend.budget_ns = budget;
+  check(*static_cast<unsigned*>(x->mapped()) == 6 && *static_cast<unsigned*>(y->mapped()) == 6);
+  check(static_cast<unsigned*>(x->mapped())[1] == 6);
+  // A short tail is already timed alone. It must not consume the
+  // periodic sample of a long run of otherwise joined pairs.
+  backend.budget_ns = 1e12;
+  unsigned singles = 0;
+  for (int i = 0; i < 70; ++i) {
+    if (i % 30 == 28) { // Four slices above, then 28 pairs before the first tail.
+      auto tail = e.run({pair.back()}, d.completed(), 0, {});
+      d.wait(tail.signal);
+      check(e.collect().size() == 1);
+    }
+    singles += measure().size() == 2;
+  }
+  check(singles > 0 && singles < 10);
+  pair.front().units = 2;
+  check(measure().size() == 2); // A partial tail gets its own rate.
+  backend.budget_ns = budget;
   d.wait_host(host);
 }
 // Exercise the production decoders even on CPU-only test machines.
@@ -173,6 +230,12 @@ int main() {
       invalid.device = h.host_timeline;
       open(&invalid);
     });
+    if (h.api == 1) {
+      // Independent devices share the loader and instance, never the queue.
+      auto peer = open();
+      auto other = static_cast<Backend&>(*peer).borrow();
+      check(other.instance == h.instance && other.device != h.device && other.queue != h.queue);
+    }
     auto guest = open(&h);
     check(guest->timeline() != owner->timeline());
     test(*guest, owner->completed());

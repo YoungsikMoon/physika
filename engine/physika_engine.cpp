@@ -12,12 +12,13 @@
 #undef nil
 #endif
 #include "export/sequence.h"
-#include "core/vsim/blocks.h"
+#include "core/vsim/input.h"
 #include <algorithm>
 #include <atomic>
 #include <bitset>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <chrono>
 #include <csignal>
@@ -37,12 +38,10 @@
 #include <fcntl.h>
 #else
 #include <poll.h>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <sys/resource.h>
 #endif
+#include "core/writer_lock.h"
 #ifdef __linux__
 #include <cerrno>
 #include <sched.h>
@@ -125,6 +124,56 @@ static void publish_text(const Path &path, const std::string &text) {
   fs::rename(tmp, path);
 }
 
+// The take belongs to the caller once it can start producing new frames.
+// Until then, unwind only paths we created, in reverse creation order.
+struct Admission {
+  std::vector<Path> owned;
+  std::vector<char> buffer = std::vector<char>(block_size);
+  ~Admission() {
+    std::error_code ignored;
+    for (auto i = owned.rbegin(); i != owned.rend(); ++i) fs::remove(*i, ignored);
+  }
+  void directory(const Path &path) {
+    if (!fs::create_directory(path))
+      throw Error("cli.exists", "Output already exists", "Choose a fresh take path", path.u8string());
+    owned.push_back(path);
+  }
+  void copy(const Path &from, const Path &to) {
+    std::ifstream input(from, std::ios::binary);
+    input.exceptions(std::ios::badbit);
+    if (!input)
+      throw Error("vsim.io", "Cannot open input", "Check the take", from.u8string());
+    // Register ownership between exclusive creation and the first write.
+    // copy_file can leave a partial destination when the disk fills.
+    owned.push_back(to);
+#ifdef _WIN32
+    auto file = _wfopen(to.c_str(), L"wbx");
+#else
+    auto file = std::fopen(to.c_str(), "wbx");
+#endif
+    if (!file) {
+      owned.pop_back();
+      throw Error("vsim.io", "Cannot create output", "Check the destination", to.u8string());
+    }
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> dest(file, std::fclose);
+    while (input.read(buffer.data(), buffer.size()) || input.gcount()) {
+      size_t bytes = size_t(input.gcount());
+      if (std::fwrite(buffer.data(), 1, bytes, file) != bytes)
+        throw Error("vsim.io", "Cannot write output", "Check disk space", to.u8string());
+    }
+    if (std::fclose(dest.release()))
+      throw Error("vsim.io", "Cannot close output", "Check disk space", to.u8string());
+  }
+  void publish(const Path &path, const std::string &text) {
+    auto tmp = path;
+    tmp += ".tmp";
+    owned.push_back(std::move(tmp));
+    publish_text(path, text);
+    owned.back() = path;
+  }
+  void commit() { std::vector<Path>().swap(owned); }
+};
+
 static Block block(const vs_ref &ref) {
   Block b{{}, ref.pack, ref.offset, ref.bytes};
   std::copy_n(ref.hash, b.hash.size(), b.hash.begin());
@@ -198,7 +247,8 @@ struct Bake {
   Timer::duration interval = std::chrono::minutes(1), save_time{};
   int share = 20;
   Timer::time_point saved = Timer::now();
-  // Only a bake whose device can give up has a use for them.
+  // Retained liquid takes can also outlive Blender itself.
+  bool retained = false;
   bool (*wanted)(const vs_world &) = can_go_on;
   bool rolling = false;
   bool (*sampled)(const vs_world &) = host_sampled;
@@ -338,8 +388,7 @@ struct Bake {
     if (committed.valid()) {
       committed.get();
     } else {
-      volumes.finish();
-      output.publish(frame.tick, frame.index, frame.bytes);
+      output.publish(frame.tick, volumes.seal(std::move(frame.index)), frame.bytes);
     }
     progress(frame.tick);
   }
@@ -370,48 +419,39 @@ struct Bake {
       }
     })) return 1;
     // Stop at this frame to save a checkpoint.
-    return b.rolling && Timer::now() - b.saved >= std::max(b.interval, b.share * b.save_time);
+    return b.rolling && ((b.retained && s->tick == 1) ||
+                         Timer::now() - b.saved >= std::max(b.interval, b.share * b.save_time));
   }
 
-  void admit(vs_world *w, std::string &manifest, std::string &scene) {
-    if (!fs::create_directory(output.path))
-      throw Error("cli.exists", "Output already exists", "Choose a fresh take path", output.path.u8string());
-    try {
-      fs::create_directory(output.path / "packs");
-      fs::create_directory(output.path / "ticks");
-      // Verify the retained pack, then stream lazy tracks from those same bytes.
-      fs::copy_file(source / "packs/scene.pack", output.path / "packs/scene.pack");
-      // Live export and the retained scene pack can both consume space
-      // on this volume. Measure after both are complete, before admission.
-      std::error_code ec;
-      auto available = fs::space(output.path, ec).available;
-      available = std::min(available, room);
-      if (!ec && available != uintmax_t(-1)) {
-        if (!available) throw Error("world.disk", "No output space available", "Free space on the target volume");
-        budget_output(*w, available);
-      }
-      vs_error error{};
-      // Hash the exact schema that resume will read, including derived grids.
-      manifest = vsim::resolved_manifest(manifest, PHYSIKA_BUILD);
-      if (vs_load(w, manifest.data(), manifest.size(), scene.data(), scene.size(),
-                  nullptr, 0, read, this, &error) != VS_OK) {
-        if (failure) std::rethrow_exception(failure);
-        throw std::string(error.json);
-      }
-      end = last_tick(*w);
-      charge_output(*w, scene.size());
-      publish_text(output.path / "scene.json", scene);
-      std::string().swap(scene);
-      charge_output(*w, manifest.size());
-      publish_text(output.path / "manifest.json", manifest);
-    } catch (...) {
-      // Only remove our own setup files. Never recursively erase a shared path.
-      std::error_code ignored;
-      for (auto name : {"manifest.json.tmp", "scene.json.tmp", "scene.json", "packs/scene.pack", "ticks", "packs"})
-        fs::remove(output.path / name, ignored);
-      fs::remove(output.path, ignored);
-      throw;
+  void admit(Admission &setup, vs_world *w, std::string &manifest, std::string &scene) {
+    setup.directory(output.path);
+    setup.directory(output.path / "packs");
+    setup.directory(output.path / "ticks");
+    // Verify the retained pack, then stream lazy tracks from those same bytes.
+    setup.copy(source / "packs/scene.pack", output.path / "packs/scene.pack");
+    // Live export and the retained scene pack can both consume space
+    // on this volume. Measure after both are complete, before admission.
+    std::error_code ec;
+    auto available = fs::space(output.path, ec).available;
+    available = std::min(available, room);
+    if (!ec && available != uintmax_t(-1)) {
+      if (!available) throw Error("world.disk", "No output space available", "Free space on the target volume");
+      budget_output(*w, available);
     }
+    vs_error error{};
+    // Hash the exact schema that resume will read, including derived grids.
+    manifest = vsim::resolved_manifest(manifest, PHYSIKA_BUILD);
+    if (vs_load(w, manifest.data(), manifest.size(), scene.data(), scene.size(),
+                nullptr, 0, read, this, &error) != VS_OK) {
+      if (failure) std::rethrow_exception(failure);
+      throw std::string(error.json);
+    }
+    end = last_tick(*w);
+    charge_output(*w, scene.size());
+    setup.publish(output.path / "scene.json", scene);
+    std::string().swap(scene);
+    charge_output(*w, manifest.size());
+    setup.publish(output.path / "manifest.json", manifest);
   }
 
   int run(uint32_t threads, bool live, gpu::Session *session = nullptr) {
@@ -435,9 +475,20 @@ struct Bake {
     }
     auto manifest = read_text(source / "manifest.json");
     auto scene = read_text(source / "scene.json");
+    std::string checkpoint;
+    if (resume >= 0) {
+      checkpoint = read_text(source / "checkpoints" / (vsim::pack_name(resume) + ".json"));
+      if (vsim::Json(checkpoint).root()["tick"].tick() != resume)
+        throw Error("cli.resume", "Wrong checkpoint tick", "Select a saved tick");
+    }
     auto parsed = Timer::now();
-    admit(w.get(), manifest, scene);
+    Admission setup;
+    admit(setup, w.get(), manifest, scene);
     volumes.open(*w, output.path, manifest, threads);
+    if (!volumes.grids.empty()) {
+      setup.directory(volumes.root);
+      for (auto &[grid, spec] : volumes.grids) setup.directory(volumes.root / grid);
+    }
     std::string().swap(manifest);
     auto built = Timer::now();
     auto heard = [](void *ctx, const char *json) -> int {
@@ -453,7 +504,7 @@ struct Bake {
 #endif
     vs_callbacks cb{this, sample, heard, field, read, write};
     int status = VS_OK;
-    rolling = wanted(*w) && !every; // who asks for some gets those alone: ours could take the room of one
+    rolling = (retained || wanted(*w)) && !every; // who asks for some gets those alone: ours could take the room of one
     before_frames(*w, [this, world = w.get()](uint64_t bytes) { make_room(*world, bytes); });
     gpu::Retries retries;
     struct Recovery {
@@ -496,23 +547,45 @@ struct Bake {
       return result;
     };
     if (resume >= 0) {
-      auto text = read_text(source / "checkpoints" / (vsim::pack_name(resume) + ".json"));
-      if (vsim::Json(text).root()["tick"].tick() != resume)
-        throw Error("cli.resume", "Wrong checkpoint tick", "Select a saved tick");
-      status = vs_restore(w.get(), text.data(), text.size(), read, this, &error);
+      status = vs_restore(w.get(), checkpoint.data(), checkpoint.size(), read, this, &error);
+      std::string().swap(checkpoint);
       if (status == VS_ERROR) status = recover();
       if (status == VS_ERROR) throw std::string(error.json);
       if (status != VS_OK) return status;
-      volumes.resume(source, resume);
-      copy_prefix(*w, source, output.path, resume);
-      // Restore does not sample tick zero again. Keep its admission warnings.
-      vsim::Json first(read_text(source / "ticks" / "000000.json"));
-      first.root()["warnings"].each([&](vsim::Value warning) {
-        warnings.push_back(warning.str());
-        *diagnostic_stream << "WARNING " << warnings.back() << '\n';
-      });
+      const auto first_warning = warnings.size();
+      for (int64_t k = 0; k <= resume; ++k) {
+        auto name = vsim::pack_name(k);
+        auto pack = Path("packs") / (name + ".pack");
+        auto index = Path("ticks") / (name + ".json");
+        auto text = read_text(source / index);
+        charge_output(*w, fs::file_size(source / pack));
+        setup.copy(source / pack, output.path / pack);
+        // Restore never samples the saved prefix again. Step limits
+        // can issue warnings on any tick, including before the save.
+        vsim::Json tick(text);
+        tick.root()["warnings"].each([&](vsim::Value warning) { warnings.push_back(warning.str()); });
+        if (!volumes.grids.empty()) {
+          for (auto &[grid, spec] : volumes.grids) {
+            auto frame = Path("vdb") / grid / vdb::Sequence::filename(k);
+            charge_output(*w, fs::file_size(source / frame));
+            setup.copy(source / frame, output.path / frame);
+            if (vdb::Sequence::signature(output.path / frame) != tick.root()["vdb"][grid.c_str()].str())
+              throw Error("vdb.damaged", "Damaged volume frame", "Restore the frame or rebake.",
+                          (source / frame).u8string());
+          }
+        }
+        // Publish exactly the index that authenticated the copied frames.
+        setup.publish(output.path / index, text);
+      }
+      load_prefix(*w, output.path, resume);
+      for (size_t i = first_warning; i < warnings.size(); ++i)
+        *diagnostic_stream << "WARNING " << warnings[i] << '\n';
       last = resume;
     }
+    setup.commit();
+    // The host streams the authenticated prefix through its usual reader.
+    if (retained)
+      for (int64_t k = 0; k <= resume; ++k) progress(k);
     auto dir = output.path / "checkpoints";
     // A host can interrupt a SAMPLE read in the middle of a solver step.
     // Keep the last committed boundary on disk until that step completes.
@@ -536,8 +609,10 @@ struct Bake {
       if (replay_cancelled || status == VS_ERROR || failure || last == newest(*w)) break;
       bool starting = initial;
       initial = false;
-      if (starting && last < end && status == VS_OK && !host_sampled(*w)) continue;
-      // Blender deletes the take of its worker: nobody goes on from its end.
+      // A retained retry must stand alone when Blender removes its source.
+      // Save the restored boundary before advancing past that prefix.
+      if (starting && last < end && status == VS_OK && !host_sampled(*w) && !(retained && resume >= 0)) continue;
+      // A complete worker take needs no further solver state.
       if (last == end && session) {
         if (spare(newest(*w))) retire(*w, newest(*w));
         break;
@@ -799,35 +874,6 @@ static std::unique_ptr<gpu::Device> warm(const std::atomic<bool> &requested) {
   return prepare_device(requested, Preparation::idle);
 }
 
-// The writer owns the restart lock even if Blender dies mid-solve. Keep
-// it through playback installation and retirement by the parent.
-struct RestartLock {
-  Path path;
-#ifdef _WIN32
-  HANDLE handle;
-  ~RestartLock() { CloseHandle(handle); }
-#else
-  int fd;
-  ~RestartLock() { ::close(fd); }
-#endif
-  explicit RestartLock(Path folder, std::string module="cloth") : path(folder.concat(".lock")) {
-#ifdef _WIN32
-    handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr,
-                         OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (handle != INVALID_HANDLE_VALUE) return;
-#else
-    fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
-    if (fd >= 0) {
-      struct stat file{}, link{};
-      if (!flock(fd, LOCK_EX | LOCK_NB) && !fstat(fd, &file) && !lstat(path.c_str(), &link) &&
-          file.st_dev == link.st_dev && file.st_ino == link.st_ino) return;
-      ::close(fd);
-    }
-#endif
-    throw Error(module+".lock", "Cannot lock "+module+" restart", "Check for another writer");
-  }
-};
-
 static int worker(std::istream &host) {
 #ifdef _WIN32
   _setmode(_fileno(stdin), _O_BINARY);
@@ -886,7 +932,8 @@ static int worker(std::istream &host) {
       } else {
         input = std::make_unique<std::ifstream>(source, std::ios::binary);
       }
-      RestartLock lock(folder);
+      // Hold through playback installation and retirement by the parent.
+      WriterLock lock(folder, "cloth");
       if (fs::is_symlink(folder)) throw Error("cloth.link", "Linked restart folder", "Remove the link");
       fs::create_directory(folder);
       auto device = cloth::solve(*input, target, folder, tick,
@@ -910,10 +957,19 @@ static int worker(std::istream &host) {
 #endif
     } else {
       bool live = command == "export";
-      if ((!live && command != "bake") ||
+      if ((!live && command != "bake" && command != "liquid") ||
           (live && source != "gas" && source != "flows" && source != "liquid"))
         throw Error("cli.pipe", "Invalid worker request", "Check the extension version");
+      // Blender can die before the next progress write. Keep the take
+      // protected until this worker has drained its last publication.
+      std::optional<WriterLock> writer;
       Bake bake(host, source, target);
+      if (command == "liquid") {
+        writer.emplace(target.parent_path().parent_path() / "worker", "liquid");
+        bake.retained = true;
+        auto tick = argument();
+        if (tick != "-") bake.resume = std::stoul(tick);
+      }
       if (auto status = bake.run(std::clamp(available_cpus(), 1, 256), live, &session)) return status;
     }
     // DONE is the report. END commits the complete request only after
@@ -921,6 +977,46 @@ static int worker(std::istream &host) {
     session.finish();
     if (!(std::cout << "END" << std::endl)) return 1;
   }
+  return 0;
+}
+
+// One device query covers the current domain and its smaller alternatives.
+// Count source support through the solver without allocating any particles.
+static int liquid_plan(std::istream &host) {
+  std::string line;
+  std::getline(host,line);
+  vsim::Json input(line);
+  auto device=gpu::open();
+  auto &limits=device->limits();
+  vsim::Output out;
+  auto result=out.obj();
+  out.put(result,"budget",limits.budget);
+  out.put(result,"binding",std::min<uint64_t>(limits.binding_bytes,UINT32_MAX));
+  if(limits.bindings<liquid::liquidBindings)
+    out.put(result,"warning","GPU cannot bind enough buffers for liquid.");
+  out.put(result,"identity",hex(core::hash({limits.identity.data(),limits.identity.size()})));
+  out.put(result,"build",PHYSIKA_BUILD);
+  auto levels=out.put(result,"levels",out.obj());
+  input.root().items([&](auto key,vsim::Value row) {
+    Record record;
+    float h=row["voxel"].scalar();
+    vsim::check(h>=.0001f && h<=1,"liquid voxel");
+    record.parameters["voxel"]=h;
+    record.parameters["apic"]=row["apic"].number(1);
+    record.profile["viscosity"]=row["viscosity"].scalar();
+    record.whitewater.types=row["secondary"].number(7);
+    vsim::liquid_boxes(row,record);
+    auto level=out.put(levels,std::string(key),out.obj());
+    try {
+      auto plan=liquid::initial_memory(std::move(record));
+      out.put(level,"bytes",plan.device);
+      out.put(level,"largest",plan.largest);
+    } catch(const Error &e) {
+      if(e.code!="liquid.capacity") throw;
+      out.put(level,"error",e.what());
+    }
+  });
+  std::cout<<out.dump(result)<<std::endl;
   return 0;
 }
 
@@ -933,6 +1029,7 @@ static int run(int argc, Path::value_type **argv) {
   std::istream host(&buffer);
 #endif
   if (serve) return worker(host);
+  if (argc == 2 && Path(argv[1]) == "--liquid-plan") return liquid_plan(host);
 #ifdef _WIN32
   if (argc == 3 && Path(argv[1]) == "--check-replacement") {
     check_replacement(argv[2]);
@@ -945,7 +1042,7 @@ static int run(int argc, Path::value_type **argv) {
 #endif
   if ((argc == 4 || argc == 5) && Path(argv[1]) == "--particles") {
     if (argc == 5 && Path(argv[4]) != "gpu") throw std::runtime_error("Expected gpu device");
-    RestartLock lock(fs::weakly_canonical(argv[3]), "particles");
+    WriterLock lock(fs::weakly_canonical(argv[3]), "particles");
     return particles::solve(argv[2], argv[3], available_cpus(), argc == 5);
   }
   if (argc == 2 && Path(argv[1]) == "--fracture") return fracture::cut();

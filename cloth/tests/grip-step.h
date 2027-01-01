@@ -28,6 +28,20 @@ HAIR_FN void ridgeStep(const THERE World &w) {
   w.work[5] = end[15], w.work[6] = end[7];
 }
 
+HAIR_FN void marginStep(const THERE World &w) {
+  for (int t = 0; t < w.bodies; t++) pose(w, t);
+  for (int i = 0; i < w.touches; i++) {
+    w.place[TOUCH*i + 3] = -1e30f;
+    touch(w, i);
+  }
+  w.work[5] = w.place[TOUCH + 15];
+  side(w, 0);
+  THERE float *end = w.place + TOUCH*(w.touches - 1);
+  w.work[0] = end[2], w.work[1] = end[0]*w.x[3] + end[2]*w.x[5] - end[3];
+  THERE float *middle = w.place + TOUCH;
+  w.work[2] = middle[2], w.work[3] = middle[2]*w.x[5] - middle[3], w.work[4] = middle[10];
+}
+
 // The shared edge stays put while the two faces move.
 HAIR_FN void crestStep(const THERE World &w) {
   pose(w, 0), pose(w, 1);
@@ -145,6 +159,7 @@ HAIR_FN void carryStep(const THERE World &w) {
 STAGE(testPlate) { ITEM if (!item) plateStep(w); }
 STAGE(testFin) { ITEM if (!item) finStep(w); }
 STAGE(testRidge) { ITEM if (!item) ridgeStep(w); }
+STAGE(testMargin) { ITEM if (!item) marginStep(w); }
 STAGE(testCrest) { ITEM if (!item) crestStep(w); }
 STAGE(testCrease) { ITEM if (!item) creaseStep(w); }
 STAGE(testGrazing) { ITEM if (!item) grazingStep(w); }

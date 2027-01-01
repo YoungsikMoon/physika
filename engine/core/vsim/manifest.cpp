@@ -3,6 +3,22 @@
 #include "input.h"
 #include <unordered_map>
 namespace physika::core::vsim {
+void liquid_boxes(Value v, Record &r) {
+  v["boxes"].each([&](Value box) {
+    auto mode=box["behavior"].str();
+    check(box.size()==4 && (mode=="GEOMETRY" || mode=="REFILL" || mode=="FLUX" || mode=="RESERVOIR" || mode=="OUTFLOW"),"liquid box");
+    auto size=box["size"].vec<Vec3>();
+    for (float x:size) check(x>0 && x<=100000,"liquid size");
+    auto velocity=box["velocity"].vec<Vec3>();
+    // Historical REFILL inferred reservoir intent from zero speed.
+    // Explicit FLUX has a continuous zero-discharge limit.
+    if (mode=="REFILL" && velocity==Vec3{}) mode="RESERVOIR";
+    if (mode=="FLUX") mode="REFILL";
+    check(mode!="RESERVOIR" || velocity==Vec3{},"reservoir velocity");
+    r.liquidBoxes.push_back({box["center"].vec<Vec3>(),size,velocity,mode});
+  });
+}
+
 namespace {
 Stream stream_id(uint64_t n) {
   check(n && n <= UINT16_MAX, "stream");
@@ -178,8 +194,21 @@ void objects(Value m, Intent &in) {
       r.targets.push_back(key);
     });
     if (r.kind=="liquid") {
-      check(r.targets.size()==1 && v.size()==(v.has("boxes")?8u:16u)+v.has("whitewater")+v.has("transfer") && v["profile"].size()==2 &&
+      check(r.targets.size()==1 && v.size()==(v.has("boxes")?8u+v.has("closed"):16u)+v.has("whitewater")+v.has("transfer")+
+            v.has("timesteps") && v["profile"].size()==2 &&
             (r.material=="water" || r.material=="mud" || r.material=="honey"), "liquid record");
+      if (v.has("timesteps")) {
+        auto t=v["timesteps"];
+        if (t.has("adaptive")) {
+          check(t.size()==1 && yyjson_is_false(t["adaptive"].p),"liquid adaptive steps");
+          r.timesteps=LiquidTimesteps{2,1,1,false};
+        } else {
+          float cfl=t["cfl"].scalar();
+          int lo=int(t["min"].number(100)), hi=int(t["max"].number(100));
+          check(t.size()==3 && cfl>0 && cfl<=10 && lo>=1 && lo<=hi,"liquid timesteps");
+          r.timesteps=LiquidTimesteps{cfl,lo,hi};
+        }
+      }
       if (v.has("transfer")) {
         auto transfer=v["transfer"].str();
         check(transfer=="FLIP" || transfer=="APIC","liquid transfer");
@@ -206,27 +235,16 @@ void objects(Value m, Intent &in) {
       r.parameters["voxel"]=v["voxel"].scalar();
       if (!v.has("boxes")) for(auto key:{"x","y","z","sx","sy","sz","vx","vy","vz","inflow"})
         r.parameters[key]=v[key].scalar();
-      check(effects::smoke_voxel(r.parameters["voxel"]) && r.profile["density"]>0 &&
+      check(effects::liquid_voxel(r.parameters["voxel"]) && r.profile["density"]>0 &&
             r.profile["viscosity"]>=0 && r.profile["viscosity"]<=1 &&
             (r.parameters["inflow"]==0 || r.parameters["inflow"]==1),"liquid parameters");
       auto &p=r.parameters;
       if (!v.has("boxes")) r.liquidBoxes.push_back({{p["x"],p["y"],p["z"]},{p["sx"],p["sy"],p["sz"]},
                                {p["vx"],p["vy"],p["vz"]},p["inflow"]?"INFLOW":"GEOMETRY"});
-      if (v.has("boxes")) v["boxes"].each([&](Value box) {
-        auto mode=box["behavior"].str();
-        check(box.size()==4 && (mode=="GEOMETRY" || mode=="REFILL" || mode=="FLUX" || mode=="RESERVOIR" || mode=="OUTFLOW"),"liquid box");
-        auto size=box["size"].vec<Vec3>();
-        for (float x:size) check(x>0 && x<=100000,"liquid size");
-        auto velocity=box["velocity"].vec<Vec3>();
-        // Historical REFILL inferred reservoir intent from zero speed.
-        // Explicit FLUX has a continuous zero-discharge limit.
-        if (mode=="REFILL" && velocity==Vec3{}) mode="RESERVOIR";
-        if (mode=="FLUX") mode="REFILL";
-        check(mode!="RESERVOIR" || velocity==Vec3{},"reservoir velocity");
-        r.liquidBoxes.push_back({box["center"].vec<Vec3>(),size,velocity,mode});
-      });
+      if (v.has("boxes")) liquid_boxes(v,r);
       if (v.has("boxes")) {
         check(!r.liquidBoxes.empty(),"empty liquid sources");
+        if (v.has("closed")) r.closed=uint32_t(v["closed"].number(63));
         auto bounds=v["bounds"];
         check(bounds.size()==2,"liquid bounds");
         std::array<Vec3,2> limits;
@@ -458,6 +476,8 @@ Intent manifest(Value m) {
                 v["inertia"].vec<std::array<float, 9>>()};
     if (!v["mesh"].null())
       p.mesh = parse_hash(v["mesh"].str());
+    if (v.has("fluid"))
+      p.fluid = parse_hash(v["fluid"].str());
     in.prototypes.push_back(p);
   });
   return in;

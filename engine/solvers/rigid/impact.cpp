@@ -2,9 +2,10 @@
 #include "state.h"
 
 #include <tuple>
+#include <utility>
 
 namespace physika::rigid {
-std::vector<Shard> Solver::births() { return std::move(state->births); }
+std::vector<Shard> Solver::births() { return std::exchange(state->births,{}); }
 
 uint64_t Solver::shard_bytes() const { return state->shard_bytes; }
 
@@ -83,7 +84,12 @@ void Solver::State::spawn(const ImpactCut &cut, const std::vector<fracture::Part
 void Solver::State::retire(size_t i, int end) {
   auto &parent = *sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i]);
   if (settings.debris > 0) chip_solids.retire(i,parent,end);
+  // Jolt deactivates the parent on removal. Its final motion is still
+  // sampled alongside the first poses of its children.
+  auto v = parent.GetLinearVelocity(), w = parent.GetAngularVelocity();
   sys.GetBodyInterfaceNoLock().RemoveBody(ids[i]);
+  parent.SetLinearVelocity(v);
+  parent.SetAngularVelocity(w);
   live_shards.erase(i);
   bodies[i].impact.reset();
 }

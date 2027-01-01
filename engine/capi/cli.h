@@ -18,7 +18,7 @@ void budget_output(vs_world &, uint64_t bytes);
 void prepare_export(vs_world &, std::string_view module);
 uint64_t disk_left(const vs_world &);
 void charge_output(vs_world &, uint64_t bytes);
-void copy_prefix(vs_world &, const std::filesystem::path &, const std::filesystem::path &, int64_t);
+void load_prefix(vs_world &, const std::filesystem::path &, int64_t);
 bool host_sampled(const vs_world &);
 bool can_go_on(const vs_world &);
 // Called before each block of a frame, with its bytes.

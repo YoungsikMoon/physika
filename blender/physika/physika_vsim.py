@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 import re
 import struct
+import time
 
 _BLOCK = 1 << 20
 _NATIVE = "physika_vsim_native.bin"
@@ -40,6 +41,10 @@ def _native():
     return lib
 
 
+class InvalidTake(ValueError):
+    """The codec read the data and rejected its format."""
+
+
 def _scan(path, fingerprints):
     return _result(_native().physika_scan(str(path).encode(), fingerprints))
 
@@ -55,6 +60,8 @@ def _text(raw):
         text = ctypes.string_at(raw)
     finally:
         _native().physika_free(raw)
+    if text.startswith(b"?"):
+        raise InvalidTake(text[1:].decode(errors="replace"))
     if text.startswith(b"!"):
         raise ValueError(text[1:].decode(errors="replace"))
     return text
@@ -83,11 +90,17 @@ _KINDS = ("EMPTY", "BOX", "SPHERE", "CAPSULE", "CYLINDER", "CONVEX_HULL", "MESH"
 _SHAPE_HEADER = struct.Struct("<4I3d")
 
 
-def box_half_extents(data):
-    """Return local half dimensions only for analytic collision boxes."""
-    kind, _, count, children, *_ = _SHAPE_HEADER.unpack_from(data)
-    if kind == _KINDS.index("BOX") and count == 3 and not children:
-        return struct.unpack_from("<3f", data, _SHAPE_HEADER.size)
+def _liquid_shape(data):
+    """Local dimensions or evaluated triangle coordinates, and cylinder axis."""
+    kind, axis, count, children, *_ = _SHAPE_HEADER.unpack_from(data)
+    if children:
+        return
+    if kind == _KINDS.index("MESH") and count and count%9 == 0:
+        return memoryview(data)[_SHAPE_HEADER.size:].cast("f"), None
+    if kind == _KINDS.index("BOX") and count == 3:
+        return struct.unpack_from("<3f", data, _SHAPE_HEADER.size), None
+    if kind == _KINDS.index("CYLINDER") and count == 2:
+        return struct.unpack_from("<2f", data, _SHAPE_HEADER.size), axis
 
 
 def encode_shape(shape):
@@ -176,6 +189,18 @@ class Encoded:
         self.text = json.dumps(value, allow_nan=False, separators=(",", ":"))
 
 
+def retry_sharing(operation, *args, **kwargs):
+    """A Windows reader can briefly deny a rename or deletion after close."""
+    for delay in (.02, .05, .1):
+        try:
+            return operation(*args, **kwargs)
+        except (OSError, RuntimeError) as exc:
+            if getattr(exc, "winerror", None) not in (32, 33):
+                raise
+            time.sleep(delay)
+    return operation(*args, **kwargs)
+
+
 def _dump(path, data):
     temp = path.with_suffix(".tmp")
 
@@ -200,7 +225,7 @@ def _dump(path, data):
                 out.write(encode(str(stream)) + ":" + encode(rows))
             out.write("}")
         out.write("}")
-    temp.replace(path)
+    retry_sharing(temp.replace, path)
 
 
 def write(path, manifest, tables, assets, tracks):
@@ -215,11 +240,11 @@ def write(path, manifest, tables, assets, tracks):
         moved = []
         try:
             for name in ("packs", "manifest.json", "scene.json"):
-                (stage / name).rename(path / name)
+                retry_sharing((stage / name).rename, path / name)
                 moved.append(name)
         except OSError:
             for name in reversed(moved):
-                (path / name).rename(stage / name)
+                retry_sharing((path / name).rename, stage / name)
             raise
 
 
@@ -249,7 +274,7 @@ def _write(path, manifest, tables, assets, tracks):
                 dict(tick=k, frac=frac, table=name, **pack.table(manifest["schemas"][name], cols, True))
             )
     scene["tracks"].sort(key=lambda r: (r["tick"], r["frac"], r["table"]))
-    tmp.replace(path / "packs/scene.pack")
+    retry_sharing(tmp.replace, path / "packs/scene.pack")
     _dump(path / "manifest.json", manifest)
     if lineage is None:
         del scene["lineage"]
@@ -332,7 +357,15 @@ class PublishedColumns(_Columns):
         self.path = Path(path)
         self._progress = iter(progress)
         self._seen = {}
+        self._manifest_digest = None
         self._last = None
+
+    @cached_property
+    def manifest(self):
+        # The first published tick guarantees the liquid clock exists.
+        raw = (self.path / "manifest.json").read_bytes()
+        self._manifest_digest = digest(raw)
+        return json.loads(raw)
 
     def _frame(self, k):
         if self._last is None or self._last["tick"] != k:
@@ -355,8 +388,13 @@ class PublishedColumns(_Columns):
     def finish(self):
         _require(next(self._progress, None) is None, "Unexpected liquid frame")
         checked = _scan(self.path, True)
-        _require(len(checked) == len(self._seen)+2 and self._seen.items() <= checked.items(),
+        _require(len(checked) == len(self._seen)+2 and self._seen.items() <= checked.items()
+                 and (self._manifest_digest is None or checked["manifest.json"] == self._manifest_digest),
                  "Liquid take changed during bake")
+
+
+class _Collider(tuple):
+    """The public five pose fields plus stable receiver identity."""
 
 
 class Reader(_Columns):
@@ -411,29 +449,32 @@ class Reader(_Columns):
         return {int(o["piece"]) for o in self.manifest["objects"] if o["key"] in keys}
 
     @cached_property
-    def _collision_boxes(self):
+    def _liquid_shapes(self):
         return {}
 
-    def box_instances(self, tick):
-        """Yield poses, scales and half extents of collision boxes."""
+    def collider_instances(self, tick, *, columns=None):
+        """Yield poses, scales and water collision geometry."""
         if "pieces" not in self.manifest["schemas"]:
             return
 
         def read(key, fmt):
-            return struct.iter_unpack("<"+fmt, self.column(tick, "pieces", key))
+            return struct.iter_unpack("<"+fmt, (columns or self).column(tick, "pieces", key))
 
-        sizes = self._collision_boxes
+        sizes = self._liquid_shapes
         for (key,), (flags,), (proto,), scale, p, q in zip(
             read("id", "Q"), read("flags", "I"), read("proto", "I"),
             read("scale", "3f"), read("P", "3f"), read("orient", "4f"), strict=True
         ):
             if not flags & 1 or key in self._liquid_exclusions:
                 continue
-            asset = self.manifest["prototypes"][proto]["collision"]
+            prototype = self.manifest["prototypes"][proto]
+            asset = prototype.get("fluid", prototype["collision"])
             if asset not in sizes:
-                sizes[asset] = box_half_extents(self.asset(asset)) if asset else None
+                sizes[asset] = _liquid_shape(self.asset(asset)) if asset else None
             if sizes[asset] is not None:
-                yield p, q, scale, sizes[asset]
+                row = _Collider((p, q, scale, *sizes[asset]))
+                row.key = key
+                yield row
 
     def asset(self, key):
         data = self._read(self.scene["assets"][key], -1)

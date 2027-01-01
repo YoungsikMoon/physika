@@ -41,8 +41,10 @@ static void run(World w, float (&out)[8], const char *name, void (*step)(const W
   copy(w.q, 4*points), copy(w.length, points), copy(w.clear, 1), copy(w.lean, 4);
   copy(w.touch, points), copy(w.touchN, points), copy(w.of, 2*w.touches);
   copy(w.grip, 4*w.touches), copy(w.place, TOUCH*w.touches), copy(w.near, NEAR*w.touches);
+  int vertices = 0;
+  if (w.tri) for (int i = 0; i < 3*w.bodies; i++) if (w.tri[i] >= vertices) vertices = w.tri[i] + 1;
   copy(w.tri, 3*w.bodies), copy(w.rim, w.bodies), copy(w.face, 9*w.bodies);
-  copy(w.body0, 3*(2+w.bodies)), copy(w.body1, 3*(2+w.bodies));
+  copy(w.body0, 3*vertices), copy(w.body1, 3*vertices);
   copy(w.binFirst, 3), copy(w.binTri, w.bodies);
   copy(w.mass, 2), copy(w.weight, 2), copy(w.spots, 2), copy(w.room, 2), copy(w.usual, 2);
   copy(w.target, 6), copy(w.field, 6);
@@ -112,6 +114,94 @@ static int translation() {
   float speed = out[0];
   printf("grid at 1 mm/s: %.4f mm/s\n", 1e3 * speed);
   return !(std::abs(speed - v[0]) < 1e-6f);
+}
+
+// The margin of each face extends past the ridge. Try both windings
+// of a garment and the two hits on either side of a sample on a solid.
+enum Approach { Across, Under, Returning, FromRim, UnderEdge, RoundedEdge, BesideSheet };
+static int margin(bool open, bool reversed, float direction, float height, int samples = 2, int points = 2, Approach approach = Across) {
+  World w{};
+  int n = open ? samples : 3, off = 0, own = -1, mark = BLOCKED;
+  int tri[] = {0,1,2, 1,3,2, 4,5,6}, rim[] = {open ? 8 : 0, open ? 8 : 0, 16 | 8};
+  int bins[] = {0,2,2}, faces[] = {0,1,2}, of[] = {0,1,0,1,0,1}, first[] = {0,0,2}, count[] = {0,n,1};
+  if (reversed) tri[1] = 2, tri[2] = 1, tri[4] = 2, tri[5] = 3;
+  float u = open ? .005f : .5f, top = open ? .001f : 0, z = top + height * (open ? .0000002f : .00002f);
+  // A separate sheet one micron to the side wins the nearest query
+  // between the hits. The hair never crosses that sheet.
+  float body[] = {-u,0,top-u, 0,-u,top, 0,u,top, u,0,top-u,
+                  -.001f,1e-6f,-.001f, .001f,1e-6f,-.001f, 0,1e-6f,.001f};
+  // A shorter outgoing segment bends along the crease. Its parameter
+  // cannot be averaged with the incoming one to locate the joint.
+  float x[] = {open ? -.002f : -.004015f,0,z, open ? .002f : .003985f,0,z, .001f,.0003f,z};
+  if (points == 3) of[5] = 2, count[1] = 2, x[3] = 0;
+  // Both legs can pierce the actual sheet from underneath. These are
+  // not the two widened margins above the crease.
+  if (approach == Under || approach == UnderEdge) {
+    x[0] = -.001f, x[7] = 0;
+    x[2] = x[8] = top - .002f, x[5] = top + .001f;
+    if (approach == UnderEdge) x[0] = 0, x[2] = top - .001f, x[6] = .001f;
+  }
+  // A vertical entry exactly on the crest. The hit parameter rounds
+  // upward and reconstructing the point puts it beyond the edge.
+  if (approach == RoundedEdge) {
+    float scale = 1.f / 4096;
+    for (int a = 0; a < 12; a++)
+      body[a] = a % 3 == 2 ? (a == 2 || a == 11 ? -scale : 0) : body[a] * scale / u;
+    x[0] = 0, x[2] = -(1.5f + 0x1p-23f)*scale, x[5] = 10.5f*scale;
+    x[6] = scale, x[7] = 0, x[8] = -10.5f*scale;
+  }
+  // Start above the left face. The first leg clips only the right
+  // margin. The returning leg crosses the left face itself.
+  if (approach == Returning) {
+    x[0] = -.00000015f, x[2] = top - .00000005f;
+    x[3] = .001f, x[5] = top + .003f;
+    x[6] = -.002f, x[7] = 0, x[8] = top - .003f;
+  }
+  // Before the first hit the guide can start on the plane of the
+  // other face, outside that triangle. The hit is still on the margin.
+  if (approach == FromRim) {
+    body[4] = -.001f, body[7] = .001f;
+    x[0] = -.001f, x[1] = .002f, x[2] = top - .001f;
+    x[3] = .0004994f, x[4] = -.001f, x[5] = top + .0005006f;
+    x[6] = -.004f, x[7] = 0, x[8] = top - .00400015f;
+  }
+  x[0] *= direction, x[3] *= direction, x[6] *= direction;
+  float q[3*TOUCH] = {}, near[3*NEAR] = {}, face[27] = {}, grip[12] = {};
+  GuideLaw law{};
+  w.lanes = 1, w.off = &off, w.count = &points, w.touch = first, w.touchN = count, w.of = of;
+  w.body0 = w.body1 = body, w.tri = tri, w.rim = rim, w.bodies = 2, w.at1 = 1;
+  w.x = w.old = x, w.place = q, w.near = near, w.gap = .001f;
+  w.binFirst = bins, w.binTri = faces, w.bx = w.by = w.bz = 1;
+  w.blow = {-.01f,-.01f,-.01f}, w.bdx = .02f, w.facing = {{1,0,0},{0,1,0},{0,0,1}};
+  w.law = &law, w.face = face, w.grip = grip, w.own = &own, w.mark = &mark, w.touches = n, w.reach = .005f;
+  if (approach == BesideSheet) w.bodies = bins[1] = bins[2] = 3;
+  float out[8] = {};
+  run(w, out, "testMargin", marginStep);
+  if (approach == BesideSheet) {
+    printf("beside sheet: nearest %.0f, normal %.4f, fraction %.6f\n", out[5], out[2], out[4]);
+    return !(out[5] == 2 && out[2] > .99f && std::abs(out[4] - .501875f) < 1e-5f);
+  }
+  if (!open && height < 0) {
+    // A sample genuinely inside the solid stays on its own face.
+    // Replacing it by the crest moves the contact and its friction anchor.
+    printf("inside solid: normal %.4f, fraction %.6f\n", out[2], out[4]);
+    return !(out[2] > .7f && out[2] < .71f && out[4] == .5f);
+  }
+  if (open && n == 3) out[0] = out[2], out[1] = out[3];
+  if (points == 3 && out[4] != 1) return 1;
+  if (approach == Under || approach == UnderEdge || approach == RoundedEdge) {
+    printf("under a fold: normal %.4f, clearance %.6f mm\n", out[0], 1000*out[1]);
+    // Entering at the edge can leave by the entry face itself. Its
+    // own downward plane then supports the joint instead of the bisector.
+    if (approach != Under) return !(out[0] < -.7f && out[1] < -.0007f);
+    return !(out[0] < -.99f && std::abs(out[1] + .001f) < 2e-8f);
+  }
+  if (approach == Returning || approach == FromRim) {
+    printf("returning: normal %.4f, clearance %.6f mm\n", out[0], 1000*out[1]);
+    return !(out[0] > .99f && std::abs(out[1] - (x[5] - top)) < 2e-8f);
+  }
+  printf("ridge %s normal %.4f, clearance %.6f mm\n", points == 3 ? "joint" : !open ? "split" : n == 3 ? "middle" : "open", out[0], 1000*out[1]);
+  return !(out[0] > .99f && std::abs(out[1] - (z - top)) < 2e-8f);
 }
 
 // A ridge crosses halfway along a segment. Moving the sample from its
@@ -449,6 +539,57 @@ static float pressure(bool mixed) {
   return cell[CELL * 62 + 7];
 }
 
+// The processor visits occupied cells in source order. Compare every
+// destination with the single-cell sum, including the outer layer.
+static int planes(bool mixed) {
+  World w{};
+  constexpr int N = 7 * 6 * 5;
+  int sum[N * (SUMS + 2)] = {};
+  float cell[N * CELL] = {}, expected[N * CELL] = {};
+  w.nx = 7, w.ny = 6, w.nz = 5, w.sum = sum, w.cell = expected;
+  w.dx = .01f, w.h = .002f, w.fast = 1e6f, w.common = .003f, w.graded = mixed;
+  for (int k = 1; k < 4; k++) for (int j = 1; j < 5; j++) for (int i = 1; i < 6; i++) {
+    int c = i + 7 * (j + 6 * k);
+    if (c % 3 == 0) continue;
+    int *s = sum + SUMS * c;
+    s[0] = c * 2000, s[1] = c * 1700;
+    momentum(s + 2, .123f * c), momentum(s + 4, -2.3f * j), momentum(s + 6, .007f * k);
+    if (mixed) raiseScale(material(w, c), 1e5f * i), material(w, c)[1] = s[0];
+  }
+  for (int c = 0; c < N; c++) settle(w, c);
+  w.cell = cell;
+  for (int k = 0; k < 5; k++) settlePlane(w, k);
+  for (int c = 0; c < N; c++) for (int j = 3; j < CELL; j++) {
+    // Multiplication by the local material scale or w.common can fuse
+    // with addition. Only pressure uses those two weighted sums.
+    float a = cell[c * CELL + j], b = expected[c * CELL + j];
+    if (!(j == 7 ? std::abs(a - b) <= 1e-6f * std::abs(b) : a == b)) {
+      printf("cell %d component %d, mixed %d: %.9g, expected %.9g\n", c, j, mixed, a, b);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// The 512 sampled roots used to change rows when equal Xs traded places.
+static double rowSpacing(bool flip) {
+  constexpr int N = 1024;
+  std::vector<int> first(N + 1);
+  std::vector<double> x(6*N);
+  for (int i = 0; i < N; i++) {
+    int k = i / 2;
+    first[i] = 2*i;
+    x[6*i] = x[6*i+3] = .001 * k;
+    x[6*i+1] = x[6*i+4] = ((i & 1) != flip) ? .04 * (1 + k % 2) : 0;
+    x[6*i+5] = .002;
+  }
+  first[N] = 2*N;
+  hair_scene s{};
+  s.hairs = N, s.points = 2*N, s.first = first.data(), s.point = x.data();
+  s.fibre.diameter = 74e-6, s.fibre.density = 1320, s.fibre.young = 4e9;
+  return Groomed(s, 1).spacing;
+}
+
 int main() {
 #if defined(TEST_METAL) || defined(TEST_CUDA)
   const auto cards = card::cards();
@@ -460,6 +601,10 @@ int main() {
 #endif
   card::Card::Turn turn(gpu);
 #endif
+  double a = rowSpacing(false), b = rowSpacing(true);
+  printf("row spacing %.6g mm, reordered %.6g mm\n", 1000*a, 1000*b);
+  if (a != b) return 1;
+  if (planes(false) || planes(true)) return puts("volume plane differs from single cells"), 1;
   float alone = pressure(false), mixed = pressure(true);
   printf("soft lock pressure: %.9g alone, %.9g in a mixed groom\n", alone, mixed);
   if (!(alone > 0 && std::abs(alone-mixed) < 1e-5f*alone)) return 1;
@@ -483,5 +628,17 @@ int main() {
   printf("off-axis anchor: %.3f %.3f mm\n", 1e3*out[2], 1e3*out[3]);
   int failed = !(std::abs(out[0]) < 1e-7 && std::abs(out[1] + .0001f) < 1e-7 &&
                  std::abs(out[2]) < 1e-7 && std::abs(out[3] - .0001f) < 1e-7);
+  for (float direction : {-1.f, 1.f}) {
+    failed += margin(false, false, direction, 1);
+    failed += margin(false, false, direction, -1);
+    failed += margin(false, false, direction, -1, 3, 2, BesideSheet);
+    for (bool reversed : {true, false}) for (Approach approach : {Under, Returning, FromRim, UnderEdge, RoundedEdge})
+      failed += margin(true, reversed, direction, 1, 3, 3, approach);
+    for (bool reversed : {true, false}) for (float height : {-1.f, 1.f}) {
+      failed += margin(true, reversed, direction, height);
+      failed += margin(true, reversed, direction, height, 3);
+      failed += margin(true, reversed, direction, height, 3, 3);
+    }
+  }
   return failed + joint() + grazing() + wedge() + beyondRim() + ridge() + pile(false) + pile(true) + translation() + crease() + carry() + twist();
 }

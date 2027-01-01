@@ -10,6 +10,7 @@
 #include <Jolt/Physics/Collision/ManifoldBetweenTwoFaces.h>
 #include "solvers/dust/sweep.h"
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
+#include <algorithm>
 #include <limits>
 #include <system_error>
 #include <numeric>
@@ -812,7 +813,13 @@ Solver::State::State(RigidSetup scene, int threads)
   glue = std::make_unique<fracture::Glue>(sys, ids, bodies, settings, impact);
   // Keep endpoints with sampled properties independently addressable.
   for (auto &[frame, change] : changes) {
-    for (auto &[i, material] : change.materials) bodies[i].sampled = true;
+    // Contacts already resolve friction and restitution per compound leaf.
+    // Only changes to the shared motion properties require separate bodies.
+    for (auto &[i, m] : change.materials) {
+      auto &b = bodies[i];
+      if (m.mass != b.mass || m.linear != b.lin_damp || m.angular != b.ang_damp || b.impact)
+        b.sampled = true;
+    }
     for (auto &[i, joint] : change.joints) {
       bodies[joint.a].sampled = true;
       bodies[joint.b].sampled = true;
@@ -865,6 +872,76 @@ static void follow(const Body &parent, fracture::Glue &glue, int index, float dt
     }
     p += dt * parent.GetLinearVelocity();
   }
+}
+
+template<class Parent>
+static std::pair<RVec3,Quat> keyed_target(const PieceSetup &b,float u,Parent parent) {
+  constexpr int a=0,b2=1;
+  auto &tr = b.parent < 0 ? b.samples->track : b.samples->relative;
+  Vec3 pa(tr[a].p[0], tr[a].p[1], tr[a].p[2]), pb(tr[b2].p[0], tr[b2].p[1], tr[b2].p[2]);
+  Quat q = to_quat(tr[a]).SLERP(to_quat(tr[b2]), u);
+  RVec3 p(pa + (pb - pa) * u);
+  if (b.parent >= 0) {
+    // On recapture only the destination offset is meaningful.
+    if (b.samples->animated[a] != 1) {
+      p = RVec3(pb);
+      q = to_quat(tr[b2]);
+    }
+    parent(p,q);
+    if (b.samples->animated[a] != 1) {
+      auto &start = b.samples->track[a];
+      RVec3 from(start.p[0], start.p[1], start.p[2]);
+      p = from + (p - from) * u;
+      q = to_quat(start).SLERP(q, u);
+    }
+  }
+  return {p,q};
+}
+
+// Predict the swept solid using the same centre of rotation as Jolt.
+// Gravity enters the liquid projection together with pressure.
+Solver::Motion Solver::predict(size_t i, float fraction) {
+  auto m=motion(i,-1);
+  auto &b=state->bodies[i];
+  float dt=settings().step_seconds()*settings().substeps*fraction;
+  auto &locks=state->sys.GetBodyLockInterfaceNoLock();
+  if (b.samples && b.samples->animated[1]==1) {
+    // Sample each local track before composing it. A chord between
+    // whole-frame endpoints misses an off-axis child during a turn.
+    std::vector<size_t> chain;
+    for(int j=int(i);j>=0;j=state->bodies[j].parent) {
+      const auto &a=state->bodies[j];
+      if(!a.samples || a.samples->animated[1]!=1) break;
+      chain.push_back(j);
+    }
+    RVec3 p=RVec3::sZero();
+    Quat q=Quat::sIdentity();
+    for(auto it=chain.rbegin();it!=chain.rend();++it) {
+      auto &a=state->bodies[*it];
+      std::tie(p,q)=keyed_target(a,fraction,[&](RVec3 &local,Quat &rotation) {
+        if(it==chain.rbegin())
+          follow(*locks.TryGetBody(state->ids[a.parent]),*state->glue,a.parent,dt,local,rotation);
+        else {
+          local=p+q*Vec3(local);
+          rotation=q*rotation;
+        }
+      });
+    }
+    m.pose=pose(i,p,q).transform;
+    // Pose tracks carry unit scale. Only the ordered size changes that
+    // resize_step will apply can change the current shape during drift.
+    auto &sizes = state->resizing;
+    auto change = std::lower_bound(sizes.begin(), sizes.end(), i,
+                                   [](const auto &r, size_t index) { return r.index < index; });
+    if (change != sizes.end() && change->index == i)
+      for (int d = 0; d < 3; ++d) m.scale[d] = change->end[d];
+  } else if (auto body=locks.TryGetBody(state->ids[i]); body && body->IsDynamic()) {
+    RVec3 p=RVec3::sZero();
+    Quat q=Quat::sIdentity();
+    follow(*body,*state->glue,int(i),dt,p,q);
+    m.pose=pose(i,p,q).transform;
+  }
+  return m;
 }
 
 void Solver::begin_frame(int sample) {
@@ -992,7 +1069,55 @@ void Solver::State::resize_step(float u) {
   }
 }
 
-void Solver::step(int sample, int k, const HostSampler &host, float start, const Exchange &exchange) {
+// Compose the keyed target, including recapture in a moving frame.
+std::pair<RVec3,Quat> Solver::State::target(size_t i,float u) const {
+  const auto &b=bodies[i];
+  const auto &locks=sys.GetBodyLockInterfaceNoLock();
+  const float dt=settings.step_seconds();
+  return keyed_target(b,u,[&](RVec3 &p,Quat &q) {
+    follow(*locks.TryGetBody(ids[b.parent]), *glue, b.parent, dt, p, q);
+  });
+}
+
+// Publish the exact velocities that Jolt will use. In particular,
+// MoveKinematic on a parent must precede sampling a following child.
+void Solver::prepare_water(int k) {
+  const float dt=settings().step_seconds();
+  if(!dt) return;
+  auto steps=settings().substeps;
+  if(state->prepared>=0 || k<0 || k>=steps) throw std::logic_error("invalid rigid preparation");
+  auto &bi=state->sys.GetBodyInterfaceNoLock();
+  float u = float(k + 1) / steps;
+  state->resize_step(u);
+  if (settings().debris > 0)
+    for (auto &resize : state->resizing)
+      state->collider_shapes.push_back(bi.GetShape(state->ids[resize.index]));
+  state->move_tracks(u,false);
+  state->prepared=k;
+}
+
+void Solver::State::move_tracks(float u,bool followers) {
+  const float dt=settings.step_seconds();
+  auto &bi=sys.GetBodyInterfaceNoLock();
+  auto &locks=sys.GetBodyLockInterfaceNoLock();
+  for (size_t i : kin) {
+    auto &b = bodies[i];
+    if ((followers && b.parent<0) || b.samples->animated[1] != 1) continue;
+    auto [p,q]=target(i,u);
+    // Validate the same centre-of-mass displacement and rotation Jolt
+    // will use, including recapture and parent motion.
+    auto &body = *locks.TryGetBody(ids[i]);
+    Vec3 delta(p + q * body.GetShape()->GetCenterOfMass() - body.GetCenterOfMassPosition());
+    Vec3 omega = (q * body.GetRotation().Conjugated()).GetAngularVelocity(dt);
+    if (!((delta / dt).Abs().ReduceMax() <= coordinate_limit && omega.Length() <= coordinate_limit))
+      throw std::runtime_error(std::to_string(b.id) + ": track velocity out of range");
+    if (delta.Length() > 2 * body.GetShape()->GetInnerRadius()) stats.fast_kinematic.add(i);
+    bi.MoveKinematic(ids[i], p, q, dt);
+  }
+}
+
+void Solver::step(int sample, int k, const HostSampler &host, float start, const Exchange &exchange,
+                  const Exchange &after_drift) {
   check_interval(settings(), sample);
   if (k < 0 || k >= settings().substeps) throw std::out_of_range("invalid substep");
   auto &sys = state->sys;
@@ -1002,7 +1127,7 @@ void Solver::step(int sample, int k, const HostSampler &host, float start, const
   auto &surfaces = state->surfaces;
   auto &filter = state->filter;
   const int tick = sample + 1, steps = state->settings.substeps;
-  constexpr int a = 0, b2 = 1;
+  constexpr int b2 = 1;
   const float dt = state->settings.step_seconds();
   if (dt == 0) return;
   state->glue->set_step(dt, k, steps);
@@ -1075,42 +1200,12 @@ void Solver::step(int sample, int k, const HostSampler &host, float start, const
       return group->CanCollide(other.GetCollisionGroup());
     }
   };
-  float u = float(k + 1) / steps;
-  state->resize_step(u);
-  if (settings().debris > 0)
-    for (auto &resize : state->resizing)
-      state->collider_shapes.push_back(bi.GetShape(state->ids[resize.index]));
-  for (size_t i : state->kin) {
-    auto &b = bodies[i];
-    auto &tr = b.parent < 0 ? b.samples->track : b.samples->relative;
-    if (b.samples->animated[b2] != 1) continue;
-    Vec3 pa(tr[a].p[0], tr[a].p[1], tr[a].p[2]), pb(tr[b2].p[0], tr[b2].p[1], tr[b2].p[2]);
-    Quat q = to_quat(tr[a]).SLERP(to_quat(tr[b2]), u);
-    RVec3 p(pa + (pb - pa) * u);
-    if (b.parent >= 0) {
-      // On recapture only the destination offset is meaningful.
-      if (b.samples->animated[a] != 1) {
-        p = RVec3(pb);
-        q = to_quat(tr[b2]);
-      }
-      follow(*locks.TryGetBody(state->ids[b.parent]), *state->glue, b.parent, dt, p, q);
-      if (b.samples->animated[a] != 1) {
-        auto &start = b.samples->track[a];
-        RVec3 from(start.p[0], start.p[1], start.p[2]);
-        p = from + (p - from) * u;
-        q = to_quat(start).SLERP(q, u);
-      }
-    }
-    // Validate the same centre-of-mass displacement and rotation Jolt
-    // will use, including recapture and parent motion.
-    auto &body = *locks.TryGetBody(state->ids[i]);
-    Vec3 delta(p + q * body.GetShape()->GetCenterOfMass() - body.GetCenterOfMassPosition());
-    Vec3 omega = (q * body.GetRotation().Conjugated()).GetAngularVelocity(dt);
-    if (!((delta / dt).Abs().ReduceMax() <= coordinate_limit && omega.Length() <= coordinate_limit))
-      throw std::runtime_error(std::to_string(b.id) + ": track velocity out of range");
-    if (delta.Length() > 2 * body.GetShape()->GetInnerRadius()) state->stats.fast_kinematic.add(i);
-    bi.MoveKinematic(state->ids[i], p, q, dt);
-  }
+  if(state->prepared<0) prepare_water(k);
+  // The pressure impulse may have changed a dynamic ancestor since
+  // preparation. Refresh followers in parent order without resizing again.
+  else if(state->prepared==k) state->move_tracks(float(k+1)/steps,true);
+  if(state->prepared!=k) throw std::logic_error("different prepared rigid interval");
+  state->prepared=-1;
   // Velocity now covers the current sweep, including an animated recapture.
   if (exchange) exchange(*this);
   if (auto change = state->changes.find(tick); change != state->changes.end()) {
@@ -1150,7 +1245,14 @@ void Solver::step(int sample, int k, const HostSampler &host, float start, const
   }
   // Capture incoming velocities alongside the sleep checks.
   auto &before = state->glue->before;
-  std::fill(before.begin(), before.end(), fracture::Glue::Before{});
+  auto &captured = state->glue->captured;
+  // Each body owns one row. Finish clearing the previous active set
+  // before the next one writes its velocities in a different order.
+  size_t clear_ranges = std::min<size_t>(state->jobs.GetMaxConcurrency(), motion_workers(captured.size()));
+  state->parallel_ranges("Clear incoming motion", captured.size(), clear_ranges, [&](size_t begin, size_t end) {
+    for (size_t j = begin; j < end; ++j) before[captured[j]] = {};
+  });
+  captured.resize(count);
   size_t ranges = std::min<size_t>(state->jobs.GetMaxConcurrency(), motion_workers(count));
   const bool record_sweeps = moving_panels || !state->statics.empty();
   if (record_sweeps) state->motions.resize(count);
@@ -1158,9 +1260,10 @@ void Solver::step(int sample, int k, const HostSampler &host, float start, const
     for (size_t j = begin; j < end; ++j) {
       Body *body = locks.TryGetBody(active[j]);
       if (record_sweeps) state->motions[j].body = nullptr;
+      captured[j] = body->GetUserData();
       if (moving_panels && !body->IsInBroadPhase()) continue;
       auto i = body->GetUserData();
-      before[i] = {body->GetLinearVelocity(), body->GetAngularVelocity()};
+      state->glue->capture(i, *body);
       if (body->IsActive() && !state->glue->first_active[i])
         state->glue->first_active[i] = state->glue->substep;
       if (record_sweeps && body->IsDynamic() &&
@@ -1478,6 +1581,9 @@ void Solver::step(int sample, int k, const HostSampler &host, float start, const
       bi.SetPositionAndRotation(state->ids[i], p, q, EActivation::DontActivate);
     }
   }
+  // Deliver liquid impacts to the still-live members before fracture.
+  // A closing hit at the endpoint cannot move the pose just integrated.
+  if(after_drift) after_drift(*this);
   state->stats.broken += state->glue->advance([&](size_t n, const auto &solve) {
     // Component sizes can differ by orders of magnitude after a cut.
     size_t workers = std::min<size_t>(n, state->jobs.GetMaxConcurrency());

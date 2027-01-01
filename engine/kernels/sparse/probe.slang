@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #ifndef PHYSIKA_SPARSE_PROBE
 #define PHYSIKA_SPARSE_PROBE
+// Round halfway coordinates to the even voxel on every backend.
+// Metal round() breaks ties away from zero, unlike Vulkan on our GPUs.
+int3 nearestVoxel(float3 p) {
+    int3 base=int3(p);
+    float3 d=abs(p-float3(base));
+    bool3 step=(d>.5) | ((d==.5) & ((base&1)!=0));
+    return base+int3(step)*int3(sign(p));
+}
 // Keys are signed voxel origins. Triples have no trailing alignment word.
 int3 tile_origin(int3 voxel) { return voxel & ~7; }
 uint cell(int3 voxel) {

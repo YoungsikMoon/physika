@@ -9,7 +9,7 @@ release on a frame or break by force or strain. Either end can be a fully
 pinned vertex, including one with a pin path.
 
 Hard links, including an attachment to a world-space target without
-`stiffness`, use the earlier solver. It can run on the processor when the
+`stiffness`, use the earlier solver. It can run on the processor (CPU) when the
 whole bake fits within 2,048 vertices and 4,096 triangles and has no static
 or prescribed rigid colliders or force fields. Count duplicated vertices
 along split seams. Bakes beyond these limits require a usable Metal or

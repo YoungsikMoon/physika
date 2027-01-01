@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "state.h"
+#include <Jolt/Physics/Constraints/TwoBodyConstraint.h>
+#include <Jolt/Physics/Constraints/DistanceConstraint.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
+#include <Jolt/Physics/Constraints/SixDOFConstraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include "world/field_record.h"
 #include <cfenv>
 #include <Jolt/Geometry/RayAABox.h>
@@ -39,6 +45,202 @@ void Solver::State::apply_programs(float time, float dt) {
       glue->apply(i, force, torque);
   }
 }
+// A free sweep can turn at a passive wall. Bound the travel between
+// feedback samples by the same quarter-cell error as the pose ring,
+// rounding up to a divisor of the authored clock. Unconstrained flight
+// needs no extra samples. Driven obstacles can reverse within the tick.
+int Solver::contactSteps(size_t piece,float h) const {
+  const auto &s=settings();
+  int n=s.substeps;
+  if(n==1 || !(h>0) || !state->programs.empty() || !state->fields.empty() ||
+     !state->resizing.empty()) return n;
+  const auto &locks=state->sys.GetBodyLockInterfaceNoLock();
+  const auto &body=*locks.TryGetBody(state->ids[piece]);
+  float dt=n*s.step_seconds();
+  auto local=body.GetShape()->GetLocalBounds();
+  float radius=(local.GetCenter().Abs()+local.GetExtent()).Length();
+  float spin=body.GetAngularVelocity().Length()*radius*dt;
+  Vec3 travel=body.GetLinearVelocity()*dt;
+  Vec3 fall=Vec3(s.gravity[0],s.gravity[1],s.gravity[2])*(dt*dt);
+  auto start=body.GetWorldSpaceBounds(),sweep=start;
+  sweep.Encapsulate(AABox(start.mMin+travel,start.mMax+travel));
+  sweep.ExpandBy(fall.Abs()+Vec3::sReplicate(spin+state->sys.GetPhysicsSettings().mSpeculativeContactDistance));
+  bool contact=false;
+  for(size_t j=0;j<state->ids.size();++j) if(j!=piece) {
+    auto id=state->ids[j];
+    if(id.IsInvalid() || !state->sys.GetBodyInterfaceNoLock().IsAdded(id)) continue;
+    auto &other=*locks.TryGetBody(id);
+    if(!other.IsStatic()) return n;
+    contact |= sweep.Overlaps(other.GetWorldSpaceBounds());
+  }
+  if(!contact) return 1;
+  // Under constant acceleration the last n/k semi-implicit steps
+  // carry the largest gravity increment. Bound that slice separately
+  // from the initial speed so a reversal cannot cancel the estimate.
+  float distance=travel.Length()+spin, drop=fall.Length();
+  for(int k=1;k<n;++k)
+    if(n%k==0 && (distance+drop*(1.f-.5f/k+.5f/n))/k<=.25f*h) return k;
+  return n;
+}
+
+Mobility Solver::mobility(size_t piece) const {
+  Mobility result{};
+  auto id=state->ids.at(piece);
+  if (id.IsInvalid() || !state->sys.GetBodyInterfaceNoLock().IsAdded(id)) {
+    result.retired=true;
+    return result;
+  }
+  auto &body=*state->sys.GetBodyLockInterfaceNoLock().TryGetBody(id);
+  Vec3 center;
+  auto velocity=state->glue->sample(unsigned(piece),center);
+  auto spin=body.GetAngularVelocity();
+  auto p=body.GetPosition();
+  auto q=body.GetRotation();
+  (void)state->glue->pose(unsigned(piece),body,p,q);
+  result.orientation={q.GetX(),q.GetY(),q.GetZ(),q.GetW()};
+  for(int a=0;a<3;++a) {
+    result.center[a]=center[a];
+    result.linear[a]=velocity[a];
+    result.angular[a]=spin[a];
+  }
+  auto bounds=body.GetShape()->GetLocalBounds();
+  result.radius=Vec3::sMax(bounds.mMin.Abs(),bounds.mMax.Abs()).Length();
+  if (!body.IsDynamic()) {
+    // prepare_water has composed MoveKinematic from the accepted
+    // parent and the sampled local target for this exact drift.
+    if(body.IsKinematic() && piece<state->bodies.size()) {
+      for(int j=state->bodies[piece].parent;j>=0;j=state->bodies[j].parent) {
+        auto parent=state->sys.GetBodyLockInterfaceNoLock().TryGetBody(state->ids[j]);
+        if(!parent || !parent->IsKinematic()) {
+          result.follower=parent && parent->IsDynamic();
+          break;
+        }
+      }
+    }
+    return result;
+  }
+  result.group=id.GetIndex();
+  result.inverseMass=body.GetMotionProperties()->GetInverseMass();
+  auto arm=center-body.GetCenterOfMassPosition();
+  auto inertia=body.GetInverseInertia();
+  for(int a=0;a<3;++a) {
+    result.arm[a]=arm[a];
+    for(int b=0;b<3;++b) result.inverseInertia[a][b]=inertia(a,b);
+  }
+  result.radius+=arm.Length();
+  auto pin=[&](Vec3 offset,int mask) {
+    for(int a=0;a<3;++a) if(mask&(1<<a)) {
+      auto moment=offset.Cross(a==0 ? Vec3::sAxisX() : a==1 ? Vec3::sAxisY() : Vec3::sAxisZ());
+      Mobility::Row row{0,0,0,moment[0],moment[1],moment[2]};
+      row[a]=1;
+      result.constrain(row);
+    }
+  };
+  pin(body.GetPosition()-body.GetCenterOfMassPosition(),state->bodies[piece].locks);
+  // Sample each live support once, from its first dynamic endpoint.
+  // A dry partner still has a receiver. A prescribed partner has no
+  // incremental velocity, whether it is static or following a track.
+  const auto &slots=state->support_slots;
+  auto from=std::lower_bound(slots.begin(),slots.end(),std::make_pair(id.GetIndex(),size_t(0)));
+  for(auto it=from;it!=slots.end() && it->first==id.GetIndex();++it) {
+    const auto &c=state->cons[it->second];
+    if(!c.live || (c.a!=id && c.b!=id)) continue;
+    auto &joint=*static_cast<TwoBodyConstraint *>(c.c.GetPtr());
+    bool first=c.a==id;
+    auto partner=first ? joint.GetBody2():joint.GetBody1();
+    if(!joint.GetEnabled() || (!first && partner->IsDynamic())) continue;
+    uint32_t peer=partner->IsDynamic() ? partner->GetID().GetIndex():core::absent;
+    auto frame=first ? joint.GetConstraintToBody1Matrix():joint.GetConstraintToBody2Matrix();
+    auto other=first ? joint.GetConstraintToBody2Matrix():joint.GetConstraintToBody1Matrix();
+    auto r=body.GetRotation()*frame.GetTranslation();
+    auto s=partner->GetRotation()*other.GetTranslation();
+    auto axes=joint.GetBody1()->GetRotation();
+    auto basis=joint.GetConstraintToBody1Matrix();
+    Vec3 directions[]={axes*basis.GetAxisX(),axes*basis.GetAxisY(),axes*basis.GetAxisZ()};
+    // Translational slider rows use body 2's anchor on both bodies.
+    bool slider=c.type=="SLIDER";
+    bool six=joint.GetSubType()==EConstraintSubType::SixDOF;
+    auto locked=[&](int k) {
+      return slider ? k!=0 : static_cast<SixDOFConstraint &>(joint).IsFixedAxis(SixDOFConstraint::EAxis(k));
+    };
+    if(slider || (six && !(locked(0) && locked(1) && locked(2)))) {
+      Vec3 delta=Vec3(partner->GetCenterOfMassPosition()-body.GetCenterOfMassPosition());
+      if(first) r=delta+s;
+      else s=r-delta;
+    }
+    Vec3 linear=partner->GetLinearVelocity(),angular=partner->GetAngularVelocity();
+    auto difference=linear+angular.Cross(s)-body.GetLinearVelocity()-body.GetAngularVelocity().Cross(r);
+    auto support=[&](Vec3 dir,bool spin,bool unilateral=false) {
+      auto row=[&](Vec3 offset,Vec3 axis) -> Mobility::Row {
+        auto force=spin ? Vec3::sZero():axis;
+        auto torque=spin ? axis:offset.Cross(axis);
+        return {force[0],force[1],force[2],torque[0],torque[1],torque[2]};
+      };
+      double deficit=dir.Dot(spin ? angular-body.GetAngularVelocity():difference);
+      result.constrain(row(r,dir),peer,row(s,-dir),unilateral,deficit);
+    };
+    // Jolt measures body 2 relative to body 1. At the upper stop
+    // a compressive reaction acts along the axis on body 1 and
+    // against it on body 2. Reverse that row at the lower stop.
+    auto stop=[&](float x,float lo,float hi,bool spin) {
+      if(x>lo && x<hi) return;
+      // A hinge can pass the angle wrap while outside the interval.
+      // Choose the same end as HingeConstraint::IsMinLimitClosest.
+      bool lower=spin ? std::abs(CenterAngleAroundZero(x-lo))<std::abs(CenterAngleAroundZero(x-hi))
+                      : x<=lo;
+      support(first==lower ? -directions[0]:directions[0],spin,true);
+    };
+    // Match Jolt's SwingTwistConstraintPart. Tight limits count as
+    // locks, in the frame after swing and before twist.
+    auto rotation=[&](Quat relative,Vec3 lo,Vec3 hi) {
+      Quat swing,twist;
+      relative.GetSwingTwist(swing,twist);
+      auto world=axes*basis.GetQuaternion()*swing;
+      constexpr float eps=DegreesToRadians(.5f);
+      Vec3 axis[]={world.RotateAxisX(),world.RotateAxisY(),world.RotateAxisZ()};
+      for(int k=0;k<3;++k)
+        if((six && locked(k+3)) || (lo[k]>-eps && hi[k]<eps)) support(axis[k],true);
+    };
+    if(slider || six) {
+      for(int k=0;k<3;++k) if(locked(k)) support(directions[k],false);
+      if(slider) {
+        for(auto axis:directions) support(axis,true);
+        auto &link=static_cast<SliderConstraint &>(joint);
+        if(link.HasLimits()) stop(link.GetCurrentPosition(),link.GetLimitsMin(),link.GetLimitsMax(),false);
+      } else {
+        auto &link=static_cast<SixDOFConstraint &>(joint);
+        rotation(link.GetRotationInConstraintSpace(),link.GetRotationLimitsMin(),link.GetRotationLimitsMax());
+      }
+      continue;
+    }
+    if(c.type=="DISTANCE") {
+      auto &link=static_cast<DistanceConstraint &>(joint);
+      Vec3 delta=Vec3((partner->GetCenterOfMassPosition()+s)-(body.GetCenterOfMassPosition()+r));
+      float length=delta.Length();
+      auto lo=link.GetMinDistance(),hi=link.GetMaxDistance();
+      if(length>0 && (length<=lo || length>=hi))
+        support((length>=hi ? delta:-delta)/length,false,lo!=hi);
+      continue;
+    }
+    for(auto axis:{Vec3::sAxisX(),Vec3::sAxisY(),Vec3::sAxisZ()}) support(axis,false);
+    if(c.type=="FIXED") {
+      for(auto axis:{Vec3::sAxisX(),Vec3::sAxisY(),Vec3::sAxisZ()}) support(axis,true);
+    } else if(c.type=="CONE_TWIST") {
+      auto &cone=static_cast<SwingTwistConstraint &>(joint);
+      float y=cone.GetPlaneHalfConeAngle(),z=cone.GetNormalHalfConeAngle();
+      rotation(cone.GetRotationInConstraintSpace(),Vec3(cone.GetTwistMinAngle(),-y,-z),
+               Vec3(cone.GetTwistMaxAngle(),y,z));
+    } else if(c.type=="HINGE") {
+      // Jolt's constraint X axis is the hinge axis.
+      auto &link=static_cast<HingeConstraint &>(joint);
+      if(link.HasLimits()) stop(link.GetCurrentAngle(),link.GetLimitsMin(),link.GetLimitsMax(),true);
+      for(auto axis:{other.GetAxisY(),other.GetAxisZ()})
+        support(partner->GetRotation()*axis,true);
+    }
+  }
+  return result;
+}
+
 dust::XYZ Solver::local_center(size_t piece) const {
   auto com = state->glue->local_center(unsigned(piece));
   auto& b = state->bodies.at(piece);

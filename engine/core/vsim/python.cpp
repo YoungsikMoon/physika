@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #include "json.h"
+#include "export/mist.h"
 #include <cstring>
 #include <filesystem>
 #ifdef _WIN32
@@ -53,8 +54,13 @@ API char *physika_scene_index(const char *path) noexcept {
 
 API char *physika_scan(const char *path, int fingerprints) noexcept {
   return result([&] {
-    return physika::core::vsim::scan(std::filesystem::u8path(path),
-                                     fingerprints != 0);
+    try {
+      return physika::core::vsim::scan(std::filesystem::u8path(path), fingerprints != 0);
+    } catch (const physika::core::Error &e) {
+      // Only a positive format diagnosis permits pruning a stopped take.
+      if (e.code != "vsim.invalid") throw;
+      return std::string("?") + e.what();
+    }
   });
 }
 
@@ -69,6 +75,14 @@ API char *physika_columns(const char *data, size_t size) noexcept {
     for (auto key : {"tick", "tables", "grids"})
       out.put(row, key, doc.root()[key]);
     return out.dump(row);
+  });
+}
+
+API char *physika_liquid_mist_grid(const char *path,double h,const double *rows,size_t count,
+                                    double x,double y,double z,unsigned velocityBytes) noexcept {
+  return result([&] {
+    physika::vdb::mist(std::filesystem::u8path(path),h,rows,count,{x,y,z},velocityBytes);
+    return std::string{};
   });
 }
 

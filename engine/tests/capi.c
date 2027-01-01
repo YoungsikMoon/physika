@@ -303,27 +303,32 @@ static int impacts(void *ctx, const vs_sample *s) {
   Host *h = ctx;
   CHECK(s->tick == h->samples++);
   const vs_column *kind = column(s,"events","kind",VS_U32,1);
-  // All three pairs begin inside an episode. Only the two returns fire.
-  CHECK(kind->count == (s->tick == 0 ? 0 : 1));
+  // Three incoming hits at time zero, then C and B return. The first
+  // sphere also transfers 2/7 of its horizontal momentum as it rolls.
+  static const struct { int body; float x, frac, slide, down; } hits[] = {
+    {0, 0, 0, 4.f / 7, 4.2f}, {1, 3, 0, 0, 8.2f}, {2, -3, 0, 0, 4.56f},
+    {2, -3, 4.f / 25, 0, .2f}, {1, 3, 16.f / 25, 0, 8.2f}
+  };
+  CHECK(kind->count == (s->tick == 0 ? 0 : s->tick == 1 ? 4 : 1));
   for (uint64_t i = 0; i < kind->count; ++i) {
-    int body = s->tick == 2 ? 1 : 2;
-    float x = s->tick == 2 ? 3.f : -3.f;
-    float down = s->tick == 2 ? 8.2f : .2f;
+    size_t k = s->tick == 1 ? i : 4;
+    int body = hits[k].body;
+    float x = hits[k].x, slide = hits[k].slide, down = hits[k].down;
     CHECK(((const uint32_t *)kind->host)[i] == 1);
     CHECK(((const uint64_t *)column(s,"events","a",VS_U64,1)->host)[i] == PIECE + body);
     CHECK(((const uint64_t *)column(s,"events","b",VS_U64,1)->host)[i] == PIECE + 3);
     CHECK(((const int64_t *)column(s,"events","tick",VS_I64,1)->host)[i] == s->tick);
     float frac = ((const float *)column(s,"events","frac",VS_F32,1)->host)[i];
-    CHECK(frac == (s->tick == 2 ? 16.f / 25 : 4.f / 25));
+    CHECK(frac == hits[k].frac);
     const float *p = (const float *)column(s,"events","P",VS_F32,3)->host + 3*i;
     const float *n = (const float *)column(s,"events","N",VS_F32,3)->host + 3*i;
     const float *j = (const float *)column(s,"events","linear_impulse",VS_F32,3)->host + 3*i;
     CHECK(fabsf(p[0]-x) < 1e-5f && fabsf(p[1]) < 1e-5f && fabsf(p[2]) < 1e-5f);
     CHECK(fabsf(n[0]) < 1e-5f && fabsf(n[1]) < 1e-5f && fabsf(n[2]+1) < 1e-5f);
-    CHECK(fabsf(j[0]) < 1e-5f && fabsf(j[1]) < 1e-5f);
+    CHECK(fabsf(j[0] - slide) < 1e-5f && fabsf(j[1]) < 1e-5f);
     CHECK(fabsf(j[2] + down) < 3e-5f);
     float magnitude = ((const float *)column(s,"events","impulse",VS_F32,1)->host)[i];
-    CHECK(fabsf(magnitude - down) < 3e-5f);
+    CHECK(fabsf(magnitude - sqrtf(down*down + slide*slide)) < 3e-5f);
   }
   return 0;
 }

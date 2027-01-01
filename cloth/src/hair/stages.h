@@ -307,18 +307,31 @@ HAIR_FN void lay(const THERE World &w, int hair, bool sizing = false) {
   }
 }
 
+// Unpack a cell's accumulated momentum before spreading it to neighbours.
+HAIR_FN void moments(const THERE World &w, int slot, HERE float *m) {
+  const THERE int *s = w.sum + SUMS * slot;
+  m[0] = s[0] * (1 / ROOM), m[4] = second(s) * (1 / ROOM);
+  m[1] = momentum(s + 2), m[2] = momentum(s + 4), m[3] = momentum(s + 6);
+  if (w.graded) m[5] = material(w, slot)[1] * (1 / ROOM);
+}
+HAIR_FN void spread(const THERE World &w, int slot, HERE const float *m, float f, HERE float *out) {
+  for (int c = 0; c < 4; c++) out[c] += f * m[c];
+  out[4] += f * m[4] * w.common;
+  if (w.graded) out[5] += f * m[5] * scaleOf(w, slot);
+}
+
+HAIR_FN float smoothWeight(int a, int b, int d) { return (a ? .25f : .5f) * (b ? .25f : .5f) * (d ? .25f : .5f); }
 // The sums of a cell and its 26 neighbours, 1 2 1 each way: room, speed, usual.
 HAIR_FN void soft(const THERE World &w, int i, int j, int k, HERE float *out) {
   for (int c = 0; c < MOMENTS; c++) out[c] = 0; // room, its speed 3, usual
   for (int e = 0; e < 27; e++) {
     int a = e % 3 - 1, b = e / 3 % 3 - 1, d = e / 9 - 1;
     if (i + a < 0 || j + b < 0 || k + d < 0 || i + a >= w.nx || j + b >= w.ny || k + d >= w.nz) continue;
-    float f = (a ? .25f : .5f) * (b ? .25f : .5f) * (d ? .25f : .5f);
+    float f = smoothWeight(a, b, d);
     int slot = i + a + w.nx * (j + b + w.ny * (k + d));
-    const THERE int *s = w.sum + SUMS * slot;
-    out[0] += f * s[0] * (1 / ROOM), out[4] += f * second(s) * (1 / ROOM) * w.common;
-    out[1] += f * momentum(s + 2), out[2] += f * momentum(s + 4), out[3] += f * momentum(s + 6);
-    if (w.graded) out[5] += f * material(w, slot)[1] * (1 / ROOM) * scaleOf(w, slot);
+    float m[MOMENTS];
+    moments(w, slot, m);
+    spread(w, slot, m, f, out);
   }
 }
 // How hard hair of the share `phi` of the room presses where it is used to `usual`: over density, m2/s2. Van Wyk's law for masses of fibres,
@@ -329,13 +342,18 @@ HAIR_FN float press(const THERE World &w, float phi, float usual, float fast) {
   float top = .5f * w.dx / w.h;
   return least(c, top * top) * (phi / usual - 1);
 }
+HAIR_FN void settle(const THERE World &w, int c, HERE const float *o) {
+  THERE float *q = w.cell + CELL * c;
+  float per = 1 / most(o[0], 1e-9f);
+  // The processor uses the destination itself for the incoming sums.
+  F3 speed = {o[1] * per, o[2] * per, o[3] * per};
+  q[7] = press(w, o[0], most(o[4] * per, .2f * w.common), w.graded ? o[5] * per : w.fast);
+  q[3] = speed.x, q[4] = speed.y, q[5] = speed.z, q[6] = o[0];
+}
 HAIR_FN void settle(const THERE World &w, int c) { // first pass: share, mean speed and pressure of a cell
   float o[MOMENTS];
   soft(w, c % w.nx, c / w.nx % w.ny, c / w.nx / w.ny, o);
-  THERE float *q = w.cell + CELL * c;
-  float per = 1 / most(o[0], 1e-9f);
-  q[3] = o[1] * per, q[4] = o[2] * per, q[5] = o[3] * per, q[6] = o[0];
-  q[7] = press(w, o[0], most(o[4] * per, .2f * w.common), w.graded ? o[5] * per : w.fast);
+  settle(w, c, o);
 }
 HAIR_FN void push(const THERE World &w, int c) { // second pass: the way it is pushed, in the world
   int i = c % w.nx, j = c / w.nx % w.ny, k = c / w.nx / w.ny;
@@ -718,15 +736,49 @@ HAIR_FN void onWall(const THERE World &w, int hair, int j, int i, HERE const Wal
   }
   q[0] = out.x, q[1] = out.y, q[2] = out.z, q[3] = plane, q[4] = -w.reach;
 }
+// Place the support at the crest. If a sample separates the two hits,
+// pair them only when their triangles share the edge.
+HAIR_FN bool overRidge(const THERE World &w, int hair, int i, int last, F3 approach, HERE Wall &g) {
+  F3 both = g.normal + g.away;
+  float size = dot(both, both);
+  if (size <= .25f) return false;
+  int edge = sharedEdge(w, g.exit, g.entry >> 1);
+  if (i != last && edge < 0) return false;
+  // For inward normals, the underside is the intersection of the two
+  // positive half spaces. Test the side immediately before entry. Only
+  // for a hit on the shared edge does this depend on the approach.
+  if (edge >= 0 && (w.rim[g.entry >> 1] & 8) && dot(g.normal, corner_(w, g.exit, (edge + 2) % 3) - g.on) > 0) {
+    F3 a = corner_(w, g.exit, edge);
+    float side = dot(g.away, g.on - a);
+    // Reconstructing the hit can put it a few ulps beyond the edge.
+    F3 leg = approach - g.on;
+    if (side * side <= 1e-12f * dot(leg, leg)) side = dot(g.away, approach - a);
+    if (side < 0) both = both * -1.f, g.normal = g.normal * -1.f;
+  }
+  both = both * (1 / root(size));
+  F3 middle = (g.on + g.off) * .5f;
+  float up = dot(g.normal, g.on - middle) / most(dot(g.normal, both), .1f);
+  // Within one segment, express both hits in the entry interval's
+  // coordinates. At a joint the intervals can have different lengths
+  // and directions, so put the support on the joint itself.
+  int j = w.of[2 * i + 1];
+  if (j == w.of[2 * last + 1]) {
+    float shift = (.5f * (g.in + g.out) - (i == last ? 1.f : .5f)) / (w.touchN[place(w, hair, j)] - (j == 1));
+    w.place[TOUCH * i + 10] += shift;
+  }
+  onWall(w, hair, j, i, g, both, dot(both, middle) + up, true);
+  return true;
+}
 // Then along each hair with a wall in its way: the plane of every place comes to the side that the hair comes from.
 HAIR_FN void side(const THERE World &w, int hair) {
   if (w.at0 == 0) w.mark[hair] &= BLOCKED;
   if (!(w.mark[hair] & BLOCKED)) return;
   w.mark[hair] &= ~BLOCKED;
   int n = w.count[hair], first = w.touch[place(w, hair, 1)], last = place(w, hair, n - 1), end = w.touch[last] + w.touchN[last];
-  F3 from = above(w, hair, true), under = {0, 0, 0}, in = under;
+  F3 from = above(w, hair, true), approach = from, under = {0, 0, 0}, in = under;
   Wall g;
-  bool wrong = false; // on the wrong side here, by the face that it went in through
+  bool wrong = false, keepGrip = false; // on the wrong side of the entry face
+  int entered = -1;
   for (int i = first; i < end; i++) {
     THERE float *q = w.place + TOUCH * i;
     int j = w.of[2 * i + 1];
@@ -736,36 +788,44 @@ HAIR_FN void side(const THERE World &w, int hair) {
     float half = .5f * root(dot(way, way));
     bool a = !(q[4] > 0), b = i > first && !(q[4 - TOUCH] > 0), known = (!a || q[11] > half) && (!b || q[11 - TOUCH] > half);
     const THERE float *list = w.near + NEAR * i;
+    bool pair = false;
     if (i > first && !wrong && (a || b) && (known ? wall(w, from, x, a ? list : list - NEAR, a && b ? list - NEAR : 0, g) : wall(w, from, x, true, g))) {
       // pierce() widens triangles to seal cracks. Just above a convex
       // edge the two margins can be hit exit first. The crest still
       // supports the hair, but the tail is outside the body.
       if (g.out > 1 && !inside) {
+        // The sample itself can split the margins. Look back one more
+        // interval only along the same straight segment, never round a joint.
         crossing(w, from, x, 0.f, true, g);
+        if (g.out > 1 && i > w.touch[place(w, hair, j)] + (j == 1))
+          crossing(w, from, x, -1.f, true, g);
         if (g.out < g.in) {
           int edge = sharedEdge(w, g.exit, g.entry >> 1);
           if (edge < 0 || dot(g.normal, corner_(w, g.exit, (edge + 2) % 3) - g.on) >= 0) g.out = 2;
         }
       }
-      F3 both = g.out <= 1 ? g.normal + g.away : F3{0, 0, 0};
-      float size = dot(both, both);
-      if (size > .25f) { // over an edge: in on one side and out on the other. The edge is where the two faces meet
-        both = both * (1 / root(size));
-        F3 middle = (g.on + g.off) * .5f;
-        float up = dot(g.normal, g.on - middle) / most(dot(g.normal, both), .1f);
-        float shift = (.5f * (g.in + g.out) - 1) / (w.touchN[place(w, hair, j)] - (j == 1));
-        q[10] += shift;
-        onWall(w, hair, j, i, g, both, dot(both, middle) + up, true);
-      } else wrong = true, under = g.normal, in = g.on;
+      wrong = true, entered = i, approach = from, pair = g.out <= 1;
+      // Remember the nearest surface before onWall can replace it.
+      // Only the solid we crossed can support this sample on its own.
+      int rim = w.rim[g.entry >> 1];
+      keepGrip = there && !(rim & 8) && (w.rim[(int)q[15]] >> 4) == (rim >> 4);
+      // Keep the entry plane apart from the next crossing. Reading it
+      // back from g changes which product CUDA rounds first in the dot
+      // products below. A small change here can release a resting lock.
+      under = g.normal, in = g.on;
     }
-    else if (wrong && !inside) { // it only dipped under a rounding: out again by a face that looks nearly the same way. Not so through an ear
+    else if (wrong && !inside) {
       g.out = 2;
       crossing(w, from, x, 0.f, true, g);
-      if (g.out <= 1) wrong = !(dot(under + g.away, under + g.away) > .25f);
+      if (g.out <= 1 && dot(under + g.away, under + g.away) > .25f) {
+        pair = i == entered + 1 && !keepGrip;
+        wrong = false;
+      }
     }
+    if (pair && overRidge(w, hair, entered, i, approach, g)) wrong = false;
     if (wrong) {
       if (dot(under, x - in) > 0) wrong = false; // out again on its own side
-      else if (!inside || dot(out, under) < .3f) onWall(w, hair, j, i, g, under, dot(under, in), false); // not out through the other face
+      else if (!inside || dot(out, under) < .3f) onWall(w, hair, j, i, g, under, dot(under, in), false);
     }
     if (i > first) from = x; // the first is the root
   }

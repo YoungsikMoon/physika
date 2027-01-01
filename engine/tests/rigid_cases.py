@@ -1,4 +1,5 @@
 """Y-up ABI fixtures for distance bounds, weld loads and contact episodes."""
+from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
@@ -30,7 +31,7 @@ def check(run):
         frames.append((offset, other if other is not None else np.negative(offset)))
         torques.append(torque)
 
-    def solve(hz, ticks, gravity=-9.81, distance=None, *, cone=False, spring=None, program=None, material=None, unused_load=False):
+    def solve(hz, ticks, gravity=-9.81, distance=None, *, cone=False, spring=None, program=None, material=None, unused_load=False, downhill=0):
         original = intent.Writer.write
 
         def emit(writer, *args):
@@ -75,7 +76,7 @@ def check(run):
             original(writer, *args)
 
         with patch.object(intent.Writer, "write", emit):
-            run.success(World((0, gravity, 0), hz, 1, 10, 1, 1, ticks+1), *rows, extra=("--threads", "1"))
+            run.success(World((downhill, gravity, 0), hz, 1, 10, 1, 1, ticks+1), *rows, extra=("--threads", "1"))
         for group in rows, velocities, frames, torques:
             group.clear()
         take = codec.Reader(run.output)
@@ -87,6 +88,25 @@ def check(run):
                 events.append((int(kind), k, float(data("frac")[i]), *(
                     data(name).reshape(-1, 3)[i] for name in ("P", "linear_impulse", "angular_impulse"))))
         return take, events
+
+    # Resolve gravity along a 15-degree slope in ramp coordinates.
+    for support in (False, True):
+        base = body((0, -.1, 0), (20, .2, 20), 0, friction=1)
+        block = body((0, .1, 0), (.2, .2, .2), friction=1)
+        rows.append(("material", 180, base if support else block, 1, 0, 0, 0, 0))
+        take, _ = solve(60, 240, downhill=2.63)
+        x = [np.frombuffer(take.column(k, "pieces", "P"), "<f4")[3] for k in (179, 240)]
+        assert x[1] - x[0] > 1, (support, x)
+
+    # A later friction key must leave the compressed material bond intact.
+    for keyed in (False, True):
+        cube = (.2, .2, .2)
+        top = body((0, .1, 0), cube)
+        bond(top, body((0, -.1, 0), cube, 0), (0, -.1, 0), 1)
+        if keyed:
+            rows.append(("material", 50, top, 1, .2, 0, 0, 0))
+        take, events = solve(120, 50, material=0)
+        assert not events, (keyed, events)
 
     # Tangential sheet motion can trigger CCD without sweeping towards
     # the projectile. The fast normal cast must survive either ID order.
@@ -103,6 +123,15 @@ def check(run):
             take, events = solve(24, 1, 0)
             z = np.frombuffer(take.column(1, "pieces", "P"), "<f4")[2::3]
             assert events and z[int(sheet_first)] > z[int(not sheet_first)], (z, events)
+
+    # A swept impact breaks one tick later but transfers the same momentum.
+    for x in (-.151, -.5):
+        target = body(zero, (.2, .2, .2))
+        bond(target, body((0, -.2, 0), (.2, .2, .2), 0), (0, -.1, 0), 1)
+        body((x, 0, 0), .05, v=(12, 0, 0))
+        take, events = solve(24, 2, 0)
+        vx = np.frombuffer(take.column(2, "pieces", "v"), "<f4")[0]
+        assert any(e[0] == 0 for e in events) and np.isclose(vx, 6, atol=.02), (x, events, vx)
 
     # A falling load reaches a touching bed after the resume point.
     # The island spans several parallel batches. Store the refined
@@ -127,6 +156,72 @@ def check(run):
     take, _ = solve(480, 2, 0)
     vy = np.frombuffer(take.column(1, "pieces", "v"), "<f4")[1::3]
     assert abs(vy[0] - vy[1]) < .001 and vy[1] > -.019, vy
+
+    # A prescribed sphere advances through the entire tick. A partial
+    # step only for the shot would leave it on the wrong side of the gate.
+    body((-1, 0, 0), .1, v=(36, 0, 0), friction=0)
+    name = body((.5, 0, 0), .1, friction=0)
+    rows[-1] = replace(rows[-1], mode=1)
+    rows.append(("pose", name, rows[-1].pose+" "+pose((-.6, 0, 0))))
+    take, events = solve(24, 1, 0)
+    shot, gate = np.frombuffer(take.column(1, "pieces", "P"), "<f4")[::3]
+    assert len(events) == 1 and gate-shot >= .199, (events, shot, gate)
+
+    # Only the rear sweep can reach the other sphere. Swap their body IDs.
+    for reverse in (True, False):
+        pair = [(0, 24), (.5, 1.2)]
+        for x, speed in pair[::(-1 if reverse else 1)]:
+            body((x, 0, 0), .05, v=(speed, 0, 0))
+        take, events = solve(24, 1, 0)
+        vx = np.frombuffer(take.column(1, "pieces", "v"), "<f4")[::3]
+        assert len(events) == 1 and np.allclose(vx, 12.6), (reverse, vx, events)
+
+    # Only the smaller sphere clears its relative travel threshold.
+    for reverse in (False, True):
+        pair = [(0, 1., 19.2), (1.2, .1, 15.6)]
+        for x, radius, speed in pair[::(-1 if reverse else 1)]:
+            body((x, 0, 0), radius, v=(speed, 0, 0))
+        take, events = solve(24, 1, 0)
+        vx, x = (np.frombuffer(take.column(1, "pieces", key), "<f4")[::3] for key in ("v", "P"))
+        assert len(events) == 1 and abs(events[0][2]-2/3) < .001, (events, vx, x)
+        assert np.allclose(vx, 17.4) and abs(abs(x[1]-x[0])-1.1) < .001, (vx, x)
+
+    # A target below its own sweep threshold has already advanced.
+    # Both bodies must stop at the same instant in either direction.
+    for shot, drift, fraction in ((10.56, .96, .95), (44.64, -.96, .2)):
+        body(zero, .02, v=(shot, 0, 0))
+        body((.5, 0, 0), .1, v=(drift, 0, 0))
+        take, events = solve(24, 1, 0)
+        vx, x = (np.frombuffer(take.column(1, "pieces", key), "<f4")[::3] for key in ("v", "P"))
+        assert len(events) == 1 and abs(events[0][2]-fraction) < .001, (events, vx, x)
+        assert np.allclose(vx, (shot+drift)/2) and abs(x[1]-x[0]-.12) < .0002, (vx, x)
+        assert abs(x[1]-(.5+drift*fraction/24)) < .00002, x
+
+    # The bar turns across the shot after its start bounds were cached.
+    for y in (-.11, -.16):  # Second shot also misses the tree's original bounds.
+        body((-1.5, y, 0), .02, v=(60, 0, 0))
+        body(zero, (1, .2, .2), v=(0, 1.2, 0), w=(0, 0, 24*np.deg2rad(25)))
+        take, events = solve(24, 1, 0)
+        vx = np.frombuffer(take.column(1, "pieces", "v"), "<f4")[::3]
+        assert len(events) == 1 and vx[1] > 0, (y, events, vx)
+
+    # A crossing target's cached bounds are already at the start of the tick.
+    body(zero, .02, v=(19.2, 0, 0))
+    body((.5, .119, 0), .1, v=(0, -.96, 0))
+    take, events = solve(24, 1, 0)
+    hit = min(np.roots([.8**2 + .04**2, -2*(.5*.8 + .119*.04), .5**2 + .119**2 - .12**2]))
+    assert len(events) == 1 and abs(events[0][2] - hit) < .001, (hit, events)
+
+    # Both normal impulses pass through the crate's center. The first
+    # changes its velocity, but cannot move the second contact off center.
+    body(zero, (.2, .2, .2), friction=0)
+    body((-.3, 0, 0), .02, v=(19.2, 0, 0), friction=0)
+    body((0, -.7, 0), .02, v=(0, 19.2, 0), friction=0)
+    take, events = solve(24, 1, 0)
+    spin = np.frombuffer(take.column(1, "pieces", "w"), "<f4")[:3]
+    # The second hit must not rewind the crate using the first impulse.
+    assert not np.any(np.frombuffer(take.column(1, "pieces", "P"), "<f4")[:3])
+    assert len(events) == 2 and np.linalg.norm(spin) < .001, (events, spin)
 
     # The measured point still closes even when another interval
     # of the same length would suffice to resolve the error.
@@ -172,6 +267,16 @@ def check(run):
         take, _ = solve(240, 1, 0)
         v, w = (np.frombuffer(take.column(1, "pieces", key), "<f4") for key in ("v", "w"))
         assert v[1] + .2*w[2] > -.025, (ratio, v, w)
+
+    # A 1200 kg follower loads a striker and pad of identical mass.
+    striker = body((0, .23, 0), .18, 1, (0, -2, 0))
+    follower = body((0, .73, 0), .1, 1200, (0, -2, 0))
+    bond(striker, follower, zero, np.inf, other=zero)
+    body((0, .025, 0), (.4, .05, .4), 1)
+    floor()
+    take, _ = solve(240, 2, 0, (.5, .5))
+    vy = np.frombuffer(take.column(1, "pieces", "v"), "<f4")[1::3]
+    assert np.ptp(vy[:2]) < .001 and np.max(np.abs(vy[:2])) < .025, vy
 
     # A heavy striker and its follower reach a supported pad together.
     # The impact must reach the follower through the distance joint
@@ -229,6 +334,20 @@ def check(run):
         p, q = [np.frombuffer(take.column(1, "pieces", key), "<f4") for key in ("P", "orient")]
         delta = Vector(p[3:6]-p[:3]) - Quaternion((q[3], *q[:3])) @ Vector((1, 0, 0))
         assert abs(delta.length-1.007) < .0001, delta.length
+
+    # Identical impacts at opposite ends of a tick leave different flight times.
+    from scenarios import debris_record
+    spread = []
+    for fraction in (.05, .95):
+        a, b = [body((x, .1 + fraction, 0), .1, v=(0, -24+9.81/24, 0)) for x in (-.1, .1)]
+        bond(a, b, (.1, 0, 0), 1e8)
+        ground = floor()
+        rows.append(debris_record(4, ground))
+        take, events = solve(24, 1)
+        xyz = np.frombuffer(take.column(1, "debris", "P"), "<f4").reshape(-1, 3)
+        assert len(xyz), events
+        spread.append(np.std(xyz[:, 2]))
+    assert spread[0] > 5 * spread[1], spread
 
     # A unilateral rope must still allow free travel inside its interval.
     for low, start in ((0, .4), (1, 1)):
@@ -417,7 +536,13 @@ def check(run):
     for v in (zero, (1, -1, 0)):
         body((0, .1, 0), .1, v=v)
         floor()
-        assert not solve(240, 8)[1]
+        _, events = solve(240, 8)
+        if v == zero:
+            assert not events
+        else:
+            # A contact at the start is an onset when the bodies approach.
+            assert len(events) == 1 and events[0][:3] == (1, 1, 0.)
+            assert np.isclose(events[0][4][1], -1, atol=.05), events[0][4]
 
     # Starting separated inside the speculative range still produces
     # an onset with friction. No minimum speed applies.

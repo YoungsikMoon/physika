@@ -40,6 +40,7 @@ void write_archive(const char* path) {
     std::map<Id, Body> active;
     OPoints chips;
     std::vector<OPoints> layers;
+    std::map<uint32_t, OInt32GeomParam> dropCounts;
     std::vector<OPolyMesh> surfaces;
     for (size_t frame = 1; std::cin.peek() != EOF; ++frame) {
         auto births = read_value<uint32_t>();
@@ -49,6 +50,7 @@ void write_archive(const char* path) {
         auto groups = read_value<uint32_t>();
         for (uint32_t i = 0; i < groups; ++i) {
             auto length = read_value<uint32_t>(), n = read_value<uint32_t>();
+            bool spray = read_value<uint8_t>();
             std::string name(length, ' ');
             std::cin.read(name.data(), length);
             if (frame == 1)
@@ -63,7 +65,15 @@ void write_archive(const char* path) {
             OPointsSchema::Sample sample(positions, ids);
             sample.setVelocities(velocities);
             sample.setWidths(OFloatGeomParam::Sample(widths, kVertexScope));
-            layers.at(i).getSchema().set(sample);
+            auto& schema = layers.at(i).getSchema();
+            schema.set(sample);
+            if (spray) {
+                if (frame == 1)
+                    dropCounts[i] = OInt32GeomParam(schema.getArbGeomParams(), "count", false, kVertexScope, 1, sampling);
+                std::vector<int32_t> counts(n);
+                std::cin.read(reinterpret_cast<char*>(counts.data()), counts.size()*4);
+                dropCounts.at(i).set(OInt32GeomParam::Sample(counts, kVertexScope));
+            }
         }
         for (uint64_t i = 0; i < uint64_t(meshes) + births; ++i) {
             const bool surface = i < meshes;

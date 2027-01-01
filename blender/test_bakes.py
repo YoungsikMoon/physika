@@ -1909,6 +1909,84 @@ def late_body(root):
         expected = body.matrix_world.translation.z
         assert expected < 1.8 and abs(height - expected) < 1e-5, (particles, height, expected)
 
+    # Particle keys are in cache time. Frame 5 can land at timeline
+    # 7.5 or 2.5, neither visited by stepping whole timeline frames.
+    for scale in 150, 50:
+        scene, obj, mod = base.sheet(n=3, ball=False)
+        scene.render.frame_map_old, scene.render.frame_map_new = 100, scale
+        bpy.ops.mesh.primitive_cube_add(size=.2, location=(2, 0, 2))
+        body = bpy.context.object
+        bpy.ops.rigidbody.object_add()
+        scene.rigidbody_world.point_cache.frame_start = 4
+        addon.particles.world(bpy.context, body, 8.5)
+        height = addon.particles.world(bpy.context, body, 9).translation.z
+        for f in range(4, 10):
+            at = f * scale / 100
+            scene.frame_set(int(at), subframe=at % 1)
+        expected = body.matrix_world.translation.z
+        assert expected < 2 and abs(height - expected) < 1e-5, (scale, height, expected)
+
+
+    # A foreground emitter can inherit the motion of a background rigid body.
+    # The foreground scene has no rigid world of its own.
+    bpy.ops.wm.read_homefile(use_empty=True)
+    background = bpy.context.scene
+    bpy.ops.mesh.primitive_cube_add(size=.2, location=(2, 0, 2))
+    body = bpy.context.object
+    bpy.ops.rigidbody.object_add()
+    background.rigidbody_world.point_cache.frame_end = END
+    scene = bpy.data.scenes.new('Foreground')
+    bpy.context.window.scene = scene
+    scene.background_set = background
+    bpy.ops.mesh.primitive_plane_add(size=.1)
+    emitter = bpy.context.object
+    emitter.parent = body
+    ps = emitter.modifiers.new('Drops', 'PARTICLE_SYSTEM').particle_system
+    ps.settings.frame_start = ps.settings.frame_end = 8
+    height = addon.particles.world(bpy.context, emitter, 8).translation.z
+    for f in range(1, 9):
+        scene.frame_set(f)
+    expected = emitter.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.translation.z
+    assert expected < 2 and abs(height - expected) < 1e-5, (height, expected)
+
+
+def linked_rigid_filter(root):
+    for bodies in (True, False):
+        bpy.ops.wm.read_homefile(use_empty=True)
+        background = bpy.context.scene
+        background.name = 'Linked Background'
+        bpy.ops.mesh.primitive_cube_add(size=.2, location=(2, 0, 2))
+        box = bpy.context.object
+        box.modifiers.new('Collision', 'COLLISION')
+        bpy.ops.rigidbody.object_add()
+        if not bodies: # as a deleted setup leaves it
+            background.rigidbody_world.collection.objects.unlink(box)
+        fields = bpy.data.collections.new('Filtered Fields')
+        background.collection.children.link(fields)
+        background.rigidbody_world.effector_weights.collection = fields
+        library = root / f'background-{bodies}.blend'
+        bpy.data.libraries.write(str(library), {background})
+
+        scene, obj, mod = base.sheet(end=4, n=3, ball=False)
+        with bpy.data.libraries.load(str(library), link=True) as (_, loaded):
+            loaded.scenes = ['Linked Background']
+        scene.background_set = loaded.scenes[0]
+        weights = scene.background_set.rigidbody_world.effector_weights
+        assert weights.is_property_readonly('collection') and weights.collection.name == 'Filtered Fields'
+        save(root, f'foreground-{bodies}')
+        scene.frame_set(2)
+        before = set(bpy.data.metaballs), set(bpy.data.collections), set(bpy.data.objects)
+        try:
+            addon.bake_cloth(obj)
+        except RuntimeError as exc:
+            assert bodies and 'Cannot protect the rigid bodies' in str(exc) and 'Linked Background' in str(exc), exc
+        else:
+            assert not bodies, 'A linked rigid world with a read-only field filter must stop the bake.'
+        assert scene.frame_current == 2, scene.frame_current
+        assert mod.point_cache.is_baked == (not bodies) and weights.collection.name == 'Filtered Fields'
+        if bodies:
+            assert before == (set(bpy.data.metaballs), set(bpy.data.collections), set(bpy.data.objects))
+
 
 def active_hair(root):
     scene, obj, first = hair(root, frames_=4)
@@ -2904,27 +2982,138 @@ def strand(o, last=40):
 
 
 def sparse_hair(root):
-    """Widely spaced fibres feel the single-fibre resistance. A lock keeps the groom calibration."""
-    # Interleave a close and a sparse patch, then exchange even and odd guides.
-    roots = np.zeros((1024, 3))
-    roots[::2, 0] = np.arange(512) * .001
-    roots[1::2, 0] = np.arange(512) * .020
-    roots[1::2, 1] = 5
+    """Local air resistance follows the drawn density even when fewer guides are simulated."""
     fibre = dict(density=1320, diameter=74e-6)
-    a, b = (strands.air_factor(fibre, points, 1) for points in (roots, roots[::-1]))
-    assert a == b, (a, b)
+
+    def air(points, n, length=.03):
+        x = np.stack((points, points + [0, 0, length]), axis=1).reshape(-1, 3)
+        return strands.air_factor(fibre, x, np.arange(0, len(x) + 1, 2), n)
+
+    # A remote patch of close fur mustn't drag on the sparse one.
+    pair = np.array([[0., 0., 0.], [.055, 0., 0.]])
+    mixed = np.vstack((pair, [[1., 0., 0.], [1.001, 0., 0.]]))
+    factors = air(mixed, 101)
+    np.testing.assert_array_equal(factors[:2], air(pair, 101))
+    np.testing.assert_array_equal(factors[2:], 1.)
+    np.testing.assert_array_equal(factors, air(mixed[::-1], 101)[::-1])
+    np.testing.assert_array_equal(air(pair[:1], 101), air(pair[:1], 1))
+    assert np.all(air(pair * (.035 / .055), 101) == 1.)
+
+    # A tuft at one point can fan out, even beside another such tuft.
+    roots = np.repeat(pair, 3, axis=0)
+    tips = roots + np.tile([[0., -.09, .2], [0., 0., .2], [0., .09, .2]], (2, 1))
+    x = np.stack((roots, tips), axis=1).reshape(-1, 3)
+    assert np.all(strands.air_factor(fibre, x, np.arange(0, len(x) + 1, 2), 1) < .5)
+    np.testing.assert_array_equal(air(roots, 1), 1.)
+
+    # Same 10,000 parallel fibres, on a 5 mm square grid. For one
+    # in ten, the guide lattice is rotated (3, 1) and (-1, 3).
+    i, j = np.indices((100, 100)).reshape(2, -1)
+    patch = np.column_stack((i, j, np.zeros_like(i))) * .005
+    for n, keep in ((1, i >= 0), (10, (i - 3*j) % 10 == 0), (100, (i % 10 == 0) & (j % 10 == 0))):
+        a = air(patch[keep], n)
+        assert len(a) * n == len(patch)
+        assert abs(a.mean() - .86931) < .001 and np.allclose(np.median(a), .86931, atol=1e-5), (a.min(), a.mean(), a.max())
+
+    # A jittered grid has different local spacings. Reversing the rows
+    # should only reverse the answers, including at tied neighbours.
+    jitter = patch[::10].copy()
+    jitter[::3, 1] += .001
+    a = air(jitter, 1)
+    assert np.ptp(a) > .01
+    np.testing.assert_allclose(a, air(jitter[::-1], 1)[::-1], rtol=1e-6)
+
+    # The same 35 mm guide spacing on a unit sphere makes dense short
+    # fur. Four-metre hair fans out away from the surface.
+    roots = patch[(i % 10 == 0) & (j % 10 == 0)] * .7 + [-.1575, -.1575, 1.]
+    roots /= np.linalg.norm(roots, axis=1)[:, None]
+    for length in (.03, 4.):
+        x = np.stack([roots, roots * 1.001, roots * (1 + length)], axis=1).reshape(-1, 3)
+        a = strands.air_factor(fibre, x, np.arange(0, len(x) + 1, 3), 101)
+        assert (np.all(a == 1.) if length == .03 else np.max(a) < .57), a
 
     scene, o, ps = hair(root, 'sparse', 2)
-    ps.settings.count, ps.settings.hair_step = 16, 5
+    ps.settings.count, ps.settings.hair_step, ps.settings.hair_length = 16, 5, .001
     scene.frame_set(1)
-    for scale, isolated in ((1., True), (.01, False)):
+    for scale, isolated in ((5., True), (.01, False)):
         o.scale = (scale,) * 3
-        bpy.context.view_layer.update()
+        for children in (False, True):
+            ps.settings.child_type = 'INTERPOLATED' if children else 'NONE'
+            ps.settings.rendered_child_count = 100
+            bpy.context.view_layer.update()
+            job = strands.Job(bpy.context, o, o.modifiers[0])
+            try:
+                made, _ = job.reader.frame(1)
+                drag = np.array([f['air'] * strands.DRAG for f in made['fibres']])
+                assert len(drag) == len(made['first']) - 1
+                assert (7.3e-5 < np.median(drag) < 8e-5 if isolated else np.median(drag) == strands.DRAG), drag
+                assert np.all(made['stands_for'] == (101 if children else 1))
+                if not children and isolated:
+                    # These neighbours are only points. Their solver stubs
+                    # mustn't turn one 20 mm strand into a dense lock.
+                    reader = job.reader
+                    points = np.repeat(patch[:9] * .2, 2, axis=0)
+                    points[9, 2] = .02
+                    reader.pins = 0.
+                    reader.combed(points, np.full(9, 2), np.eye(4))
+                    made = reader.make(None, [], [])
+                    assert len(made['fibres']) == 9
+                    assert 7.3e-5 < made['fibres'][4]['air'] * strands.DRAG < 7.4e-5
+            finally:
+                job.finish()
+
+    # With one particle guide, use the children themselves. Hiding
+    # them for the viewport must not change the resistance of the lock.
+    o.scale = (1.,) * 3
+    settings = ps.settings
+    settings.count, settings.hair_length, settings.child_type = 1, .2, 'SIMPLE'
+    existing = set(bpy.data.particles)
+    o.location.z = 8.
+    for radius in (.001, .15):
+        settings.child_radius = radius
+        values = []
+        for shown, display, length in ((0, 100, 1.), (10, 100, 1.), (0, 0, 1.), (10, 100, .25)):
+            settings.child_percent, settings.display_percentage = shown, display
+            settings.child_length, settings.child_length_threshold = length, 0.
+            settings.display_method = 'RENDER' if shown else 'NONE'
+            scene.frame_set(1)
+            job = strands.Job(bpy.context, o, o.modifiers[0])
+            try:
+                made, _ = job.reader.frame(1)
+                assert not job.reader.stub[0] and job.reader.lock_air is not None, (shown, display)
+                values.append(made['fibres'][0]['air'])
+            finally:
+                job.finish()
+            assert settings.child_percent == shown and ps.use_hair_dynamics
+            assert settings.display_percentage == display and settings.child_length == length
+            assert set(bpy.data.particles) == existing
+        assert values[0] == values[1] == values[2], values
+        # With short children the lone long guide can move in clearer air.
+        assert (values[0] == 1. and values[3] > .99 if radius < .01 else max(values) < .7), values
+    assert strands.bake(o)['hairs'] == 1
+
+
+def hidden_guides(root):
+    """Reduced display still gives all guide keys without building render paths."""
+    scene, o, ps = hair(root, 'hidden', 2)
+    guides = 2048
+    settings = ps.settings
+    settings.count, settings.display_percentage = guides, 10
+    settings.display_step = settings.render_step = 9
+    settings.display_method = 'NONE'
+    scene.frame_set(1)
+    read, paths = strands.Groom.guides, []
+
+    def inspect(reader, e):
+        system = e.particle_systems[0]
+        paths.append(tuple(system.co_hair(object=e, particle_no=0, step=1)))
+        read(reader, e)
+
+    with patch.object(strands.Groom, 'guides', inspect):
         job = strands.Job(bpy.context, o, o.modifiers[0])
         try:
-            made, _ = job.reader.frame(1)
-            drag = made['fibre']['air'] * strands.DRAG
-            assert (7.3e-5 < drag < 8e-5 if isolated else drag == strands.DRAG), drag
+            assert len(job.reader.stub) == guides and not job.reader.stub.any()
+            assert paths == [(0., 0., 0.)], paths
         finally:
             job.finish()
 
@@ -2953,6 +3142,32 @@ def uncombed(root):
         assert (-.90 < height < -.50 if length == .28 else height > .45), (length, height)
 
 
+def close_keys(root):
+    """Blender's cache still has a row for each key merged by the solver."""
+    scene, o, ps = hair(root, 'close', 3)
+    ps.settings.count = 2
+    bpy.context.view_layer.update()
+    bpy.ops.object.mode_set(mode='PARTICLE_EDIT')
+    guide, mod = ps.particles[0], o.modifiers[0]
+    a, b = guide.hair_keys[2:4]
+    point = a.co_object(o, mod, guide)
+    point.x += .5e-6
+    b.co_object_set(o, mod, guide, point)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    scene.frame_set(1)
+    job = strands.Job(bpy.context, o, mod)
+    try:
+        assert job.reader.of[2] == job.reader.of[3]
+        count = job.reader.first_of[-1]
+    finally:
+        job.finish()
+    assert strands.bake(o)['frames'] == 3
+    for x in strand(o, 3):
+        assert len(x) == count
+        np.testing.assert_array_equal(x[2], x[3])
+        assert np.linalg.norm(x[-1] - x[count // 2]) > .1
+
+
 def combed(root):
     """A combed lock bakes byte for byte as when the slider always went straight to the solver."""
     _, skin, ps = hair(root, 'combed', END)
@@ -2966,6 +3181,18 @@ def combed(root):
     tip.co_object_set(skin, mod, p, point)
     bpy.ops.object.mode_set(mode='OBJECT')
     assert ps.is_edited
+    for display in (100, 0):
+        ps.settings.display_percentage = display
+        bpy.context.scene.frame_set(1)
+        job = strands.Job(bpy.context, skin, mod)
+        try:
+            if display:
+                comb = job.reader.drawn
+            else:
+                np.testing.assert_array_equal(job.reader.drawn, comb)
+        finally:
+            job.finish()
+    ps.settings.display_percentage = 100
     hold = ps.settings.physika_hair.hold = .625
     solver = strands.Locks.solver
 
@@ -2977,6 +3204,21 @@ def combed(root):
     expected = np.array(strand(skin, END)).tobytes()
     strands.bake(skin)
     assert np.array(strand(skin, END)).tobytes() == expected
+
+
+def half_bake():
+    """Let the reader finish, but stop the worker at frame 20 until Esc.
+    On a busy machine it can finish all 40 before the window gets another turn."""
+    given, gate = cloth.Take.given, cloth.cloth_fields.gate
+
+    def half(take, frame):
+        turn = gate.cloth_gate_turn()
+        while frame > 20 and take.wanted():
+            gate.cloth_gate_rest(turn, .1)
+            turn = gate.cloth_gate_turn()
+        return given(take, frame)
+
+    return patch.object(cloth.Take, 'given', half)
 
 
 def hair_halfway(root):
@@ -2992,22 +3234,10 @@ def hair_halfway(root):
     w = Window(o, addon.strands_panel.draw if hasattr(addon, 'strands_panel') else (lambda *_: None))
     w.draw = lambda: None
     start = lambda: strands.Job(bpy.context, o, o.modifiers[0])
-    given, gate = cloth.Take.given, cloth.cloth_fields.gate
-
-    def half(take, frame):
-        """Not beyond frame 20 before the Esc: on a quick computer it was whole by then, and rightly took the place of the first."""
-        turn = gate.cloth_gate_turn()
-        while frame > 20 and take.wanted():
-            gate.cloth_gate_rest(turn, .1)
-            turn = gate.cloth_gate_turn()
-        return given(take, frame)
-    cloth.Take.given = half
-    try:
+    with half_bake():
         w.press(start=start)
         w.until(lambda: w.job.take and w.job.take.done > 5 and w.job.playbacks[0].shows)
         esc(w)
-    finally:
-        cloth.Take.given = given
     assert 5 < w.job.take.done <= 20
     assert same(whole, strand(o)) and ps.point_cache.is_baked, max(map(apart, whole, strand(o)))
     strands.bake(o)
@@ -3059,14 +3289,16 @@ def curves_halfway(root):
     w = Window(o, lambda *_: None)
     w.draw = lambda: None
     start = lambda: curves.CurvesJob(bpy.context, o)
-    step = strands.Locks.step
-    strands.Locks.step = lambda *a: time.sleep(.05) or step(*a) # or it is done before
-    try:
+    with half_bake():
         w.press(start=start)
-        w.until(lambda: w.job.take and w.job.take.done > 5 and w.job.playbacks[0].shows)
-        esc(w)
-    finally:
-        strands.Locks.step = step
+        try:
+            w.until(lambda: (w.job.playbacks[0].shows or 0) >= 6)
+            # Check what Blender actually draws while the new bake is incomplete.
+            preview = curled(o, 6)
+            assert curl_until(preview) == 6 and apart(preview[-1], whole[5]) > 1e-6
+        finally:
+            esc(w)
+    assert 5 < w.job.take.done <= 20
     assert w.said[-1][1].startswith('Stopped.'), w.said
     assert same(whole, curled(o)) and len(o.modifiers) == count, (len(curled(o)), o.modifiers.keys())
     # The object is deleted, after the scene was read.
@@ -3078,6 +3310,65 @@ def curves_halfway(root):
     except ReferenceError as exc:
         print('   raised', exc)
     assert cloth.job is None and no_worker() and not left_over(), left_over()
+
+
+def curves_disk(root):
+    """A save must keep its own frames. A short write must leave a playable packed bake."""
+    scene, o = groom(root, last=12)
+    o.physika_strands.disk = True
+    job = curves.CurvesJob(bpy.context, o)
+    pending = []
+    add = curves.Curls.add
+
+    def prefix(take, got):
+        if len(take.read) < 5:
+            add(take, got)
+        else:
+            pending.append(got)
+
+    def directory():
+        return Path(bpy.path.abspath(curves.modifier(o).bakes[0].directory))
+
+    try:
+        with patch.object(curves.Curls, 'add', prefix):
+            job.look()
+        while job.take.working and job.take.done < 5:
+            cloth.cloth_fields.serve(.001)
+        bpy.ops.wm.save_mainfile()
+        folder = directory()
+        assert next(strands.baked(scene))[-3:] == (1, 5, 12)
+        assert len(list((folder / 'blobs').iterdir())) == 5
+    finally:
+        for got in pending:
+            job.take.add(got)
+        job.take.wait()
+        job.finish()
+    assert folder != directory() and len(list((folder / 'blobs').iterdir())) == 5
+    assert len(list((directory() / 'blobs').iterdir())) == 12
+    was, previous = curves._bake, directory()
+    with patch.object(curves, '_bake', return_value=True): # Blender finished without packing
+        try:
+            strands.bake(o)
+        except cloth.Refused:
+            pass
+        else:
+            raise AssertionError('Replaced a bake without packing the frames')
+    assert directory() == previous and len(o.modifiers) == 1
+
+    def cancel(obj, mod, what, **options):
+        return False if 'method' in options else was(obj, mod, what)
+
+    for failed in (patch.object(curves, '_bake', cancel),
+                   patch.object(shutil, 'disk_usage', return_value=shutil.disk_usage(root)._replace(free=0)),
+                   patch.object(shutil, 'copyfileobj', lambda src, dst: dst.write(src.read(1)))):
+        with failed, patch.object(cloth, 'told') as warning:
+            strands.bake(o)
+        assert warning.called and not curves.modifier(o).bakes[0].use_custom_path
+        bpy.ops.wm.save_mainfile()
+        bpy.ops.wm.open_mainfile(filepath=bpy.data.filepath)
+        o = bpy.context.object
+        assert curl_until(curled(o, 12)) == 12
+        assert len(list(folder.parent.glob('physika-hair-*'))) == 2
 
 
 def curves_packed(root):
@@ -3791,8 +4082,8 @@ TESTS = (waiting_full, independent_undo, group_undo, nameless, copied_cut, namel
          others_play, others_bake, met_as_baked, one_of_two, blenders_came, came_twice, second_cache, copy_left, own_mesh, blenders_beside, finer_live, live_between, hair_beside, stays_no_more, slots, nameless_slots, soft_slots, renamed_waiting, soft_renamed, disk_slots, renamed_during,
          slots_drawn, odd_drawn, calm, asked, without_us, stranger, undone, undone_during, redone, undone_live, render_while_read, no_film, early, cleared, unseen, marked, rests, closed, external, disk, halfway, together, saved, reading, ends, quits, as_if, changed, replayed, two_scenes,
          alone, other_scene, other_bodies, live_slots, copied, forgotten,
-         other_mesh, other_edges, large_faces, object_switch, late_body, active_hair, cache_units, one_body, emitter_body, emitters_together, smoke, reopened, damaged, shorter, unlocked, live_says, live_fails, textures, counted, from_nought,
-         sparse_hair, uncombed, combed, hair_halfway, curves_halfway, curves_packed, cli_in_place, cli)
+         other_mesh, other_edges, large_faces, object_switch, late_body, linked_rigid_filter, active_hair, cache_units, one_body, emitter_body, emitters_together, smoke, reopened, damaged, shorter, unlocked, live_says, live_fails, textures, counted, from_nought,
+         sparse_hair, hidden_guides, uncombed, close_keys, combed, hair_halfway, curves_halfway, curves_disk, curves_packed, cli_in_place, cli)
 
 if __name__ == '__main__':
     chosen = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []

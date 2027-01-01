@@ -201,8 +201,81 @@ class Take(Reader):
         if any(c["name"] == "liquid.phase" for c in self.manifest["schemas"][table]):
             return self.array(tick, table, "liquid.phase", "<u4")
 
+    @cached_property
+    def _flights(self):
+        return {}
+
+    @cached_property
+    def _liquid_spans(self):
+        from fractions import Fraction
+
+        return [(s["ticks"], float(Fraction(s["dt"]))) for s in self.manifest["clock"]["spans"]]
+
+    def _liquid_interval(self, tick):
+        """Duration and last running pose, skipping any pause in one pass."""
+        start = previous = 0
+        for count, dt in self._liquid_spans:
+            end = start + count
+            if tick <= end:
+                if dt and tick > start + 1:
+                    previous = tick - 1
+                return dt, previous
+            if dt:
+                previous = end
+            start = end
+        raise ValueError("Liquid tick outside the simulation clock.")
+
+    def _spray(self, tick, table, row):
+        # Sequential exports need one extra frame of state. On a seek,
+        # replay the flight clock so a past wind split stays in force.
+        import numpy as np
+        from .liquid_surface import (spray_cloud, particle_radii, drop_batches, drop_ids, _offset,
+                                     frame_cuts, _project, mist_share, MIST_SLOT)
+        last, flight = self._flights.get(table,(-1,None))
+        if tick<=last:
+            last, flight = -1,None
+        h = row["voxel"]
+        specific = row.get("profile",{}).get("density",1000)*np.linalg.norm(self.manifest.get("gravity",(0,0,-9.81)))
+        for k in range(last+1,tick+1):
+            phase = self._phase(k,table)
+            mask = (phase==1)|(phase==4)
+            ids = self.array(k,table,"liquid.id","<u8")[mask]
+            p = np.column_stack((self.array(k,table,"P",width=3)[mask], self.array(k,table,"liquid.weight")[mask],
+                                 self.array(k,table,"v",width=3)[mask], self.array(k,table,"liquid.age")[mask]))
+            dt = self._liquid_interval(k)[0] if flight is not None else None
+            flight = spray_cloud(p,h,ids,flight,dt,specific)
+        self._flights[table] = tick,flight
+        counts = flight.counts.astype(int)
+        r = particle_radii(p[:,3],h).astype("f")
+        # Keep only the exported samples between batches. All slots
+        # contribute to sizing, but only coarse drops need offsets.
+        parts = []
+        bounds = row.get("bounds")
+        if bounds is not None:
+            bounds = np.asarray(bounds,dtype=float)
+        if len(counts):
+            _, boxes, bodies = frame_cuts(self,tick,row)
+        for rows, draw in drop_batches(ids,r,counts):
+            small, mist, number = mist_share(draw)
+            i, slot = np.nonzero(~small)
+            parent = rows[i]
+            offset = _offset(ids[parent],slot,counts[parent])
+            xyz = p[parent,:3]+offset*(1.75*r[parent]+flight.travel[parent])[:,None]
+            _project(xyz,bounds,boxes,bodies=bodies)
+            velocity = p[parent,4:7]+offset*flight.recoil[parent,None]
+            parts.append((xyz.astype("f"),velocity.astype("f"),draw[i,slot].astype("f"),
+                          drop_ids(ids[parent],slot),np.ones(len(i),"i")))
+            fine = number>0
+            parent = rows[fine]
+            parts.append((p[parent,:3],p[parent,4:7],mist[fine].astype("f"),
+                          drop_ids(ids[parent],np.uint64(MIST_SLOT)),number[fine]))
+        if not parts:
+            return p[:,:3],p[:,4:7],r,ids,counts.astype("i")
+        return tuple(map(np.concatenate,zip(*parts)))
+
     def liquid_points(self, tick):
-        """Yield (name, phase, positions, velocities, radii, IDs) for each particle layer."""
+        """Yield (name, phase, positions, velocities, radii, IDs, counts) for each particle layer."""
+        import numpy as np
         from .liquid_surface import particle_radii
 
         for i, row in enumerate(self.liquids):
@@ -210,22 +283,29 @@ class Take(Reader):
             phase = self._phase(tick, table)
             if phase is None:
                 continue
+            yield row["name"], "spray", *self._spray(tick,table,row)
             xyz = self.array(tick, table, "P", width=3)
             velocity = self.array(tick, table, "v", width=3)
             ids = self.array(tick, table, "liquid.id", "<u8")
-            for value, label in enumerate(("spray", "foam", "bubbles"), 1):
+            area = self.array(tick, table, "liquid.area")
+            for value, label in enumerate(("foam", "bubbles"), 2):
                 mask = phase == value
-                weight = (self.array(tick, table, "liquid.weight")[mask] if value == 1
-                          else -self.array(tick, table, "liquid.area")[mask])
-                radii = particle_radii(weight, row["voxel"])
-                yield row["name"], label, xyz[mask], velocity[mask], radii, ids[mask]
+                radii = particle_radii(-area[mask], row["voxel"])
+                yield row["name"], label, xyz[mask], velocity[mask], radii, ids[mask], np.ones(len(radii),"i")
+
+    @cached_property
+    def _material_rows(self):
+        return {}
+
+    @cached_property
+    def _receivers(self):
+        return {}
 
     def surfaces(self, tick):
         """Named world-space triangle meshes, in declaration order."""
         import numpy as np
-        from .liquid_surface import box_colliders, surface
+        from .liquid_surface import Receivers, material_rows, surface_frame, wet_contacts
 
-        solids = box_colliders(self, tick) if self.liquids else ()
         for i, row in enumerate(self.liquids):
             table = f"liquid.{i}"
             xyz = self.array(tick, table, "P", width=3)
@@ -237,7 +317,36 @@ class Take(Reader):
             if not len(xyz):
                 yield row["name"], xyz, np.empty((0, 3), "<i4")
                 continue
-            points, faces, *_ = surface(np.column_stack((xyz, weight)), row["voxel"], bounds=row.get("bounds"), solids=solids)
+            cuts = Receivers(self, tick, row)
+            contacts = None
+            columns = (xyz, weight)
+            if cuts.solids or len(cuts.bodies):
+                dt, prior = self._liquid_interval(tick) if tick else (None, None)
+                last, previous = self._receivers.get(table, (None, None))
+                if dt and last != prior:
+                    previous = Receivers(self, prior, row).history()
+                motion, body_motion = cuts.motion(previous if tick else None, dt)
+                if dt != 0:
+                    self._receivers[table] = tick, cuts.history()
+                gravity = np.linalg.norm(self.manifest.get("gravity", (0, 0, -9.81)))
+                contacts = wet_contacts(cuts.boxes, cuts.frames, motion, body_motion, row["voxel"], gravity)
+                velocity = self.array(tick, table, "v", width=3)
+                columns += (velocity[bulk] if phase is not None else velocity,)
+            rows = ids = None
+            if tick and any(c["name"] == "liquid.id" for c in self.manifest["schemas"][table]):
+                # Index tick zero even when the first requested frame is a seek.
+                if table not in self._material_rows:
+                    seed = self.array(0, table, "P", width=3)
+                    keys = self.array(0, table, "liquid.id", "<u8")
+                    self._material_rows[table] = material_rows(seed, keys, row["voxel"])
+                rows = self._material_rows[table]
+                if rows is not None:
+                    ids = self.array(tick, table, "liquid.id", "<u8")
+                    if phase is not None:
+                        ids = ids[bulk]
+            points, faces, *_ = surface_frame(
+                np.column_stack(columns), row["voxel"], row.get("smoothing", 4),
+                row.get("samples", 3), row.get("bounds"), cuts.solids, cuts.bodies, contacts, rows, ids, transfer=None)
             yield row["name"], points, faces
         if "cloth" in self.manifest:
             yield from self._cloth_surfaces(tick)
@@ -291,7 +400,7 @@ class Take(Reader):
         """Export one numbered VDB sequence per smoke or fire grid."""
         from tempfile import TemporaryDirectory
         import re
-        import shutil
+        from physika_vsim import digest
 
         target = Path(path).absolute()
         grids = [name for name in self.manifest["grids"] if re.fullmatch(r"(dust|fire)[.][0-9]+", name)]
@@ -303,8 +412,19 @@ class Take(Reader):
                 folder = staged / name
                 folder.mkdir(parents=True)
                 for k in self.ticks():
+                    expected = self.index(k).get("vdb", {}).get(name)
+                    if expected is None:
+                        raise Error("export", "unverified_volume",
+                                    "Physika cannot verify this volume. Bake again to export VDB files.",
+                                    "You can still play the existing bake in Blender.")
                     source = self.path / "vdb" / name / f"{k:06}.vdb"
-                    shutil.copyfile(source, folder / f"{k+1:07}.vdb")
+                    hashes = bytearray()
+                    with source.open("rb") as src, (folder / f"{k+1:07}.vdb").open("wb") as dst:
+                        while block := src.read(1 << 20):
+                            hashes.extend(digest(block).encode("ascii"))
+                            dst.write(block)
+                    if digest(hashes) != expected:
+                        raise ValueError(f"Damaged volume frame {source}")
             _publish(staged, target)
         return target
 

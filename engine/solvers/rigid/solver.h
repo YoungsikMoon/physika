@@ -2,6 +2,7 @@
 #pragma once
 #include "core/checkpoint.h"
 #include "solvers/rigid/setup.h"
+#include "solvers/rigid/mobility.h"
 #include "solvers/dust/solids.h"
 #include "solvers/dust/event.h"
 #include <memory>
@@ -36,6 +37,11 @@ class Solver {
   // Zero-based interval from sample to sample + 1, then each substep in order.
   using Sample = std::function<void(int)>;
   void checkpoint(core::Checkpoint &, int tick, const Sample &);
+  Mobility mobility(size_t piece) const;
+  int contactSteps(size_t piece,float h) const;
+  // Optional early start for a liquid boundary. Step consumes this
+  // exact resize and motion sample before integrating the body.
+  void prepare_water(int substep);
   dust::XYZ local_center(size_t piece) const;
   using Hit = std::function<void(size_t, float, dust::XYZ, dust::XYZ)>;
   struct Pose { dust::XYZ center; std::array<float,4> rotation; };
@@ -57,7 +63,8 @@ class Solver {
                       dust::XYZ blast, dust::XYZ spin_load);
   void begin_frame(int sample);
   using Exchange = std::function<void(Solver &)>;
-  void step(int sample, int substep, const HostSampler &, float start, const Exchange &exchange = {});
+  void step(int sample, int substep, const HostSampler &, float start, const Exchange &exchange = {},
+            const Exchange &after_drift = {});
   std::vector<dust::Event> take_dust();
   std::vector<Shard> births();
   Frame shards() const;
@@ -74,6 +81,7 @@ class Solver {
     bool asleep, kinematic, alive;
   };
   Motion motion(size_t i, int tick);
+  Motion predict(size_t i, float fraction = 1);
 
   // In the substep exchange callback, in constraint order. Local offsets are
   // metres from the object origin, after scale. Mobility columns map a

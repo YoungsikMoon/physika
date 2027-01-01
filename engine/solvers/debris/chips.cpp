@@ -40,6 +40,7 @@ struct Population::Data {
     Quat orientation;
     int material;
     uint64_t id, a, b;
+    float birth = 0; // frame fraction, consumed by the first advance
     bool asleep = false;
   };
   std::vector<Chip> chips;
@@ -152,7 +153,7 @@ void Population::emit(std::vector<dust::Event> &events, uint32_t tick, const Bir
       Vec3 spin = random_vector();
       auto q = rotation * Quat::sEulerAngles(spin * JPH_PI);
       live.push_back({origin, velocity + direction * speed, q.GetEulerAngles(),
-                      rotation * spin * std::min(65.f, speed / length), scale, q, e.material, id++, e.incident_a, e.incident_b});
+                      rotation * spin * std::min(65.f, speed / length), scale, q, e.material, id++, e.incident_a, e.incident_b, e.birth});
     }
   };
   for (size_t i = 0; i < settings.chips.size(); ++i) {
@@ -178,7 +179,7 @@ void Population::advance(size_t substep, const Frame &poses, const std::vector<C
     chip_solids.replace(state.resizing[i].index, *state.collider_shapes.at(index));
   }
   chip_solids.update(poses, {}, false, int(substep));
-  float dt = state.settings.step_seconds();
+  float begin = float(substep)/state.settings.substeps;
   auto &locks = sys.GetBodyLockInterfaceNoLock();
   Vec3 gravity = sys.GetGravity();
   Vec3 up = (-gravity).NormalizedOr(Vec3::sZero());
@@ -190,12 +191,17 @@ void Population::advance(size_t substep, const Frame &poses, const std::vector<C
     trails->resize(first+chips.size());
     for (size_t i=0;i<chips.size();++i) {
       auto& c=chips[i];
-      (*trails)[first+i]={c.a,c.b,xyz(c.p),{},float(substep)/state.settings.substeps,
+      (*trails)[first+i]={c.a,c.b,xyz(c.p),{},std::max(begin, c.birth),
                           float(substep+1)/state.settings.substeps,c.scale.GetX()*c.scale.GetY()};
     }
   }
   auto advance = [&](Data::Chip &c) {
     if (c.asleep) return;
+    float start = std::clamp((c.birth - begin) * state.settings.substeps, 0.f, 1.f);
+    if (c.birth >= float(substep+1)/state.settings.substeps) start = 1;
+    c.birth = 0;
+    if (start == 1) return;
+    float dt = (1 - start) * state.settings.step_seconds();
     auto &m = effects::debris_profiles[c.material];
     Vec3 delta = dt * (c.v + gravity * (.5f * dt));
     c.v += gravity * dt;
@@ -213,7 +219,7 @@ void Population::advance(size_t substep, const Frame &poses, const std::vector<C
     }
     Vec3 end = c.p + delta;
     dust::Hit hit;
-    if (!chip_solids.crossing(c.p, end, hit)) {
+    if (!chip_solids.crossing(c.p, end, hit, {}, start)) {
       c.p = end;
       return;
     }

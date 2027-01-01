@@ -342,6 +342,21 @@ def check_vat(take, root):
     assert atlas.meta["rows"] == 3 and np.allclose(atlas.uv[-1] * (6727, 3), [6726.5, 2.5])
 
 
+def check_old_volume(take, root):
+    for operation, run in (
+        ("resume", lambda path: pk.resume(take.path, path, tick=2)),
+        ("export", take.export_vdb),
+    ):
+        destination = root / f"old-{operation}"
+        try:
+            run(destination)
+        except pk.Error as error:
+            assert "bake again" in str(error).lower(), error.report
+        else:
+            raise AssertionError(f"Accepted {operation} of an incompatible take")
+        assert not destination.exists()
+
+
 def test(root):
     free_spin(root)
     force_programs(root)
@@ -427,7 +442,7 @@ def test(root):
         assert exc.code == "cli.arguments", exc.report
     else:
         raise AssertionError("Accepted zero engine threads")
-    dust = scene.bake(root / "dust.vsim", frames=18, threads=1)
+    dust = scene.bake(root / "dust.vsim", frames=18, threads=1, checkpoint_every=2)
     report = json.loads((root / "dust.vsim" / "report.json").read_text())
     if report.get("gas_skipped"):
         assert any("Metal or Vulkan GPU" in w for w in report["warnings"])
@@ -438,6 +453,25 @@ def test(root):
         assert len(list((volumes / "dust.0").glob("*.vdb"))) == 18
         assert (volumes / "dust.0/0000018.vdb").read_bytes() == (dust.path / "vdb/dust.0/000017.vdb").read_bytes()
     assert len(dust.field(17, "dust.0", "vel")) == 3 * len(dust.field(17, "dust.0", "density"))
+    # Releases before VDB checksums also have a different checkpoint key.
+    index = dust.path / "ticks/000000.json"
+    checkpoint = dust.path / "checkpoints/000002.json"
+    original = index.read_bytes()
+    unsigned = json.loads(original)
+    del unsigned["vdb"]
+    index.write_text(json.dumps(unsigned))
+    checkpoint.write_text(json.dumps(dict(json.loads(checkpoint.read_bytes()), key="0" * 32)))
+    check_old_volume(pk.Take(dust.path), root)
+    index.write_bytes(original)
+    frame = dust.path / "vdb/dust.0/000000.vdb"
+    frame.write_bytes(frame.read_bytes()[:64])
+    try:
+        dust.export_vdb(root / "truncated")
+    except pk.Error as error:
+        assert "Damaged volume frame" in str(error)
+    else:
+        raise AssertionError("Exported truncated VDB")
+    assert not (root / "truncated").exists()
     archive = resumed.export(root / "cut.abc")
     with archive.open("rb") as stream:
         assert stream.read(6) == b"Ogawa\xff"
@@ -446,6 +480,20 @@ def test(root):
     check_glb(resumed, root / "cut.glb")
     check_usd(resumed, root / "cut.usdc")
     check_concurrent_publish(resumed, root / "race.usdc")
+    scene = pk.Scene(gravity=(0,0,0), fps=24, substeps=1)
+    wall = scene.box("Target", (2, .25, 1), mass=12)
+    scene.sphere("Ball", radius=.15, position=(.35, -1, 0), velocity=(0, 30, 0), mass=3)
+    scene.fracture(wall, material="stone", mode="impact", strength=.001, min_size=.2)
+    scene.debris(wall, amount=.25)
+    take = scene.bake(root / "moving.vsim", frames=2, threads=1)
+    masses = take.array(1, "impact.births", "mass")
+    v = take.array(1, "impact.motion", "v", width=3)
+    w = take.array(1, "impact.motion", "w", width=3)
+    # The root has start and end samples, then the children appear at the cut.
+    assert len(masses) > 1 and len(v) == 2 + len(masses)
+    assert np.linalg.norm(w[1]) > 1
+    np.testing.assert_allclose(v[1], np.average(v[2:], axis=0, weights=masses), atol=1e-4)
+
     scene = pk.Scene()
     scene.box("Floor", (12, 12, 0.25), static=True, position=(0, 0, -0.125))
     wall = scene.box("Wall", (2, 0.25, 1), position=(0, 0, 0.5), mass=1200)
@@ -513,11 +561,302 @@ def check_usd(take, path):
             assert np.allclose(inst.GetPositionsAttr().Get(k + 1), [c[0] for c in chips.values()])
 
 
+def liquid_regions():
+    # Two adjacent samples must stay distinct far along a tiled jet.
+    from physika.liquid_surface import _Raster, _contour
+    field = np.zeros((5,5,5), "<f4")
+    field[2,2,2] = 1
+    base = 2**25
+    grid = _Raster((base+5,)*3, [(field,(base,)*3,(0,0,0),field.shape)])
+    (v,_,_),vol = _contour(grid, .5)
+    (local,_,_),reference = _contour(field, .5)
+    np.testing.assert_allclose(v-base,local,atol=1e-7)
+    np.testing.assert_allclose(vol,reference,rtol=1e-6)
+
+    # Diagonally touching droplets have separate contour fans.
+    grid = np.zeros((4, 4, 4), "<f4")
+    grid[1, 1, 1] = grid[2, 2, 1] = 1
+    for rejoin in (False, True):
+        if rejoin:  # Both cubes connect around the ambiguous face.
+            grid[1:3, 1:3, 0] = grid[1:3, 1:3, 2] = 1
+        (_, _, quads), _ = _contour(grid, .5)
+        edges = np.stack((quads, np.roll(quads, 1, axis=1)), axis=-1).reshape(-1, 2)
+        _, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        assert np.all(counts == 2), counts
+
+    grid = np.ones((2, 2, 2), "<f4")
+    grid[0, 0, 0] = grid[1, 1, 1] = 0
+    (vertices, _, quads), _ = _contour(grid, .5)
+    # The two dry corners have separate cycles in the central cell.
+    assert np.count_nonzero(((vertices > 0) & (vertices < 1)).all(axis=1)) == 2, vertices
+
+    from physika.liquid_surface import _density
+    # Neighbours in all six directions give a weak density in an
+    # expanding cloud, but no sheet normal or thread axis. Do not add a
+    # spherical cap in its middle. The same sample alone is a drop.
+    def sparse(offsets):
+        points = np.vstack((np.zeros(3), offsets))*2.25+8
+        return _density(points, np.ones(len(points)), np.zeros(len(points), bool),
+                        1.5, 4, (18,)*3, [], np.zeros(3))
+    axes = np.vstack((np.eye(3), -np.eye(3)))
+    cloud = sparse(axes)
+    assert 0 < cloud[8, 8, 8] < .28
+    ball = sparse(axes[:0])
+    tip = sparse(axes[:1])
+    assert ball[7, 8, 8] == ball[8, 7, 8] > 0
+    assert tip[7, 8, 8] > ball[7, 8, 8] > tip[8, 7, 8]
+    assert sparse(axes[axes[:, 2] == 0])[8, 8, 8] > .28
+
+    # Cross the 3-pitch search boundary. An infinitesimal neighbour
+    # contribution must not extinguish a full drop and then relight it.
+    approach = [sparse(axes[:1]*(d/2.25))[8, 8, 8]
+                for d in (4.501, 4.500, 4.499, 4.45, 4.40, 4.35, 4.30)]
+    np.testing.assert_allclose(approach[:3], ball[8, 8, 8], atol=1e-4)
+    assert min(approach) > .9*ball[8, 8, 8], approach
+
+    # Two perpendicular offsets establish a plane. A third marker
+    # just entering reach has vanishing weight, even out of plane.
+    corner = sparse(axes[:2])
+    assert corner[8, 8, 8] > .28
+    for d in (4.501, 4.500, 4.499):
+        cross = sparse(np.vstack((axes[:2], axes[2]*(d/2.25))))
+        np.testing.assert_allclose(cross[7:10, 7:10, 8], corner[7:10, 7:10, 8], atol=1e-4)
+
+    # The axis becomes thread-like across a 4:1 moment ratio.
+    # A supported plane cannot vanish as that ratio crosses four.
+    points = np.vstack((np.zeros(3), axes[:2]))*2.25+8
+    near = [_density(points, np.array([1., 1., w]), np.zeros(3, bool),
+                     1.5, 4, (18,)*3, [], np.zeros(3))
+            for w in (.249999, .250001)]
+    np.testing.assert_allclose(near[0], near[1], atol=1e-4)
+    assert near[0][8, 8, 8] > .28
+
+    def wall_tile(start):
+        origin = np.array([start, 0, 0])
+        q = np.array([[4.5, 4., 4.]]) - origin
+        wall = (np.array([4.4, 0, 0]), np.array([4.6, 9, 9]))
+        return _density(q, np.ones(1), np.zeros(1, bool),
+                        1, 0, (10, 10, 10), [wall], origin)
+    assert np.array_equal(wall_tile(0)[1:], wall_tile(1)[:-1])
+
+    # A narrow jet crosses several raster cuts. No open seams.
+    from physika.liquid_surface import surface
+    jet = np.repeat((np.arange(241)*.01)[:, None], 3, axis=1)
+    for smoothing in (1, 4):
+        vertices, faces = surface(jet, .02, smoothing=smoothing)
+        assert np.all(np.ptp(vertices, axis=0) > 2.39) and len(faces)
+        edges = np.stack((faces, np.roll(faces, 1, axis=1)), axis=-1).reshape(-1, 2)
+        _, counts = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        assert np.all(counts == 2), counts
+        # A chain of closed beads can also span both tips and pass the
+        # edge check. The diagonal jet should be one connected surface.
+        neighbours = [set() for _ in vertices]
+        for a, b in edges:
+            neighbours[a].add(b)
+        seen, stack = {0}, [0]
+        while stack:
+            new = neighbours[stack.pop()] - seen
+            seen.update(new)
+            stack.extend(new)
+        assert len(seen) == len(vertices)
+
+    # The combined gate adds a rim moment and an area opening. Compare
+    # with the unsplit field at the same pitch, including both jet tips.
+    from unittest.mock import patch
+    from physika import liquid_surface
+    # Do not carry marker storage over to the next reconstruction,
+    # even when cyclic collection is delayed during a long bake.
+    import gc
+    import weakref
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        weighted = np.column_stack((jet[:81], np.ones(81)))
+        markers = weakref.ref(weighted)
+        whole, original = surface(weighted, .02)
+        del weighted
+        assert markers() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+    with patch.object(liquid_surface, "_REGION_SAMPLES", 1_300_000):
+        parts, split = surface(jet[:81], .02)
+    assert original.shape == split.shape
+    np.testing.assert_allclose(np.sort(whole, axis=0), np.sort(parts, axis=0), atol=1e-6)
+
+    # At upres 8 the area cutoff is 512 samples. A 512-sample
+    # halo would duplicate every marker in both children of every cut.
+    fill = np.indices((20,)*3).reshape(3,-1).T*.5+.25
+    whole, original = surface(fill, 1., samples=8, smoothing=1)
+    with patch.object(liquid_surface, "_REGION_SAMPLES", 600_000):
+        parts, split = surface(fill, 1., samples=8, smoothing=1)
+    assert original.shape == split.shape
+    np.testing.assert_allclose(np.sort(whole, axis=0), np.sort(parts, axis=0), atol=1e-6)
+
+    spray = np.column_stack((jet, np.full(len(jet), .001)))
+    assert len(surface(spray, .02)[0]) == 6*len(spray)
+
+
+def stretched_fill():
+    """Upres tiles and whole-pool rasterization recover the same geometry."""
+    from physika import liquid_surface as surface
+    from unittest.mock import patch
+
+    i,j,k = np.mgrid[:20,:20,:20].reshape(3,-1)
+    seed = np.stack((i,j,k),axis=1).astype("f")*.5
+    end = seed.copy()
+    end[:,0] += .25*np.sin(.6*seed[:,0])
+    ids = np.arange(1,len(seed)+1,dtype="<u8")
+    live = np.column_stack((end,np.ones(len(end),"f"),np.zeros_like(end)))
+    rows = surface.material_rows(seed,ids,1.)
+    chords = surface.material_chords(rows,ids,live,1.,np.zeros(len(ids),"i"))
+    assert chords is not None
+
+    # The extra six cells for the pressure filter cannot be charged to
+    # every fine tile. This small sample budget reproduces Upres 16.
+    def mesh():
+        return surface.surface_frame(live,1.,1,8,None,[],[],material=rows,ids=ids)[:2]
+    whole,original = mesh()
+    with patch.object(surface,"_REGION_SAMPLES",600_000):
+        parts,split = mesh()
+    assert original.shape==split.shape
+    np.testing.assert_allclose(whole[np.lexsort(whole.T)],parts[np.lexsort(parts.T)],atol=1.e-6)
+
+    # Split the pressure grid as well. Compare support by donor, including
+    # overlap across the cut and an origin off the pressure lattice.
+    markers = live[:,:3].astype(float)*8+4
+    markers = np.vstack([markers+[i*80,0,0] for i in range(4)])
+    def support():
+        return surface._backing(markers,np.ones(len(markers)),np.zeros(len(markers),bool),np.array([3,1,7]),8)
+    full = support()
+    with patch.object(surface,"_REGION_SAMPLES",4_000):
+        np.testing.assert_array_equal(full,support())
+
+
+def separate_banks():
+    """Moderate spacing errors can still cross a whole unoccupied bin."""
+    from physika import liquid_surface as surface
+
+    i,j,k = np.mgrid[:30,:24,:24].reshape(3,-1)
+    seed = .5*np.stack((i,j,k),axis=1).astype("f")
+    ids = np.arange(1,len(i)+1,dtype="<u8")
+    markers = seed.copy()
+    markers[:,0] = (i-14)-.1+(i>=15)*.2
+    markers[:,1:] *= .5
+    live = np.column_stack((markers,np.ones(len(i),"f")))
+    rows = surface.material_rows(seed,ids,1.)
+    def fit(mask):
+        return surface.surface_frame(live[mask],1.,4,3,None,[],[],material=rows,ids=ids[mask])[:2]
+    vertices,faces = fit(i>=0)
+    left,a = fit(i<15)
+    right,b = fit(i>=15)
+    np.testing.assert_array_equal(vertices,np.vstack((left,right)))
+    np.testing.assert_array_equal(faces,np.vstack((a,b+len(left))))
+
+
+def export_rows():
+    """Playback and the surface stream used by USD and Alembic agree on a seek."""
+    from physika import liquid_surface as surface
+    i,j,k = np.mgrid[:30,:16,:42].reshape(3,-1)
+    seed = np.stack((i,j,k),axis=1).astype("f")*.5
+    end = np.stack((1.6*i+.68*k,.5*j,10-k*.25/1.6),axis=1).astype("f")
+    ids = np.arange(1,len(seed)+1,dtype="<u8")
+    row = dict(kind="liquid",name="Dam",voxel=1.,solids=[[],[]])
+    class Dam(pk.Take):
+        def __init__(self):
+            self.manifest = dict(intent=[row],schemas={"liquid.0":[dict(name="liquid."+key)
+                                 for key in ("phase","weight","id","area")]})
+        def column(self,tick,table,key):
+            if key=="P":
+                return (seed,end)[tick]
+            if key=="liquid.id":
+                return ids
+            if key=="v":
+                return np.zeros_like(seed)
+            return np.full(len(seed),int(key=="liquid.weight"),"<f4")
+    live = np.column_stack((end,np.ones(len(end),"f"),np.zeros_like(end)))
+    rows = surface.material_rows(seed,ids,1.)
+    expected = surface.surface_frame(live,1.,4,3,None,[],[],material=rows,ids=ids)
+    take = Dam()
+    for tick in (1,0,1):
+        name,points,faces = next(take.surfaces(tick))
+        assert name=="Dam"
+        if tick:
+            np.testing.assert_array_equal(points,expected[0])
+            np.testing.assert_array_equal(faces,expected[1])
+
+
+def export_contacts():
+    """A moving bed can carry a wet layer or let it go at the same world speed."""
+    from unittest.mock import Mock, patch
+    from physika import liquid_surface
+
+    grid = np.indices((18,12,8)).reshape(3,-1).T*.05
+    heights = (-.097,-.0485,0.)
+
+    class Bed(tuple):
+        key = 7
+
+    class Lift(pk.Take):
+        def __init__(self):
+            self.manifest = dict(intent=[dict(kind="liquid",name="Lift",voxel=.1)],
+                                 clock=dict(spans=[dict(ticks=1,dt="1/10"),dict(ticks=1,dt="1/20")]),
+                                 schemas={"liquid.0":[dict(name="v")]})
+
+        def collider_instances(self,tick):
+            yield Bed(((0,0,heights[tick]-.5),(0,0,0,1),(1,1,1),(2,2,.5),None))
+
+        def array(self,tick,table,column,dtype="<f4",width=1):
+            if column=="P":
+                return (grid+[0.,0.,.037+heights[tick]]).astype(dtype)
+            if column=="v":
+                return np.tile([0.,0.,1.],(len(grid),1)).astype(dtype)
+            assert column=="liquid.weight"
+            return np.ones(len(grid),dtype)
+
+    take = Lift()
+    # The same displacement takes half as long in the second interval.
+    # At 0.485 m/s the bed falls behind. At 0.97 m/s the residual speed
+    # cannot lift the water through the 0.1 mm optical overlap.
+    # The export needs marker motion for contact, but no vertex velocity field.
+    transfer = Mock(side_effect=AssertionError("Unused vertex velocity transfer"))
+    for tick in (1,2,1,2):
+        with patch.dict(liquid_surface._kernels(), velocity=transfer):
+            _,xyz,_ = next(take.surfaces(tick))
+        x,y,z = xyz.T
+        gap = z[(.25<x)&(x<.6)&(.15<y)&(y<.4)].min()-heights[tick]
+        if tick==1:
+            assert gap>.001, gap  # clear of the bed even allowing for float rounding
+        else:
+            np.testing.assert_allclose(gap,-.0001,rtol=0,atol=1.e-8)
+
+    # The bed passes the intermediate pose while the clock is stopped.
+    # Measure the full rise over the first running interval, even on a seek.
+    for slabs in (False,True):
+        paused = Lift()
+        paused.manifest["clock"]["spans"] = [dict(ticks=1,dt="0"),dict(ticks=1,dt="1/10")]
+        if slabs:
+            paused.liquids[0]["solids"] = [[[[-2,-2,h-1],[2,2,h]]] for h in heights]
+        with np.errstate(divide="raise",invalid="raise"):
+            for tick in (1,2,0,2):
+                _,xyz,_ = next(paused.surfaces(tick))
+                if tick==2:
+                    np.testing.assert_allclose(xyz[:,2].min(),-.0001,rtol=0,atol=1.e-8)
+                else:
+                    assert xyz[:,2].min()-heights[tick]>.001
+
+
 def liquid_layers(root):
     """Exercise particle birth and retirement even on a machine without a GPU."""
     from physika import formats
     from pxr import Usd, UsdGeom
 
+    liquid_regions()
+    stretched_fill()
+    separate_banks()
+    export_rows()
+    export_contacts()
     # Decimal voxel widths must keep the same surface raster after
     # translating by the native pressure hierarchy pitch.
     from physika.liquid_surface import surface
@@ -539,9 +878,59 @@ def liquid_layers(root):
     shaft = xyz[(xyz[:, 2] > 3*h) & (xyz[:, 2] < 12*h)]
     assert np.linalg.norm(shaft[:, :2], axis=1).max() <= np.sqrt(2)*h
 
-    class Markers(pk.Take):
+    # A curved, one-marker-thick sheet under tension. A sub-cell shift
+    # in the pressure grid should not split it into disconnected islands.
+    i, j = np.mgrid[0:16, 0:16].reshape(2, -1)
+    x, y = i*.008, j*.008
+    for dz in (0, .001, .002):
+        z = .106 + dz + .008*np.sin(55*x)
+        sheet = np.column_stack((x, y, z, np.ones_like(x)))
+        xyz, faces = surface(sheet, .01)
+        neighbours = [set() for _ in xyz]
+        for a, b, c in faces:
+            neighbours[a].update((b, c))
+            neighbours[b].update((a, c))
+            neighbours[c].update((a, b))
+        seen, stack = {0}, [0]
+        while stack:
+            new = neighbours[stack.pop()]-seen
+            seen.update(new)
+            stack.extend(new)
+        assert len(seen)==len(xyz)
+        a, b, c = xyz[faces].astype(float).transpose(1,0,2)
+        volume = np.sum(a*np.cross(b,c))/6
+        assert abs(volume/(len(sheet)*.005**3)-1)<.003
+        assert np.ptp(xyz[:,2])>.014  # Retain the bend.
+
+    # At high sample counts a flat rim extends past the spherical
+    # padding. Clipping the contour at that boundary leaves open edges.
+    patch = sheet[(x<.04)&(y<.04)]
+    _, faces = surface(patch, .01, samples=20)
+    edges = np.sort(np.vstack([faces[:,[0,1]], faces[:,[1,2]], faces[:,[2,0]]]),axis=1)
+    assert np.unique(edges,axis=0,return_counts=True)[1].min()==2
+
+    # Standalone mesh export must honour the same rounded drum as playback.
+    class Cargo(pk.Take):
         def __init__(self):
-            self.manifest = dict(intent=[dict(kind="liquid", name="Tank", voxel=.1)],
+            self.manifest=dict(intent=[dict(kind='liquid',name='pool',voxel=.03)],
+                               schemas={'liquid.0':[dict(name='liquid.phase')]})
+        def collider_instances(self,tick):
+            yield (0,0,0),(0,0,0,1),(1.,1.,1.),(.08,.13),2
+        def array(self, tick, table, column, dtype="<f4", width=1):
+            q=np.mgrid[0:3,0:9,0:9].reshape(3,-1).T*.015+[.081,-.06,-.06]
+            values = {"P":q, "v":np.zeros_like(q), "liquid.phase":np.zeros(len(q)), "liquid.weight":np.ones(len(q))}
+            return np.asarray(values[column],dtype=dtype)
+    _,x,f=next(Cargo().surfaces(0))
+    # A wet drum has the same optical overlap as a flat wall.
+    np.testing.assert_allclose(np.linalg.norm(x[:,:2],axis=1).min(), .08-.001*.03, rtol=0, atol=1.e-8)
+
+    class Markers(pk.Take):
+        def __init__(self, voxel=.1, weight=1, key=2**40):
+            self.weight = weight
+            self.key = key
+            self.manifest = dict(intent=[dict(kind="liquid", name="Tank", voxel=voxel, solids=[[],[],[]],
+                                              bounds=[[1,0,0],[6,6,6]])],
+                                 clock=dict(spans=[dict(ticks=2,dt="1/24")]),
                                  schemas={"liquid.0": [dict(name="liquid.phase")]})
 
         @property
@@ -554,21 +943,65 @@ def liquid_layers(root):
 
         def array(self, tick, table, column, dtype="<f4", width=1):
             values = {"P": [[1,2,3], [2,3,4], [3,4,5]], "v": [[1,0,0]]*3,
-                      "liquid.phase": [1,2,3], "liquid.weight": [1,0,0],
-                      "liquid.area": [0,.02,.03], "liquid.id": [2**40,2,3]}
+                      "liquid.age": [.01,.01,.01], "liquid.phase": [1,2,3], "liquid.weight": [self.weight,0,0],
+                      "liquid.area": [0,.02,.03], "liquid.id": [self.key,2,3]}
             return np.asarray(values[column], dtype=dtype)[:3 if tick == 1 else 0]
 
     take = Markers()
     formats.alembic(take, root / "layers.abc")
     formats.usd(take, root / "layers.usdc")
     stage = Usd.Stage.Open(str(root / "layers.usdc"))
-    for i, (_, label, xyz, v, radii, ids) in enumerate(take.liquid_points(1)):
+    for i, (_, label, xyz, v, radii, ids, counts) in enumerate(take.liquid_points(1)):
         layer = UsdGeom.Points.Get(stage, f"/World/Particles/{label}_{i}_Tank")
-        assert [len(layer.GetPointsAttr().Get(k)) for k in (1,2,3)] == [0,1,0]
+        if label=="spray":
+            assert len(radii)==len(np.unique(ids))==512 and np.ptp(radii)>.001
+            assert xyz[:,0].min()==1 and xyz[:,0].max()>1
+            assert (counts==1).all()
+            np.testing.assert_allclose((4*np.pi/3)*np.sum(radii.astype(float)**3),.05**3,rtol=1.e-6)
+        assert [len(layer.GetPointsAttr().Get(k)) for k in (1,2,3)] == [0,len(radii),0]
         np.testing.assert_array_equal(layer.GetIdsAttr().Get(2), ids)
         np.testing.assert_array_equal(layer.GetPointsAttr().Get(2), xyz)
         np.testing.assert_array_equal(layer.GetVelocitiesAttr().Get(2), v)
         np.testing.assert_allclose(layer.GetWidthsAttr().Get(2), 2*radii)
+
+    # A mixed spray parcel. Its fine point uses the carrier's motion
+    # and has its own ID even if slot zero happens to be coarse.
+    from physika.liquid_surface import drop_ids, drop_radii, MIST_SLOT, particle_radii
+    key = np.array([2**62+1], "u8")
+    take = Markers(.01,.001,key[0])
+    formats.alembic(take, root / "mixed.abc")
+    path = root / "mixed.usda"
+    layer_path = root / "mixed.usda.usdc"
+    layer_path.write_bytes(b"other writer")
+    try:
+        take.export(path)
+    except pk.Error as exc:
+        assert isinstance(exc.__cause__, FileExistsError)
+    else:
+        raise AssertionError("Replaced a companion layer")
+    assert layer_path.read_bytes()==b"other writer" and not path.exists()
+    layer_path.unlink()
+    take.export(path)
+    stage = Usd.Stage.Open(str(path))
+    assert stage.GetEndTimeCode()==3
+    assert stage.GetRootLayer().subLayerPaths==["./mixed.usda.usdc"]
+    layer = UsdGeom.Points.Get(stage, "/World/Particles/spray_0_Tank")
+    count = UsdGeom.PrimvarsAPI(layer).GetPrimvar("count")
+    assert count.GetInterpolation()=="vertex"
+    assert [len(count.Get(k)) for k in (1,3)] == [0,0]
+    _, _, xyz, v, radii, ids, counts = next(take.liquid_points(1))
+    carrier = particle_radii(np.array([.001],"f"),.01).astype("f")
+    sizes = drop_radii(key,carrier,np.array([18]))
+    small = sizes<=.0001
+    assert small.sum()>1 and not small.all()
+    np.testing.assert_array_equal(counts, [1]*(~small).sum()+[small.sum()])
+    np.testing.assert_array_equal(count.Get(2),counts)
+    np.testing.assert_array_equal(ids,drop_ids(key,np.append(np.flatnonzero(~small),MIST_SLOT)))
+    np.testing.assert_array_equal(xyz[-1],[1,2,3])
+    np.testing.assert_array_equal(v[-1],[1,0,0])
+    np.testing.assert_array_equal(radii[:-1],sizes[~small].astype("f"))
+    np.testing.assert_allclose(radii[-1],np.cbrt(np.sum(sizes[small]**3)),rtol=1.e-6)
+    np.testing.assert_allclose(layer.GetWidthsAttr().Get(2),2*radii)
 
 
 def liquid_take(root):
@@ -732,7 +1165,8 @@ def compare_liquid(root):
     d.cache_type, d.cache_frame_end, d.resolution_max = "MODULAR", 3, 16
     d.use_diffusion, d.viscosity_base, d.viscosity_exponent = True, 1, 6
     d.mesh_scale, d.mesh_particle_radius = 2, 1
-    d.mesh_smoothen_pos = d.mesh_smoothen_neg = 4
+    # With unit particle radius the importer uses (positive + negative) / 4. Match standalone’s four passes.
+    d.mesh_smoothen_pos = d.mesh_smoothen_neg = 8
     for side in ("left", "right", "front", "back", "bottom", "top"):
         setattr(d, "use_collision_border_"+side, False)
     bpy.ops.wm.save_as_mainfile(filepath=str(root / "offset.blend"))

@@ -164,7 +164,13 @@ volume. Omit the velocity to replenish vacancies. Supplying a velocity
 sets the requested mass rate in kg/s to density times the sum of exposed inlet face
 areas times their respective inward normal speeds. A supplied zero vector
 adds no more water. Shared faces inside the inlet contribute no flux.
-A blocked or already full inlet can deliver less than requested.
+If two exposed openings overlap on the pressure grid, each supplies its
+own flow. Water can still leave through the uncovered part of the face.
+Water already at the inlet is displaced by the incoming flow. The bake
+reports the volume held back by a solid or a full closed tank in litres.
+With only a few cells across the stream, local marker density and the
+drawn height at the inlet itself can vary with grid alignment. Measure
+delivered volume from the change in admitted mass since the initial fill.
 Open domains share a world-aligned pressure grid with the Blender importer.
 An offset open-domain geometry test compares three frames at 1e-6 m
 absolute tolerance per coordinate. When matching imported inflows, use
@@ -188,9 +194,20 @@ take = scene.bake("tank.vsim", frames=24)
 
 For takes with the solver’s `liquid.phase` column, `take.liquid_points(k)`
 yields the source name, phase (`spray`, `foam`, `bubbles`), positions,
-velocities, radii in metres and 64-bit IDs. USD and Alembic store these
-layers as animated points with diameters. Only bulk markers contribute
-to the surface. Takes without phase data yield no particle layers.
+velocities, radii in metres, 64-bit IDs and counts. USD and Alembic
+store these layers as animated points with diameters. Spray has a
+per-point integer `count` (USD `primvars:count`, Alembic `count`).
+
+Each drop above 0.1 mm radius has its own point with a count of one.
+The remaining drops of each parcel share a point at the parcel centre
+with its velocity and the number of fine drops. Its radius is the
+cube root of the sum of their cubed radii. Use the radius once per
+point when measuring volume. Each fine group has a distinct ID.
+Read `liquid.id` from the take for carrier IDs.
+
+The point formats use free recoil and project centres clear of solids.
+Blender also limits the spread and shutter motion against moving walls.
+Only bulk markers contribute to the surface. Takes without phase data yield no particle layers.
 
 ## Bake cloth
 
@@ -411,6 +428,10 @@ same engine build. The original script and Blender are unnecessary.
 USD files (`.usd`, `.usda`, `.usdc`) contain local meshes with time-sampled
 translation and orientation. Impact births and retirements animate visibility.
 Chips use a point instancer with IDs, per-material prototypes, rotations and scales.
+For liquid takes, choose `.usd` or `.usdc` for a single file. An ASCII stage
+such as `tank.usda` references a binary layer beside it, `tank.usda.usdc`,
+so the exporter can save each frame as it goes. Choose two unused names
+and keep the files together when moving the scene.
 
 The platform wheel includes an Ogawa writer. With just `pip install physika`, run
 `take.export("wall.abc")`. No SDK or PATH changes are needed.

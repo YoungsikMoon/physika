@@ -90,7 +90,7 @@ static int64_t tick_of(const char *json) { return std::strtoll(json + std::strle
 static int within(const char *json) {
   at = tick_of(json);
   if (at == 4) baking->interval = std::chrono::hours(1);
-  if (at == 7 && std::strstr(json, "submitted")) cancelled = true;
+  if (at == 7 && std::strstr(json, baking->every ? "\"liquid_steps\":1}" : "submitted")) cancelled = true;
   return cancelled;
 }
 static int before_six(const char *json) {
@@ -248,10 +248,10 @@ int main(int argc, char **argv) try {
   };
   put(R"([{"ticks":2,"dt":"1/10"}])", R"([{"ticks":10,"dt":"1/24"}])");
   put(R"("intent":[])", R"("intent":[{"kind":"liquid","name":"Feed","material":"water","targets":["A"],"voxel":0.1,
-    "profile":{"density":1000,"viscosity":0.000001},"x":1,"y":0,"z":2,"sx":0.2,"sy":0.2,"sz":0.1,"vx":0,"vy":0,"vz":-2,"inflow":1}])");
+    "timesteps":{"cfl":2,"min":4,"max":4},"profile":{"density":1000,"viscosity":0.000001},"x":1,"y":0,"z":2,"sx":0.2,"sy":0.2,"sz":0.1,"vx":0,"vy":0,"vz":-2,"inflow":1}])");
   put(R"("schemas":{)", R"("schemas":{"liquid.0":[{"name":"P","type":"f32x3","roles":3,"unit":"m"},
     {"name":"v","type":"f32x3","roles":3,"unit":"m/s"},{"name":"liquid.weight","type":"f32","roles":3,"unit":""},
-    {"name":"liquid.area","type":"f32","roles":3,"unit":"m2"},{"name":"liquid.age","type":"f32","roles":3,"unit":"s"},
+    {"name":"liquid.area","type":"f32","roles":3,"unit":"m2"},{"name":"liquid.gas_volume","type":"f32","roles":3,"unit":"m3"},{"name":"liquid.age","type":"f32","roles":3,"unit":"s"},
     {"name":"liquid.phase","type":"u32","roles":3,"unit":""},{"name":"liquid.id","type":"u64","roles":3,"unit":""}],)");
   fs::remove(pour / "manifest.json");
   std::ofstream(pour / "manifest.json", std::ios::binary) << manifest;

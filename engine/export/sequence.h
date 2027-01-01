@@ -5,6 +5,7 @@
 #include "solvers/smoke/module.h"
 #include "vdb.h"
 #include <future>
+#include <fstream>
 
 namespace physika::vdb {
 // The C API's host columns expire on return from sample(). Own at most
@@ -43,7 +44,6 @@ struct Sequence {
           name.find_first_not_of("0123456789", dot + 1) != name.npos)
         return;
       grids[name].pitch = grid["h"].real();
-      std::filesystem::create_directories(root / name);
     });
     size_t fire = 0;
     if (!grids.empty())
@@ -66,13 +66,30 @@ struct Sequence {
     return core::vsim::pack_name(tick) + ".vdb";
   }
 
-  void resume(const std::filesystem::path &source, int64_t last) {
-    for (auto &[name, grid] : grids)
-      for (int64_t k = 0; k <= last; ++k) {
-        auto frame = source / "vdb" / name / filename(k);
-        cli::charge_output(*world, std::filesystem::file_size(frame));
-        std::filesystem::copy_file(frame, root / name / filename(k));
-      }
+  // Bind the actual archive bytes (including compressed leaves) to the
+  // published tick. The VDB UUID describes the source grid, not its bytes.
+  static std::string signature(const std::filesystem::path &file) {
+    std::ifstream input(file, std::ios::binary);
+    input.exceptions(std::ios::badbit);
+    if (!input) throw core::Error("vdb.read", "Cannot open volume", "Check the take.", file.u8string());
+    std::vector<char> block(core::block_size);
+    std::string hashes;
+    while (input.read(block.data(), block.size()) || input.gcount())
+      hashes += core::hex(core::hash({block.data(), size_t(input.gcount())}));
+    return core::hex(core::hash({hashes.data(), hashes.size()}));
+  }
+
+  std::map<std::string, std::string> hashes;
+  std::string seal(std::string index) {
+    finish();
+    core::vsim::Output json;
+    auto obj = json.obj();
+    for (auto &[name, digest] : hashes) json.put(obj, name, digest);
+    auto suffix = ",\"vdb\":" + json.dump(obj);
+    cli::charge_output(*world, suffix.size());
+    index.insert(index.size() - 1, suffix);
+    hashes.clear();
+    return index;
   }
 
   void finish() {
@@ -83,6 +100,7 @@ struct Sequence {
     try {
       pending.get();
       cli::charge_output(*world, std::filesystem::file_size(tmp));
+      hashes[destination.parent_path().filename().string()] = signature(tmp);
       std::filesystem::rename(tmp, destination);
       unpublished.push_back(std::move(destination));
     } catch (...) {

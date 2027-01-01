@@ -2,6 +2,7 @@
 #pragma once
 #include "world/colliders.h"
 #include "world/storage.h"
+#include <cmath>
 #include <cstring>
 
 namespace physika::liquid {
@@ -37,7 +38,9 @@ struct Interval {
       solids.push_back({i+1,hash,{1,1,1},0});
       t.get<Id>("id")[i]=i+1;
       t.get<uint32_t>("flags")[i]=alive;
-      t.get<float>("orient",4)[4*i+3]=1;
+      // Study boxes store the initial heel about X in radians.
+      t.get<float>("orient",4)[4*i]=std::sin(.5f*b[3]);
+      t.get<float>("orient",4)[4*i+3]=std::cos(.5f*b[3]);
       std::fill_n(t.get<float>("scale",3)+3*i,3,1.f);
       std::copy_n(b.data(),3,t.get<float>("P",3)+3*i);
       std::copy_n(b.data()+8,3,t.get<float>("v",3)+3*i);

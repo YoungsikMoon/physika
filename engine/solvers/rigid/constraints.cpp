@@ -2,6 +2,7 @@
 #include "state.h"
 #include "inertia.h"
 #include "iterations.h"
+#include <limits>
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/DistanceConstraint.h>
@@ -48,15 +49,18 @@ void Solver::State::update_locks(size_t i) {
 }
 
 void Solver::State::add_constraints(std::vector<LinkSetup> &joints) {
-  auto build = [&](const LinkSetup &c, float dt) {
-    return make_constraint(c, c.a, c.b, dt);
+  auto build = [&](size_t index, const LinkSetup &c, float dt) {
+    auto joint=make_constraint(c, c.a, c.b, dt);
+    support_slots.emplace_back(joint.a.GetIndex(),index);
+    support_slots.emplace_back(joint.b.GetIndex(),index);
+    return joint;
   };
   Settings current = settings;
   float dt = current.step_seconds();
   cons.resize(joints.size());
   for (size_t i = 0; i < joints.size(); ++i) {
     if (!joints[i].enabled) continue;  // includes bonds consumed by glue
-    cons[i] = build(joints[i], dt);
+    cons[i] = build(i, joints[i], dt);
     cons[i].c->SetNumVelocityStepsOverride(iteration_override(settings.iterations));
     sys.AddConstraint(cons[i].c);
     ++stats.constraints;
@@ -74,15 +78,16 @@ void Solver::State::add_constraints(std::vector<LinkSetup> &joints) {
       for (auto i : motors) change.joints.emplace(i, joints[i]);
     }
     for (auto &[i, c] : change.joints)
-      replacements[frame].emplace(i, build(c, dt));
+      replacements[frame].emplace(i, build(i, c, dt));
     change.joints.clear();
   }
+  // Keep authored order within a body, regardless of which frame
+  // enables a link. A sampled link contributes at most once.
+  std::sort(support_slots.begin(),support_slots.end());
+  support_slots.erase(std::unique(support_slots.begin(),support_slots.end()),support_slots.end());
 }
 
 ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t second, float dt) {
-  if (c.type == "MOTOR" && c.enabled && dt > 0)
-    for (auto &motor : c.motors)
-      require(!motor.enabled || std::isfinite(motor.impulse / dt), "invalid motor force or torque");
   auto &locks = sys.GetBodyLockInterfaceNoLock();
   Body *b1 = locks.TryGetBody(ids[first]);
   Body *b2 = locks.TryGetBody(ids[second]);
@@ -131,6 +136,12 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
     s.mNormalHalfConeAngle = c.swing[1];
     s.mTwistMinAngle = c.twist[0];
     s.mTwistMaxAngle = c.twist[1];
+    // Jolt only treats twist as bilateral near zero. Remove a prescribed
+    // twist on the right of swing * twist, leaving swing unchanged.
+    if (c.twist[0] == c.twist[1]) {
+      s.mPlaneAxis2 = Quat::sRotation(bx,-c.twist[0]) * bz;
+      s.mTwistMinAngle = s.mTwistMaxAngle = 0;
+    }
     con = s.Create(*b1, *b2);
   } else if (c.type == "FIXED") {
     FixedConstraintSettings s;
@@ -245,14 +256,20 @@ ConstraintRec Solver::State::make_constraint(LinkSetup c, size_t first, size_t s
           six->SetMotorState(Axis(i), EMotorState::PositionAndVelocity);
     } else if (c.type == "MOTOR" && c.enabled && dt > 0) {
       // Blender drives A relative to B. Jolt drives B relative to A.
+      auto limit = [dt](float impulse) {
+        if (impulse == std::numeric_limits<float>::infinity()) return std::numeric_limits<float>::max();
+        float value = impulse / dt;
+        require(std::isfinite(value), "invalid motor force or torque");
+        return value;
+      };
       auto &lin = c.motors[0], &ang = c.motors[1];
       if (lin.enabled) {
-        six->GetMotorSettings(Axis::TranslationX).SetForceLimit(lin.impulse / dt);
+        six->GetMotorSettings(Axis::TranslationX).SetForceLimit(limit(lin.impulse));
         six->SetTargetVelocityCS(-lin.velocity * Vec3::sAxisX());
         six->SetMotorState(Axis::TranslationX, EMotorState::Velocity);
       }
       if (ang.enabled) {
-        six->GetMotorSettings(Axis::RotationX).SetTorqueLimit(ang.impulse / dt);
+        six->GetMotorSettings(Axis::RotationX).SetTorqueLimit(limit(ang.impulse));
         six->SetTargetAngularVelocityCS(-ang.velocity * Vec3::sAxisX());
         six->SetMotorState(Axis::RotationX, EMotorState::Velocity);
       }

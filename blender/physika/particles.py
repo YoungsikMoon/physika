@@ -16,7 +16,7 @@ import numpy as np
 from mathutils import Matrix, Vector
 
 from .cache import project_path
-from .dynamics import frame_position, go_to, sample_frame
+from .dynamics import frame_position, go_to, key_position, sample_cache
 from .export import copied
 from .fields import active_weight, field_parameters, field_weight
 from .schema import Error
@@ -166,19 +166,7 @@ def births(context, obj, index, matrix=None, channel=None):
 
 
 def set_time(scene, time):
-    # Particle keys and cache files are in final scene time. frame_set
-    # accepts timeline coordinates and applies the mapping itself.
-    render = scene.render
-    timeline = float(time)*render.frame_map_new/render.frame_map_old
-    # Blender multiplies two binary32 values. When the nearest timeline
-    # value maps just below the key, take the first value on its right.
-    scale = np.float32(render.frame_map_old/render.frame_map_new)
-    timeline = np.float32(timeline)
-    if timeline*scale < np.float32(time):
-        timeline = np.nextafter(timeline, np.float32(np.inf))
-    timeline = float(timeline)
-    frame = math.floor(timeline)
-    sample_frame(scene, frame, scene.frame_current, subframe=timeline-frame)
+    sample_cache(scene, time, math.floor(scene.frame_current_final), key_position(scene, time))
 
 
 def world(context, obj, time):
@@ -1044,6 +1032,30 @@ def _restore(obj, ps):
     bpy.context.view_layer.update()
 
 
+def shared_emitter(context, obj):
+    # Boolean operands and other geometry readers do not play the
+    # emitter's point cache. Direct links and collection instances do.
+    instances = (user.instance_collection for users in (bpy.data.objects, bpy.data.particles)
+                 for user in users if user.instance_collection)
+    if obj.users_scene != (context.scene,) or any(member == obj for group in instances for member in group.all_objects):
+        return True
+    # Collection Info can pass instances through a node tree without
+    # setting instance_collection. Only the evaluated result tells us
+    # whether the emitter itself appears in another scene.
+    for scene in bpy.data.scenes:
+        if scene == context.scene:
+            continue
+        for layer in scene.view_layers:
+            with context.temp_override(scene=scene, view_layer=layer):
+                graph = context.evaluated_depsgraph_get()
+                # A particle display instance takes its motion from
+                # the system that emitted it and uses only obj's mesh.
+                if any(i.is_instance and i.particle_system is None and i.object.original == obj
+                       for i in graph.object_instances):
+                    return True
+    return False
+
+
 def bake(context, obj, engine, destination=None, *, resume=None, device="CPU"):
     if device not in {"CPU", "GPU"}:
         raise ValueError("Select CPU or GPU particle execution.")
@@ -1052,14 +1064,18 @@ def bake(context, obj, engine, destination=None, *, resume=None, device="CPU"):
     if "physika_particles" in obj:
         refuse(obj, "point_cache", "Clear the previous Physika particle bake first.")
     scene = context.scene
+    if shared_emitter(context, obj):
+        refuse(obj, "shared emitter", "Make the emitter object unique to this scene before baking.")
+    index = obj.particle_systems.active_index
+    ps = obj.particle_systems[index]
+    if ps.vertex_group_size and any(other != obj and other.data == obj.data for other in bpy.data.objects):
+        refuse(obj, "shared size map", "Make the emitter mesh single-user before baking painted particle sizes.")
     frame, fraction = frame_position(scene)
     base = Path(destination or bpy.path.abspath("//"))
     folder = Path(resume) if resume else Path(tempfile.mkdtemp(prefix="physika-particles-", dir=base))
     take = folder/"cache"
     if resume and not (take/"checkpoint").is_file():
         refuse(obj, "checkpoint", "Select a Physika particle folder with a checkpoint.")
-    index = obj.particle_systems.active_index
-    ps = obj.particle_systems[index]
     cache_index = ps.point_cache.index
     try:
         with tempfile.TemporaryDirectory(dir=folder) as staging:

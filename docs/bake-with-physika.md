@@ -1,5 +1,6 @@
 # Bake with Physika
 
+For a new liquid domain, start with [Water in Blender](water.md).
 For cloth, soft bodies, hair and particles, see [supported Blender setups](drop-in.md).
 
 Select a saved **Fluid → Domain** and click **Bake with Physika** in
@@ -55,10 +56,10 @@ especially with adaptive stepping and strong damping.
 
 | Control | Status | Behavior |
 | --- | --- | --- |
-| Gas or Liquid, Resolution Divisions, six border switches, time scale, flow and effector collections | Supported | Use a fixed, axis-aligned domain. Voxel width must be 0.01–1 m. Keep one side open for combustion. |
+| Gas or Liquid, Resolution Divisions, six border switches, time scale, flow and effector collections | Supported | Use a fixed, axis-aligned domain. Use 0.01–1 m voxels for gas and 0.0001–1 m for liquid. Keep one side open for combustion. |
 | Gravity and gravity weight | Supported | Scene gravity when enabled, otherwise the domain vector. Domain gravity weight scales either. |
 | Adaptive domain, margin, threshold, additional resolution | Mapped | Sparse tiles follow activity inside the cage. Padding controls do not extend it. |
-| Adaptive timesteps, CFL, min and max steps | Mapped | The solver chooses subdivisions from transport, collision and stability limits. |
+| Adaptive timesteps, CFL, min and max steps | Mapped | Saved settings apply on rebake. Defaults keep automatic stepping. Min sets a floor and Max limits extra CFL steps. Automatic motion can exceed Max. Off requests one step subject to stability and contact. For higher wall splashes try CFL 0.625 with Max 100 and allow about 2–3 times the bake time. |
 | Noise, upres, strength, scale, time, high-resolution sampling | Mapped | Multiply base resolution on all axes and smoke emission density by upres. No synthetic wavelet pass, pattern or animation controls. Doubling resolution can require eight times as many cells. |
 | Gas buoyancy density and heat, vorticity, dissolve speed and logarithmic mode | Mapped | Lift uses the longest domain side. Confinement and smoke and heat loss use Blender 5.2 frame units. Results can differ with substeps and Blender 4.5. |
 | Burn rate, smoke yield, flame vorticity, ignition and maximum temperature | Mapped | Fire (Preview) uses a constant fuel consumption rate, fuel-dependent smoke yield and the authored flame temperature range. |
@@ -91,7 +92,7 @@ especially with adaptive stepping and strong damping.
 | Control | Status | Behavior |
 | --- | --- | --- |
 | FLIP, APIC | Supported | FLIP transfers velocity changes. APIC carries an affine velocity field on each water marker. Splash heights can differ substantially. In our tests the dam break rose lower and the obstacle splash rose higher than in Mantaflow. |
-| FLIP ratio, particle number, minimum, maximum, system limit, radius, randomness, band width and display particles | Mapped | Solver-controlled blending and volume-weighted markers with a limit of 2,097,152 markers including secondary particles. No Blender particle system is created. |
+| FLIP ratio, particle number, minimum, maximum, system limit, radius, randomness, band width and display particles | Mapped | Solver-controlled blending and volume-weighted markers with a memory budget shared by water and secondary particles. No Blender particle system is created. |
 | Diffusion base and exponent, high viscosity | Mapped | Combined implicit grid diffusion up to 1 m²/s. The two Mantaflow operators are approximated by a single velocity diffusion solve. |
 | Fractions, threshold and distance | Mapped | Fractional collision coverage is always computed from the surface. The two tuning controls are ignored. |
 | Active surface tension, tracers | Rejected | Set tension to zero and disable tracers. The solver has no capillary force or tracer export. |
@@ -102,14 +103,15 @@ especially with adaptive stepping and strong damping.
 
 Start with a short cache range. The domain must be a stationary axis-aligned
 box. A 3 m domain at 60 divisions gives 0.05 m voxels. Physika takes the
-longest world side divided by Resolution Divisions, from 0.01 to 1 m. Use
+longest world side divided by Resolution Divisions, from 0.0001 to 1 m. The engine checks the tank, sources and device limits before seeding. Use
 metre-scale scenes, FLIP or APIC and a positive time scale. The pressure grid starts at the domain corner. Each closed face reserves
 one cell for a collision wall. Markers leaving the domain are removed during transport.
 
 | Blender setup | Translation |
 | --- | --- |
 | Geometry | Fill a stationary closed mesh once. Boxes use exact dimensions. Other meshes are sampled in vertical columns at half-cell spacing. |
-| Inflow | Replenish missing water volume after each solver substep. New markers take the specified coordinate velocity in m/s. The delivered flow depends on how quickly water leaves the source. |
+| Inflow with Initial Velocity off | Replenish missing water after each solver substep. The flow depends on how quickly water leaves the source. |
+| Inflow with Initial Velocity on | Supply water at the coordinate velocity in m/s, including under water. Each exposed inlet face supplies its area times the inward speed. A zero velocity adds no water after the initial fill. The bake reports litres held back by a solid or a full closed tank. With only a few cells across the stream, the surface height at the inlet itself can depend on grid alignment. |
 | Outflow | Remove markers whose paths intersect a stationary axis-aligned drain during transport. |
 | Collision | Mesh obstacles can translate and rotate. Apply scale and deformation first. Use zero surface thickness and default velocity factor. |
 | Diffusion | Kinematic viscosity is Base × 10⁻ᴱˣᵖᵒⁿᵉⁿᵗ m²/s, up to 1 m²/s. High viscosity adds its value times the square of the longest domain dimension in metres. Surface tension requires Mantaflow. |
@@ -129,7 +131,73 @@ no emission band, and use the domain's collections to exclude unrelated
 flows. All sources feed the same pressure solve. The domain is hidden on
 success. The original Fluid modifier and cache remain available. Save the
 blend to retain the mesh sequence. Rebaking replaces that domain's sequence.
-[Clear](#clear) restores the domain. See [liquid limits](liquid-study.md).
+[Clear](#clear) restores the domain. See [water limits](limits.md#water).
+
+### Interrupted liquid bakes
+
+Press **Esc** to stop a domain bake. Finished frames play through the last
+complete frame, including coupled rigid bodies. If a complete bake is already
+installed, it stays in place and Physika keeps the interrupted take separately.
+The panel shows how much disk space the take uses. Choose **Show finished
+frames** to switch to those frames, including after reopening Blender.
+Save the blend after adding or duplicating a domain so Blender can still
+identify its take after a crash.
+
+Keep the `physika_resume_*` folder beside the saved blend. Choose **Bake
+with Physika** again to continue from the latest matching checkpoint. The
+solver repeats frames after that checkpoint. If the inputs changed or no
+checkpoint was saved, the solver starts a new take. A successful bake removes
+the temporary solver files. **Clear** deletes both playback and the kept
+take. Save the blend to keep the finished playback.
+
+### Moving a liquid bake
+
+Enable Physika on every machine that plays or renders the shot, including
+background Blender. Auto Run Python Scripts can stay off. Physika turns on
+**Render → Lock Interface** in scenes that use streamed water, including
+linked instances, scene strips and compositor shots. Keep it on so the viewport
+cannot read a mesh mid-update.
+
+Each liquid bake
+writes a new `physika_water_*` folder beside the output blend. Each folder
+contains a text file that Blender tracks, one NPZ per populated frame and
+any mist and submerged air VDBs. Blender loads the visible surfaces and
+their immediate neighbours. Scrubbing replaces generated geometry, so
+export a frame before editing it. Collection instances can link a take
+from another blend.
+
+To retime a take, move or scale its visibility keys together, including
+viewport and render visibility for mist and submerged air. NLA strips can
+also retime the objects. Keep the frame files and their names unchanged.
+On Linux and macOS, the bake folder inherits the project directory's permissions.
+Give render workers access to the project and keep Physika enabled there.
+
+Before rendering, Physika checks the takes in enabled render layers,
+including frames outside the playhead window and scenes feeding Render
+Layers nodes in the compositor. You can turn off rendering
+on a collection instance to omit that take from a dry pass. If render
+visibility is animated, the take is still checked. The first check reads
+each frame from disk.
+A missing or unreadable frame stops the job with its frame number and path.
+Restore the original folder, then seek to refresh the warnings or render again.
+If Blender cached a damaged mist header, the render error asks you to restart
+Blender so it can read the restored file.
+
+* To move a project, save it and move the blend and **whole folders**
+  together, keeping the same relative paths. Pack Resources alone misses
+  external frames. Older projects with embedded meshes still need their
+  original `physika_mist_*` folders.
+* Save As and Save Copy normally remap links to the same files. To make an
+  independent copy, copy the project directory with its relative paths intact.
+  For a scripted study baked before the first save, look under Blender's user
+  datafiles folder in `physika/`. Copy the folder beside the blend and relink.
+* If a folder is missing, restore it or use **File → External Data → Find Missing
+  Files** on that take's folder. Check the text file and the Volume paths,
+  then scrub away and back. Missing surfaces appear in Scene Properties under
+  Physika and in the console. Check a frame with spray before starting a farm job.
+* Clear, rebaking and deleting the blend leave finished folders alone. Other
+  scenes, saved copies, undo and backups can still refer to them. Delete a
+  folder manually only after checking those references.
 
 ## Gas
 
@@ -202,8 +270,9 @@ cannot translate, keep the Mantaflow bake.
 
 ## Run headlessly
 
-Use the same operator for **gas and liquid**. The regular `physika bake`
-command does not import Fluid domains. Check `physika help mantaflow --json`.
+For liquid, use [`physika bake shot.blend --quality standard`](water.md#blender-python) with the domain active.
+Without that option the regular bake skips Fluid domains. The script below
+works for both **gas and liquid**. Check `physika help mantaflow --json`.
 Save this as `bake-domain.py`. Use a saved working copy named `domain.blend`
 and replace the object name below with your domain's name. Run `blender -b --disable-autoexec domain.blend --python-exit-code 1 -P bake-domain.py`.
 The operator reports errors through Blender. Read the JSON file at the path

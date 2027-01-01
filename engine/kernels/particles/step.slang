@@ -41,11 +41,33 @@ float3 dragAcceleration(float3 velocity,float coefficient) {
     return coefficient==0 ? float3(0) : velocity*(-coefficient*length(velocity));
 }
 
+// TwoSum residual of the rounded addition s=a+b.
+float3 sumTail(float3 a,float3 b,float3 s) {
+    precise float3 e=s-a;
+    precise float3 tail=(a-(s-e))+(b-e);
+    return tail;
+}
+
+// Flight and penetration corrections update the same position.
+void addPosition(inout float3 p,inout float3 low,float3 dx,float3 residual) {
+    precise float3 q=p+dx;
+    precise float3 r=sumTail(p,dx,q)+(low+residual);
+    precise float3 high=q+r;
+    low=sumTail(q,r,high);
+    p=high;
+}
+
 struct Motion {
     float3 v,acc;
     float3 bend(float t) { return acc*(.5*t*t); }
     float3 travel(float t) {
         return v*t+bend(t);
+    }
+    // Keep the low bits between successive impacts. Only the final
+    // stored point is rounded to a single float per coordinate.
+    void advance(inout float3 p,inout float3 low,float t) {
+        precise float3 dx=v*t;
+        addPosition(p,low,dx,bend(t)+fma(v,float3(t),-dx));
     }
     float3 velocity(float t) { return v+acc*t; }
 };
@@ -80,12 +102,22 @@ float3 boundary(float3 a,float3 b,float3 c) {
     edgeWeight(c,a,z,x,best,w);
     return w;
 }
+// Cancel the common motion before discarding the low bits of
+// p-x. One float of clearance can disappear in that subtraction.
+float3 sheetGap(float3 p,float3 x,float3 speed,float time,float3 low,float clockTail) {
+    precise float3 d=p-x;
+    return (fma(-speed,float3(time),d)+sumTail(p,-x,d))-speed*clockTail+low;
+}
+float upperFloat(float x) {
+    return asfloat(x==0 ? 1u : asuint(x)+(x<0 ? 0xffffffffu : 1u));
+}
 // Reuse exactly the same coordinates for the incident-face query.
 struct SheetSample {
     float3 p,v,bend;
-    float start,t;
+    float start,t,clockTail;
+    float3 low;
     float3 offset(float3 x,float3 speed) {
-        return ((p-x)-speed*start)+((v-speed)*t+bend);
+        return sheetGap(p,x,speed,start,low,clockTail)+((v-speed)*t+bend);
     }
 };
 // A fused cross product can leave a spurious normal component when
@@ -94,6 +126,19 @@ float3 sheetArea(float3 a,float3 b) {
     float3 q=a.zxy*b.yzx;
     return fma(a.yzx,b.zxy,-q)-fma(a.zxy,b.yzx,-q);
 }
+// Project from the vertex with the least cancellation. A distant
+// corner can hide a resolvable gap in the sweep or at storage.
+float3 planeOrigin(float3 axis,float3 a,float3 b,float3 c,inout uint anchor) {
+    float3 scale=abs(axis);
+    uint off=anchor;
+    if(dot(scale,abs(b))<dot(scale,abs(a))) { a=b; anchor=off+3; }
+    if(dot(scale,abs(c))<dot(scale,abs(a))) { a=c; anchor=off+6; }
+    return a;
+}
+
+// A moving vertex can round differently in the BVH and the sweep.
+// Use the same broad-phase allowance when looking up support.
+static const float sweepPadding=1e-5;
 // A rim is not exposed where the orthogonal projection is covered by
 // another incident coplanar face. Test at the candidate time, before
 // comparing TOIs: independently rotating face bounds can differ by ULPs.
@@ -111,13 +156,27 @@ bool covered(SheetSample atTime,float3 axis,uint off,float3 witness,float radius
         node++;
         for(uint j=nodes[base+6];j<nodes[base+7];j++) {
             uint other=21*j;
-            if(other==off) continue;
+            if(other==off && any(witness!=0)) continue;
             float3 a=faceAt(other),b=faceAt(other+3),c=faceAt(other+6);
             float3 va=faceAt(other+9),vb=faceAt(other+12),vc=faceAt(other+15);
             float3 normal=unit(sheetArea(a-b+(va-vb)*time,a-c+(va-vc)*time));
             if(length(cross(normal,axis))>2e-6 || !any(normal!=0)) continue;
             float3 w;
             if(!projected(atTime.offset(a,va),atTime.offset(b,vb),atTime.offset(c,vc),normal,w)) continue;
+            // For a departing point the projected face has to be
+            // the support crossed by rounding, not just parallel.
+            if(!any(witness!=0)) {
+                // The departure face already passed this test at its
+                // chosen anchor. Vertex zero may be much farther away.
+                if(other==off) return true;
+                // A nearly parallel neighbour may still be tilted.
+                // Test its plane, oriented toward the departure side.
+                if(dot(normal,axis)<0) normal=-normal;
+                float3 gap=planeOrigin(normal,sheetGap(atTime.p,a,va,time,float3(0),0),
+                    sheetGap(atTime.p,b,vb,time,float3(0),0),sheetGap(atTime.p,c,vc,time,float3(0),0),other);
+                if(dot(normal,gap)<0 && dot(normal,gap+atTime.low)>=0) return true;
+                continue;
+            }
             // Every endpoint of the witness must be incident. Sharing
             // a distant vertex does not cover an otherwise exposed edge.
             bool incident=true;
@@ -131,6 +190,44 @@ bool covered(SheetSample atTime,float3 axis,uint off,float3 witness,float radius
         }
     }
     return false;
+}
+// When the next substep no longer has the departure normal,
+// rounding the stored centre must not put it behind its support.
+// Even a finite radius can be smaller than one position ULP.
+void storeOnSide(inout float3 p,Hit h,float time,float3 low) {
+    float3 a=faceAt(h.anchor),v=faceAt(h.anchor+9);
+    float3 gap=sheetGap(p,a,v,time,float3(0),0);
+    float depth=-dot(h.n,gap);
+    if(depth<=0) return;
+    if(any(low!=0)) {
+        // No edge witness here. The point may have moved over a
+        // neighbour on the same sheet or left the sheet entirely.
+        if(dot(h.n,gap+low)<0) return;
+        SheetSample end={p,float3(0),float3(0),time,0,0,low};
+        if(!covered(end,h.n,uint(h.face),float3(0),length(low)+sweepPadding)) return;
+    }
+    // The dominant normal may point along either the finest or
+    // the coarsest coordinate. Compare outward-rounded corrections
+    // along the three axes and take the shortest. Start at least
+    // one float away, even when adding the deficit rounds back to p.
+    float3 stored=p;
+    float best=asfloat(0x7f800000u);
+    for(uint k=0;k<3;k++) if(h.n[k]!=0) {
+        float signN=h.n[k]<0 ? -1. : 1.;
+        float x=signN*p[k], n=abs(h.n[k]);
+        precise float y=max(upperFloat(x),x+depth/n);
+        // Test the rounded coordinate as the next sweep will read
+        // it. Comparing two rounded distances can hide a crossing.
+        float3 q=p;
+        q[k]=signN*y;
+        if(dot(h.n,sheetGap(q,a,v,time,float3(0),0))<=0) y=upperFloat(y);
+        if(y-x<best) {
+            best=y-x;
+            stored=p;
+            stored[k]=signN*y;
+        }
+    }
+    p=stored;
 }
 // Prefer the supporting face over a simultaneous rim. Resolve exact
 // ties by geometry, motion and material, independent of BVH traversal.
@@ -160,9 +257,6 @@ float vertexDrift(float3 offset,float3 relative,float3 linear,float3 quad,float 
 // Outward rounding for a separating plane. TwoSum and the fused
 // product residual tell us when round-to-nearest fell short. Widen
 // by one ULP only then, so exactly representable tangencies survive.
-float upperFloat(float x) {
-    return asfloat(x==0 ? 1u : asuint(x)+(x<0 ? 0xffffffffu : 1u));
-}
 float sumUp(float a,float b) {
     precise float s=a+b;
     precise float t=s-a;
@@ -177,6 +271,11 @@ float dotUp(float3 a,float3 b) {
     return sumUp(sumUp(productUp(a.x,b.x),productUp(a.y,b.y)),productUp(a.z,b.z));
 }
 
+float3 offsetUp(float3 speed,float time,float3 x) {
+    return float3(sumUp(productUp(speed.x,time),-x.x),sumUp(productUp(speed.y,time),-x.y),
+                  sumUp(productUp(speed.z,time),-x.z));
+}
+
 // Pick a fixed axis normal to the swept rim at the candidate time.
 // Bound the interval on which it separates ALL three moving vertices.
 // Its construction need not be exact. The verification rounds outward,
@@ -184,23 +283,25 @@ float dotUp(float3 a,float3 b) {
 // vertex approach <= initial + s*(speed + max(0,-n.acc)*dt/2).
 // A distant vertex may enter the slab later. Advance to that interval
 // and recompute the support instead of treating it as a hit now.
-float rimHorizon(float3 p,Motion m,float start,float dt,float radius,uint off,float3 axis,float t) {
+float rimHorizon(SheetSample launch,Motion m,float dt,float radius,uint off,float3 axis,float t) {
     float squared=dotUp(axis,axis);
     if(!(squared>0)) return 0;
     float norm=sqrt(squared);
     if(fma(-norm,norm,squared)>0) norm=upperFloat(norm);
     float load=productUp(max(0.,dotUp(-m.acc,axis)),.5*dt);
     float extent=productUp(radius,norm);
-    float3 orient=sign(axis),b=m.v*orient,x=p*orient;
+    float3 orient=sign(axis),b=m.v*orient;
     float until=dt;
     bool clear=true;
     for(uint j=0;j<9;j+=3) {
         float3 a=faceAt(off+j+9)*orient;
         float3 relative=float3(sumUp(a.x,-b.x),sumUp(a.y,-b.y),sumUp(a.z,-b.z));
         float speed=dotUp(relative,abs(axis));
-        float3 origin=float3(sumUp(productUp(a.x,start),-x.x),sumUp(productUp(a.y,start),-x.y),
-                             sumUp(productUp(a.z,start),-x.z));
-        float initial=sumUp(dotUp(faceAt(off+j),axis),sumUp(dotUp(origin,abs(axis)),extent));
+        // Bound the same starting separation as SheetSample.offset.
+        float3 origin=offsetUp(a,launch.start,launch.p*orient);
+        float3 residual=offsetUp(a,launch.clockTail,launch.low*orient);
+        float shift=sumUp(dotUp(origin,abs(axis)),dotUp(residual,abs(axis)));
+        float initial=sumUp(dotUp(faceAt(off+j),axis),sumUp(shift,extent));
         float inward=sumUp(speed,load);
         float bound=sumUp(initial,productUp(dt,max(0.,inward)));
         // Equality at the end of an inward flight is a real impact.
@@ -220,15 +321,17 @@ float rimHorizon(float3 p,Motion m,float start,float dt,float radius,uint off,fl
 // triangle. Re-evaluate all three vertex speeds after every safe step.
 // previous: the face that it comes from, -1: none, `glance`: none, and what it can't resolve is no fault, since nobody goes there yet.
 static const int glance=-2;
-Hit traceSheet(float3 p,Motion m,float start,float dt,float finish,float radius,int previous,float3 side) {
+Hit traceSheet(float3 p,Motion m,float start,float dt,float finish,float radius,int previous,float3 side,
+               float3 low=float3(0),float clockTail=0) {
     Hit h={dt,0,float3(0),float3(0),-1,float3(0),false,0};
     if(dt<=0) return h;
     // A failed bound beyond the first impact belongs to a trajectory
     // we will discard. Retain the earliest unresolved time until the
     // complete reduction so traversal order cannot decide a refusal.
     float unresolved=dt+1;
-    float3 end=p+m.travel(dt);
-    float inflate=radius+length(m.acc)*dt*dt/8+1e-5;
+    float3 end=p,endLow=low;
+    m.advance(end,endLow,dt);
+    float inflate=radius+length(m.acc)*dt*dt/8+sweepPadding;
     for(uint node=0;node<cfg[28];) {
         uint a0=9*node;
         float3 lo=asfloat(uint3(nodes[a0],nodes[a0+1],nodes[a0+2]));
@@ -253,24 +356,19 @@ Hit traceSheet(float3 p,Motion m,float start,float dt,float finish,float radius,
                 // Subtract velocities before integrating. Common motion
                 // must not inflate the plane's uncertainty or erase a gap.
                 float3 relative=(m.v-va)*t;
-                SheetSample atTime={p,m.v,bend,start,t};
+                SheetSample atTime={p,m.v,bend,start,t,clockTail,low};
                 if(endpoint) {
                     atTime.p=end; atTime.start=time;
                     atTime.t=0; atTime.bend=0;
+                    atTime.clockTail=0; atTime.low=0;
                 }
                 float3 a=atTime.offset(pa,va),b=atTime.offset(pb,vb),c=atTime.offset(pc,vc);
                 float3 ab=pa-pb+(va-vb)*time,ac=pa-pc+(va-vc)*time;
                 float3 area=sheetArea(ab,ac);
                 float3 axis=unit(area);
-                // Use the vertex with the least cancellation in the plane
-                // projection. A distant corner can hide a resolvable gap.
                 uint anchor=off;
                 float3 origin=a;
-                if(translation) {
-                    float3 scale=abs(axis);
-                    if(dot(scale,abs(b))<dot(scale,abs(origin))) { origin=b; anchor=off+3; }
-                    if(dot(scale,abs(c))<dot(scale,abs(origin))) { origin=c; anchor=off+6; }
-                }
+                if(translation) origin=planeOrigin(axis,a,b,c,anchor);
                 float plane=dot(axis,origin);
                 // A conservative bound beyond the step only admits
                 // a hit if the stored endpoint actually reaches the
@@ -456,7 +554,7 @@ Hit traceSheet(float3 p,Motion m,float start,float dt,float finish,float radius,
                             float3 edge=w.x==0 ? pb-pc+(vb-vc)*time : (w.y==0 ? ac : ab);
                             float3 test=any(w==1) ? sheetArea(rel,sheetArea(delta,rel)) : sheetArea(edge,rel);
                             if(dot(test,delta)<0) test=-test;
-                            float safe=rimHorizon(p,m,start,dt,radius,off,test,t);
+                            float safe=rimHorizon(atTime,m,dt,radius,off,test,t);
                             if(safe>h.t) break;
                             if(safe>t) {
                                 separating=unit(test);
@@ -696,12 +794,14 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
         }
         float3 freeVelocity=v+a*dt;
         if(share>0 && dt>0) a-=freeVelocity*(share/dt);
-        p+=m.travel(h.t);
+        float3 low=0;
+        m.advance(p,low,h.t);
         // Predict the end velocity at launch. Every new impact
         // replaces that prediction with the next arc's endpoint.
         m.acc=a;
         v=freeVelocity*(1-share);
         float3 first=0,second=0,supportVelocity=0;
+        float clockTail=0;
         int previous=-1;
         for(uint bounce=0;h.face>=0;bounce++) {
             // Use the sweep clock except within one time ULP of the
@@ -710,11 +810,17 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
             v=m.velocity(h.t);
             float remaining=dt-h.t;
             float hitTime=remaining<=upperFloat(finish)-finish ? finish-remaining : start+h.t;
-            // The integrated position can round differently from the
-            // relative sweep. Resolve penetration in the coordinates
-            // the next query will actually read, including adjacent faces.
+            // Keep the residual of start+h.t on the same footing as
+            // position. A rounded clock alone moves a fast wall by
+            // more than the gap between it and the particle.
+            precise float consumed=hitTime-start;
+            precise float missed=(start-(hitTime-consumed))+(h.t-consumed);
+            clockTail+=missed;
+            // At the boundary the next query sees only the stored
+            // position and time. Project against those coordinates.
+            if(remaining==0) { low=0; clockTail=0; }
             if(h.interior) {
-                float3 offset=(p-faceAt(h.anchor))-faceAt(h.anchor+9)*hitTime;
+                float3 offset=sheetGap(p,faceAt(h.anchor),faceAt(h.anchor+9),hitTime,low,clockTail);
                 // At a substep boundary the next sweep no longer has
                 // the previous normal. Keep a rebounding point on its
                 // departure side through the rounded plane evaluation.
@@ -731,9 +837,9 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
                 }
                 h.depth=max(0.,clearance-dot(h.n,offset));
                 // A moving plane can lie between floats. If the rounded
-                // projection still penetrates, advance one representable
-                // coordinate along the dominant normal component. Never
-                // add world-position uncertainty to the physical gap.
+                // projection still penetrates, round onto the departure
+                // side at storage. Keep world-position uncertainty out
+                // of the physical gap.
                 float3 correction=h.n*h.depth;
                 if(h.depth>0 && h.t==0 && dot(first,h.n)<0 &&
                    all(supportVelocity==h.wall) && all(h.rate==0)) {
@@ -748,18 +854,11 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
                             correction=shift;
                     }
                 }
-                p+=correction;
-                if(radius==0 && h.depth>0) {
-                    float3 gap=(p-faceAt(h.anchor))-faceAt(h.anchor+9)*hitTime;
-                    if(dot(h.n,gap)<0) {
-                        float3 n=abs(h.n);
-                        uint k=n.x>=n.y && n.x>=n.z ? 0 : (n.y>=n.z ? 1 : 2);
-                        float signN=h.n[k]<0 ? -1. : 1.;
-                        float along=signN*p[k];
-                        p[k]=signN*upperFloat(along);
-                    }
-                }
-            } else p+=h.n*h.depth;
+                addPosition(p,low,correction,float3(0));
+                if(remaining==0) low=0;
+                if(h.depth>0 && remaining==0)
+                    storeOnSide(p,h,hitTime,float3(0));
+            } else addPosition(p,low,h.n*h.depth,float3(0));
             float3 rel=v-h.wall;
             float normal=dot(rel,h.n);
             float sticky=faces[h.face+20];
@@ -816,8 +915,11 @@ void particle_step(uint3 tid:SV_DispatchThreadID) {
             v=m.velocity(dt);
             if(dt<=0) break;
             if(bounce==31) { fail(2); break; }
-            h=traceSheet(p,m,start,dt,finish,radius,h.face,h.n);
-            p+=m.travel(h.t);
+            Hit next=traceSheet(p,m,start,dt,finish,radius,h.face,h.n,low,clockTail);
+            m.advance(p,low,next.t);
+            if(next.face<0 && h.interior && all(h.rate==0) && any(low!=0))
+                storeOnSide(p,h,finish,low);
+            h=next;
         }
     }
     if(!all(isfinite(p)) || !all(isfinite(v))) fail(4);

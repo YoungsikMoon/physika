@@ -26,12 +26,14 @@ def check(run):
         velocities.append(v)
         return name
 
-    def solve(seconds, hz=240, gravity=(0, -9.81, 0)):
+    def solve(seconds, hz=240, gravity=(0, -9.81, 0), spin=0):
         original = intent.Writer.write
 
         def emit(writer, *args):
             writer.manifest["rigid"].update(friction_combine="geometric_mean", restitution_combine="max")
             writer.tables["pieces"]["v"][:] = velocities
+            if spin:
+                writer.tables["pieces"]["w"][0, 2] = spin
             original(writer, *args)
 
         # The host puts colliders after dynamic bodies. Keep the same solve order.
@@ -66,8 +68,154 @@ def check(run):
         body("MESH", np.array(points)[faces], zero, mu, 0)
         return down, np.array([math.sin(angle), math.cos(angle), 0])
 
+    # Starting 10 mm inside the floor with closing velocity still
+    # delivers an impact. Pure support, sliding and separation do not.
+    # The four-step take also resumes from a resting contact.
+    for gravity, speed in ((zero, -0.1), ((0, -10, 0), 0), (zero, 0.1)):
+        body("BOX", (2.5, 0.05, 2.5), (0, -0.05, 0), 0, 0)
+        body("SPHERE", [0.1], (0, 0.09, 0), 0, v=(0.1, speed, 0))
+        solve(4 / 120, hz=120, gravity=gravity)
+        take = codec.Reader(run.output)
+        for k in range(5):
+            kinds = np.frombuffer(take.column(k, "events", "kind"), "<u4")
+            if speed < 0 and k == 1:
+                assert kinds.tolist() == [1], kinds
+                impulse = np.frombuffer(take.column(k, "events", "linear_impulse"), "<f4")
+                assert np.allclose(impulse, [0, -0.1, 0]), impulse
+            else:
+                assert not kinds.size, (k, kinds)
+
+    # A stationary centre can still have an incoming edge.
+    body("BOX", (1, 0.1, 1), (0, -0.1, 0), 0, 0)
+    body("BOX", [0.1]*3, (0, 0.1, 0), 0)
+    solve(1 / 240, gravity=zero, spin=2)
+    take = codec.Reader(run.output)
+    point = np.frombuffer(take.column(1, "events", "P"), "<f4")
+    assert point.shape == (3,) and point[0] < -0.09, point
+
+    # The floor and wall share a mesh. Only the floor took the hit.
+    body("MESH", [(-1, 0, -1), (0, 0, 1), (1, 0, -1),
+                  (-0.1, -1, -1), (-0.1, 1, -1), (-0.1, 0, 1)], zero, 0, 0)
+    body("BOX", [0.1]*3, (0, 0.1, 0), 0, v=(0, -1, 0))
+    solve(1 / 240, gravity=zero)
+    take = codec.Reader(run.output)
+    normal = np.frombuffer(take.column(1, "events", "N"), "<f4")
+    assert np.allclose(normal, [0, -1, 0], atol=0.001), normal
+
+    # A fast approach can cross the speculative shell in one step while
+    # still being far below the linear cast threshold. Check the full
+    # trajectory and the rebound speed at a frictionless impact.
+    plane(4, 2, 4, 4, (-2, 0, -1), 0, 0)
+    for x, restitution in ((-0.5, 0), (0.5, 0.8)):
+        body("SPHERE", [0.16], (x, 0.174, 0), 0, v=(0, -6, 0), bounce=restitution)
+    p, v, _ = solve(3 / 240, gravity=zero)
+    assert p[:, :, 1].min() >= 0.159, p
+    assert np.allclose(v[-1, :, 1], [0, 4.8], atol=0.001), v
+
+    # The corner clears the lip before the supporting planes meet.
+    plane(1, 1, 1, 1, (0, 0, -0.5), 0, 0)
+    body("BOX", [0.1]*3, (-0.099, 0.114, 0), 0, v=(-12, -6, 0))
+    _, v, w = solve(1 / 240, gravity=zero)
+    assert np.allclose(v[-1, 0], [-12, -6, 0]) and np.linalg.norm(w[-1, 0]) < 1e-5, (v, w)
+
+    # Restitution from behind a solid slab must not reach the box.
+    body("MESH", [(-1, 0, -1), (0, 0, 1), (1, 0, -1)], (0, -0.014, 0), 0, 0, bounce=1)
+    body("BOX", [0.1]*3, (0, 0.1, 0), 0, v=(0, -6, 0))
+    body("BOX", (1, 0.1, 1), (0, -0.1, 0), 0, 0)
+    _, v, _ = solve(1 / 240, gravity=zero)
+    assert abs(v[-1, 0, 1]) < 1e-5, v
+
+    # Rotation closes the gap to the slab before any translation cast.
+    # The mesh behind it must neither supply the bounce nor be needed
+    # for support. A freely turning corner would sink 7.6 mm.
+    for bounce in (0, 1):
+        body("MESH", [(-1, 0, -1), (0, 0, 1), (1, 0, -1)], (0, -0.002, 0), 0, 0, bounce=bounce)
+        body("BOX", [0.1]*3, (0, 0.114, 0), 0)
+        body("BOX", (1, 0.001, 1), (0, -0.001, 0), 0, 0)
+        p, v, w = solve(1 / 240, gravity=zero, spin=60)
+        angle = w[-1, 0, 2] / 240
+        assert p[-1, 0, 1] >= 0.1 * (math.sin(angle) + math.cos(angle)), (p, w)
+        assert 0 < v[-1, 0, 1] < 2 and 0 < angle < 0.25, (v, w)
+
+    # The cast crosses a short edge at right angles and misses both endpoints.
+    plane(1, 0.04, 1, 1, (0, 0, -0.02), 0, 0)
+    body("SPHERE", [0.04], (-0.005, 0.054, 0), 0, v=(0, -4.08, 0))
+    p, _, _ = solve(1 / 240, gravity=zero)
+    assert p[-1, 0, 1] >= math.sqrt(0.04**2 - 0.005**2) - 0.0002, p
+
+    # A fast sphere sweeps through a fine grid in one step.
+    plane(0.24, 0.24, 48, 48, (-0.12, 0, -0.12), 0, 0)
+    body("SPHERE", [1.0], (0, 1.4, 0), 0, v=(0, -120, 0))
+    p, _, _ = solve(1 / 240, gravity=zero)
+    assert abs(p[-1, 0, 1] - 1) < 0.0002, p
+
+    # One remote mesh must not admit a million separated box pairs.
+    plane(2, 2, 1, 1, (500, 0, -1), 0, 0)
+    for i in range(1000):
+        body("BOX", [0.1]*3, (0.25*i, 0.114, 0), 0, v=(6, 0, 0))
+        body("BOX", (1000, 0.1, 1), (0, -0.1, 0), 0, 0)
+    solve(1 / 240, gravity=zero)
+
+    # The same approach clears a ledge if horizontal travel is fast enough.
+    plane(1, 2, 1, 2, (0, 0, -1), 0, 0)
+    body("SPHERE", [0.16], (0.001, 0.174, 0), 0, v=(-25, -6, 0))
+    _, v, _ = solve(1 / 240, gravity=zero)
+    assert np.allclose(v[-1, 0], [-25, -6, 0], atol=1e-5), v
+
+    # Five strips share one sphere manifold. Only the centre strip
+    # supports the ball. The four separated points must not displace it.
+    strips = []
+    for j in range(-2, 3):
+        x, y = 0.002 * j, -0.003 if j else 0
+        a, b, c, d = [(x + dx, y, z) for dx, z in (
+            (-0.00065, -0.1), (-0.00065, 0.1), (0.00065, 0.1), (0.00065, -0.1))]
+        strips.extend((a, b, c, a, c, d))
+    body("MESH", np.array(strips), zero, 0, 0)
+    body("SPHERE", [0.16], (0, 0.16, 0), 0)
+    p, _, _ = solve(0.2)
+    assert abs(p[:, 0, 1] - 0.16).max() < 0.0001, p[:, 0, 1]
+
+    # The crest under the middle of the face carries the load. Reducing
+    # to four widely separated corners can lose it even after settling.
+    grid = np.arange(-10, 11) * 0.05
+    points = [(x, -0.04 * (x*x + z*z), z) for x in grid for z in grid]
+    faces = []
+    for i in range(20):
+        for j in range(20):
+            a = i*21 + j
+            faces.extend((a, a+1, a+22, a, a+22, a+21))
+    body("MESH", np.array(points)[faces], zero, 0.5, 0)
+    body("BOX", [0.25]*3, (0, 0.264, 0), 0.5, v=(0, -4.5, 0))
+    p, v, _ = solve(0.5)
+    assert p[:, 0, 1].min() >= 0.248 and abs(p[-1, 0, 1] - 0.25) < 0.001, p[:, 0, 1]
+    assert v[:, 0, 1].max() < 0.01, v[:, 0, 1]
+
     # Native Y-axis primitives laid on their sides, as in the host.
     encode = codec.encode_shape
+    # The query distance must survive dispatch through a compound
+    # and an axis rotation. Both bottom faces start 14 mm clear.
+    plane(2, 2, 1, 1, (-1, 0, -1), 0, 0)
+    parent = body("COMPOUND", [], (-0.4, 0.114, 0), 0, v=(0, -6, 0))
+    for x in (-0.05, 0.05):
+        rows.append(Child(parent, "BOX", 0, f"{x} 0 0 0 0 0 1 1 1 1", "0.05 0.1 0.1"))
+    body("CAPSULE", (0.1, 0.2), (0.4, 0.114, 0), 0, v=(0, -6, 0))
+    with patch.object(codec, "encode_shape", lambda record: encode(dict(record, axis=2))):
+        p, _, _ = solve(1 / 240, gravity=zero)
+    assert np.allclose(p[-1, :, 1], 0.1, atol=0.0002), p
+
+    # The second sheet is too low to carry the sliding capsule even
+    # though its normal is close enough to merge with the first.
+    faces = []
+    for slope, height in ((0, 0), (0.07, -0.02)):
+        a, b, c, d = [(x, height + slope*x, z) for x, z in
+                      ((-0.2, -0.3), (-0.2, 0.3), (0.2, 0.3), (0.2, -0.3))]
+        faces.extend((a, b, c, a, c, d))
+    body("MESH", faces, zero, 0, 0)
+    body("CAPSULE", (0.1, 0.2), (0, 0.2, 0), 0, v=(6, 0, 0))
+    with patch.object(codec, "encode_shape", lambda record: encode(dict(record, axis=1))):
+        _, v, w = solve(1 / 240, gravity=zero)
+    assert np.allclose(v[-1, 0], [6, 0, 0], atol=1e-5) and np.linalg.norm(w[-1, 0]) < 1e-5, (v, w)
+
     q = math.sqrt(0.5)
     for degrees in (2, 10):
         angle = math.radians(degrees)
@@ -94,6 +242,67 @@ def check(run):
     body("SPHERE", [0.01], (0.75, 0.03, 3e-6), 0.5)
     p, v, _ = solve(0.5)
     assert p[:, 0, 1].min() > 0.0095 and abs(p[-1, 0, 1] - 0.01) < 0.0005 and abs(v[-1, 0, 1]) < 0.01
+
+    # A remote sliver must not give the two sides of a floor seam
+    # different coordinates when the mesh is encoded.
+    faces = [(0,0), (4,4), (4,0), (0,0), (0,4), (4,4),
+             (-8004,0), (-8003.998,0), (-8004,4), (7996,0), (8000,0), (7996,4)]
+    body("MESH", [(x,0,z) for x,z in faces], zero, 0, 0)
+    body("SPHERE", [.0002], (2, .002, 2), 0)
+    p, v, _ = solve(.06, hz=1000)
+    assert abs(p[-1, 0, 1]-.0002) < .00002 and abs(v[-1, 0, 1]) < .01, (p[-1], v[-1])
+
+    # A finely tessellated 8 mm mesh used to lose every face to the
+    # absolute area cutoff, including when used as a passive gas source.
+    # A ball over the middle lands, one just outside misses.
+    plane(.008, .008, 16, 16, np.array([-.004, 0, -.004]), 0, 0)
+    for x in (0, .006):
+        body("SPHERE", [.001], (x, .003, 0), 0)
+    p, v, _ = solve(.06, hz=1000)
+    assert abs(p[-1, 0, 1] - .001) < .0001 and abs(v[-1, 0, 1]) < .01, (p[-1], v[-1])
+    assert p[-1, 1, 1] < -.01, p[-1]
+
+    # A distant sliver sets a 4.8 mm X grid step. It collapses on
+    # that grid, as does the entire 1 mm source underneath the ball.
+    # Test both input orders, with and without another surviving face.
+    source = [(0, 0, 0), (0, 0, .001), (.001, 0, 0)]
+    sliver = [(10000, 0, 0), (9999.999, 0, .5), (10000, 0, 1)]
+    for other in ([], [(1, 0, 0), (1, 0, 1), (2, 0, 0)]):
+        for faces in (source+sliver, sliver+source):
+            body("MESH", faces+other, zero, 0, 0)
+            body("SPHERE", [.0001], (.00025, .001, .00025), 0)
+            p, v, _ = solve(.03, hz=1000)
+            assert abs(p[-1, 0, 1]-.0001) < .00002, p[-1]
+
+    # Two sound triangles can each fit their own grid but not a shared
+    # one. Neither input order may discard the triangle below the ball.
+    facet = [(0, 0, 0), (0, 0, 2**-10), (2**-10, 0, 0)]
+    distant = [(x+8192, y, z) for x, y, z in facet]
+    for faces in (facet+distant, distant+facet):
+        body("MESH", faces, zero, 0, 0)
+        body("SPHERE", [.0001], (.00025, .001, .00025), 0)
+        p, v, _ = solve(.03, hz=1000)
+        assert abs(p[-1, 0, 1]-.0001) < .00002, p[-1]
+
+    # Nonzero area, but even the face's own grid rounds it to a line.
+    # It must still make a valid passive shape.
+    body("MESH", [(0, 0, 0), (.25, 0, .25000003), (1, 0, 1)], zero, 0, 0)
+    body("SPHERE", [.001], (.5, .003, 0), 0)
+    p, v, _ = solve(.06, hz=1000)
+    assert p[-1, 0, 1] < -.01, p[-1]
+
+    # With a third, surviving triangle either small end can fit beside
+    # the middle, but the two ends cannot share a grid. Test all orders.
+    from itertools import permutations
+    h = 2**-9
+    left = [(0, 0, 0), (0, 0, h), (h, 0, 0)]
+    right = [(12288-x, y, z) for x, y, z in left]
+    middle = [(6143, 0, 0), (6143, 0, 2), (6145, 0, 0)]
+    for order in permutations((left, right, middle)):
+        body("MESH", sum(order, []), zero, 0, 0)
+        body("SPHERE", [.0001], (.0004, .001, .0004), 0)
+        p, v, _ = solve(.03, hz=1000)
+        assert abs(p[-1, 0, 1]-.0001) < .00002, (order, p[-1])
 
     # A pose change smaller than the pair cache tolerance can traverse
     # the entire contact shell of a submillimetre ball.
@@ -245,6 +454,57 @@ def check(run):
         _, v, _ = solve(1.3)
         acceleration = 2 * np.diff(np.linalg.norm(v[[60, 180, 300], 0], axis=1))
         assert abs(acceleration - 5 / 7 * 9.81 * math.sin(angle)).max() <= 0.015, (nx, width, acceleration)
+
+    # A face inside the initial sphere shell can be absent from the
+    # reduced manifold. At a shallow trough the two normals average
+    # vertically. The uphill face must still stop the sphere.
+    for left, right, x, radius, step, gap, gravity in (
+        (0, 25, -0.01, 0.02, 0.012, 0.0002, zero),
+        (-2, 2, 0, 0.05, 0.02, 0.0002, zero),
+        # Flat support is already loaded. Only the ramp edge is reached.
+        (0, 25, -0.0155, 0.02, 0.0079, -0.004, (0, -9.81, 0)),
+    ):
+        faces = []
+        for start, end, degrees in ((-0.2, 0, left), (0, 0.2, right)):
+            slope = math.tan(math.radians(degrees))
+            a, b, c, d = [(u, u*slope, z) for u, z in
+                          ((start, -0.1), (start, 0.1), (end, 0.1), (end, -0.1))]
+            faces.extend((a, b, c, a, c, d))
+        body("MESH", faces, zero, 0, 0)
+        body("SPHERE", [radius], (x, radius + gap, 0), 0, v=(step * 240, 0, 0))
+        p, v, _ = solve(1 / 240, gravity=gravity)
+        angle = math.radians(right)
+        normal = [-math.sin(angle), math.cos(angle), 0]
+        assert p[-1, 0] @ normal >= radius - 0.00011 and v[-1, 0, 1] > 0, (p, v)
+
+    # The side faces touch opposite ends of the lip. Neither can
+    # support a ball approaching the exposed middle of that edge.
+    a, b, c = (0, 0, -0.103), (0, 0, 0.103), (0, -0.2, 0)
+    body("MESH", [a, c, b, a, (-0.3, 0.3, -0.103), (-0.3, -0.3, -0.103),
+                  b, (-0.3, -0.3, 0.103), (-0.3, 0.3, 0.103)], zero, 0, 0)
+    body("SPHERE", [0.1], (-0.101, 0.01, 0), 0, v=(7.2, 0, 0))
+    p, v, _ = solve(1 / 240, gravity=zero)
+    assert p[-1, 0, 0] < -0.099 and v[-1, 0, 1] > 0, (p, v)
+
+    # Roll round a grooved bend with 2 mm segments and enough speed
+    # to cross several seams per tick. The initial climb up the wall
+    # dissipates energy, but a second impact must not cut the step short.
+    section = np.linspace(-math.pi/2, math.pi/2, 25)
+    vertices = [((0.12 + 0.0165*math.sin(a))*math.sin(t), 0.0165*(1-math.cos(a)),
+                 -(0.12 + 0.0165*math.sin(a))*math.cos(t))
+                for t in np.linspace(-0.1, 2.9, 181) for a in section]
+    triangles = []
+    for i in range(180):
+        for j in range(24):
+            k = 25*i + j
+            triangles.extend((k, k+25, k+26, k, k+26, k+1))
+    body("MESH", np.array(vertices)[triangles], zero, 0.5, 0)
+    body("SPHERE", [0.0125], (0, 0.0127, -0.12), 0.35, 0.0205, v=(1.4, 0, 0), bounce=0.25)
+    p, v, w = solve(42 / 240, spin=-112)
+    energy = np.sum(v[:, 0]**2 + 0.4*0.0125**2*w[:, 0]**2, axis=1)/2 + 9.81*(p[:, 0, 1] - 0.0127)
+    assert energy[-1] > 0.60*energy[0] and energy.max() < 1.01*energy[0], energy
+    error = np.linalg.norm(np.diff(p[:, 0], axis=0) - v[1:, 0]/240, axis=1)
+    assert error.max() < 0.0005, error
 
     # An exposed vertex still supports an overhanging sphere.
     bench = np.array([[-1.5, 0, -0.7], [-1.5, 0, 0.7], [1.5, 0, 0.7], [1.5, 0, -0.7]])

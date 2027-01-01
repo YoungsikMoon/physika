@@ -3,6 +3,7 @@
 #include "blocks.h"
 namespace physika::core::vsim {
 Intent manifest(Value);
+void liquid_boxes(Value, Record &);
 std::vector<LineageSpan> lineage(Value, const Streams &, int64_t);
 struct Scene {
   Layout layout;

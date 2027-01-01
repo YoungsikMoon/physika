@@ -10,8 +10,18 @@ def _export(source, path, writer):
         raise FileExistsError(target)
     with TemporaryDirectory(dir=target.parent) as tmp:
         staged = Path(tmp) / target.name
-        writer(source, staged)
-        _publish(staged, target)
+        companion = writer(source, staged)
+        # Publish a referenced layer first so readers always see a
+        # complete stage, including when another export wins the race.
+        if companion is not None:
+            layer = target.with_name(companion.name)
+            _publish(companion, layer)
+        try:
+            _publish(staged, target)
+        except BaseException:
+            if companion is not None:
+                layer.unlink(missing_ok=True)
+            raise
     return target
 
 

@@ -56,7 +56,7 @@ struct Api {
   }
 // clang-format off
 #define FUNCTIONS(X) \
-  X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2)\
+  X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceProperties2)\
   X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties)\
   X(EnumerateDeviceExtensionProperties) X(GetPhysicalDeviceExternalBufferProperties) X(GetDeviceProcAddr) X(CreateDevice) X(DestroyDevice) X(GetDeviceQueue)\
   X(CreateSemaphore) X(DestroySemaphore) X(GetSemaphoreCounterValue)\
@@ -147,6 +147,18 @@ struct Pipeline {
   VkPipelineLayout layout{};
   VkPipeline handle{};
 };
+struct Instance : Api {
+  Instance() {
+    load();
+    if (!get) fail("Missing Vulkan loader", "gpu.device", "gpu.absent");
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app};
+    auto r = resolve<PFN_vkCreateInstance>("vkCreateInstance")(&ci, nullptr, &instance);
+    if (r == VK_ERROR_INCOMPATIBLE_DRIVER) fail("No Vulkan driver", "gpu.device", "gpu.absent");
+    vk(r);
+  }
+};
 struct Vulkan : Backend, Api {
   bool owned = false;
   bool fdEnabled = false;
@@ -192,7 +204,6 @@ struct Vulkan : Backend, Api {
       for (auto& [name, p] : pipelines) destroy(p);
       if (owned) DestroyDevice(dev, nullptr);
     }
-    if (owned && instance && DestroyInstance) DestroyInstance(instance, nullptr);
   }
   void destroy(Pipeline p) {
     DestroyPipeline(dev, p.handle, nullptr);
@@ -208,14 +219,13 @@ struct Vulkan : Backend, Api {
       get = (PFN_vkGetInstanceProcAddr)h->get_proc_addr;
       instance = (VkInstance)h->instance;
     } else {
-      load();
-      if (!get) fail("Missing Vulkan loader", "gpu.device", "gpu.absent");
-      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-      app.apiVersion = VK_API_VERSION_1_2;
-      VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app};
-      auto r = resolve<PFN_vkCreateInstance>("vkCreateInstance")(&ci, nullptr, &instance);
-      if (r == VK_ERROR_INCOMPATIBLE_DRIVER) fail("No Vulkan driver", "gpu.device", "gpu.absent");
-      vk(r);
+      // Keep the ICD loaded across independent bakes. Repeated unloads and
+      // reloads can exhaust the NVIDIA driver's static TLS on Linux.
+      // Intentionally process-lived. No driver or loader calls from a
+      // static destructor under the DLL loader lock or after ICD shutdown.
+      static const Instance* const driver = new Instance;
+      get = driver->get;
+      instance = driver->instance;
     }
     bind();
     uint32_t n = 0;

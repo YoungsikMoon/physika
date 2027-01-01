@@ -33,8 +33,15 @@ use the slider to set a minimum stiffness. If reducing Stiffness has no effect, 
 does. At 1 the add-on uses a linear drag coefficient of 0.00015 N·s/m²
 per unit strand length in a dense groom. Widely spaced fibres fall faster.
 The coefficient decreases towards 0.000073 N·s/m² for an isolated strand.
-Physika estimates spacing from the roots and the number of children each
-guide represents. Doubling the slider doubles the coefficient.
+At the start of the bake Physika estimates the spacing of the drawn
+hairs around each guide, including its children. Long hair that fans
+out from a small patch of skin meets less resistance than a lock that
+stays close together. Physika estimates spacing from guide positions
+and the number of children. With just one guide it measures the
+children directly, including shortened strands. It uses the render
+amount even when you hide children with **Viewport Amount** on a
+Curves modifier or **Display** on a particle system. The estimate
+stays fixed as the hair moves. Doubling the slider doubles the coefficient.
 [Kida's measurements of individual
 fibres](https://www.jstage.jst.go.jp/article/transjtmsj1965b/22/9/22_9_T207/_article/-char/en)
 show that air also resists motion along a fibre, with stronger drag across
@@ -57,7 +64,17 @@ it. The slider approximates both directions with the same coefficient.
 ## Curves
 
 **Object Data Properties → Hair Dynamics (Preview) → Bake with Physika**. The panel has the same settings. The frames sit in a node group *Physika Hair* in
-front of the children. The bin next to the button deletes them.
+front of the children. The bin next to the button removes the bake from the object. For a linked groom, do this in the source file.
+
+With **Disk Cache**, each bake goes into its own folder under `blendcache_<file>` next to the saved file.
+Delete Bake and baking again leave earlier folders in place for Undo and other objects that use the frames.
+Saving mid-bake also creates a separate copy. Each copy uses disk space until you remove its
+`physika-hair-…` folder. Do this only once no file or undo step needs it. If the drive fills up,
+Physika keeps the frames packed. Save the blend file on a drive with enough space.
+
+**Save As** does not copy Geometry Nodes disk caches. Blender 4.5 can lose the link in a different
+folder. Blender 5.2 can still point to the original folder. When moving a project, bring its cache
+folder too and check the path on the **Physika Hair** bake node.
 
 Curves grown straight out of the skin or made with Quick Fur keep their shape until you lower Hold Groom.
 
@@ -65,7 +82,7 @@ Curves grown straight out of the skin or made with Quick Fur keep their shape un
 
 Physika checks each simulated hair (a guide) from root to tip. When a section crosses a surface, Physika tries to turn it aside without stretching it.
 This helps around thin ears and under hoods and scarves. For a garment with a single layer, start the hair on the side where it belongs.
-You can leave the face normals pointing either way. Bake moving cloth first.
+You can leave the face normals pointing either way. A guide skimming a fold can rest on its crest even when the two faces meet between contact samples. Bake moving cloth first.
 
 If the bake says **Hair caught**, check the frame it names. That's where the most guides got caught, even if some came free before
 the end of the frame. Check the first frame for hair combed into skin. If two surfaces pinch the hair, give them more room and bake again.
@@ -95,9 +112,14 @@ If frames were slightly inexact, the message after the bake says how many.
 
 If the groom has Blender's **Hair Dynamics** modifier, that modifier rests while a bake of ours is there and works again once you delete the bake. Its settings are not read: set the hair in the panel. Modifiers that grow children, clump, trim or style go on working on the moving hair.
 
-**Quick Fur in Blender 5.2.** Select the fur object. In **Modifiers**, click the **×** on **Hair Dynamics**.
-Keep **Interpolate Hair Curves**, then click **Bake with Physika** in **Object Data Properties → Hair Dynamics (Preview)**.
-The children stay visible and follow the baked guides. In Blender 4.5, bake Quick Fur as it comes.
+**Quick Fur in Blender 4.5 and 5.2.** Leave **Apply Hair Guides** on when you make the fur. Select the fur object and bake with the modifiers as they are.
+Physika places the bake before **Interpolate Hair Curves** so the children follow the moving guides, even when you hide interpolation in the viewport.
+Pinned modifiers and modifiers enabled only in the viewport or only for rendering run after the bake.
+**Sort Elements** on curves also runs after the bake so each guide keeps its motion when the sort order changes.
+Physika checks render-only styling at the first frame. If the difference starts later, put that modifier after **Physika Hair**.
+On a deforming skin, put **Deform Curves on Surface** before these modifiers and before interpolation. Leave it enabled in both the viewport and render so the roots follow the skin once.
+If you move a modifier that changes the number of curves or points ahead of an existing **Physika Hair** bake,
+move it back behind the bake or delete the bake before baking again.
 
 ## From Python
 

@@ -109,11 +109,16 @@ void Backend::retire(Value through) try {
       auto& s = samples[samples.size() - pending + i];
       s.nanoseconds = elapsed(i);
       auto& estimate = estimates[s.kind];
-      double rate = double(s.nanoseconds) / s.units;
+      // A single dense slice could have taken the whole joined interval.
+      // Keep total units for profiling but charge that time to one slice.
+      auto units = slice_units[signal % in_flight][i];
+      double rate = double(s.nanoseconds) / (units ? units : s.units);
       // Empty spatial ranges can outnumber occupied ones by hundreds.
       // Age a peak by GPU time spent on this kind, not by sample count,
       // so a cheap tail cannot erase it before the next dense region.
-      double weight = std::min(.125, s.nanoseconds / budget_ns);
+      // Overlap can hide standalone cost. A joined sample can reveal
+      // a higher cost, but only a separate sample can lower the peak.
+      double weight = units ? 0 : std::min(.125, s.nanoseconds / budget_ns);
       estimate = std::max(rate, estimate + weight * (rate - estimate));
     }
     pending -= count;
@@ -141,6 +146,40 @@ double Backend::predicted_ns(const Chunk& chunk) const {
   auto it = estimates.find(chunk.kind);
   return it == estimates.end() ? -1 : it->second * chunk.units;
 }
+// Time adjacent independent dispatches together only after the live
+// submission budget has chosen its cut. A timestamp between each pair
+// serializes the dispatches on Vulkan. Never cross a barrier or copy.
+static Chunks group_slices(const Chunk* batch, size_t count, std::array<uint32_t, batch_limit>& slice_units,
+                           std::map<std::string, unsigned>& slice_counts) {
+  slice_units.fill(0);
+  auto slice = [](const Chunk& c) {
+    return std::holds_alternative<Dispatch>(c.commands.front()) &&
+           (c.commands.size() == 1 ||
+            (c.commands.size() == 2 && std::holds_alternative<Barrier>(c.commands.back())));
+  };
+  Chunks grouped;
+  bool previousSolo = false;
+  for (size_t i = 1; i < count; ++i) {
+    const auto& a = batch[i - 1];
+    const auto& b = batch[i];
+    bool adjacent = a.independent && b.independent && a.commands.size() == 1 &&
+                    a.kind == b.kind && a.units == b.units && slice(a) && slice(b) &&
+                    b.units <= UINT32_MAX - (grouped.empty() ? a.units : grouped.back().units);
+    // Only a solo sample can lower the estimate. Rotate it through
+    // joinable slices so a short, already separate tail cannot take it.
+    bool solo = adjacent && ++slice_counts[b.kind] % 61 == 0;
+    if (adjacent && !previousSolo && !solo) {
+      if (grouped.empty()) grouped.assign(batch, batch + i);
+      slice_units[grouped.size() - 1] = b.units;
+      auto& joint = grouped.back();
+      joint.units += b.units;
+      joint.commands.insert(joint.commands.end(), b.commands.begin(), b.commands.end());
+    } else if (!grouped.empty()) grouped.push_back(b);
+    previousSolo = solo;
+  }
+  return grouped;
+}
+
 Receipt Backend::run(const Chunks& chunks, Value ready, Value host,
                      const std::function<bool(Progress)>& progress) {
   if (ready > last || (host && !host_event) || chunks.size() > UINT64_MAX - last)
@@ -171,9 +210,15 @@ Receipt Backend::run(const Chunks& chunks, Value ready, Value host,
     size_t count = r.submitted - start;
     auto old = samples.size();
     try {
-      for (size_t i = start; i < r.submitted; i++)
-        samples.push_back({chunks[i].kind, chunks[i].units, 0});
-      submit(&chunks[start], count, std::max(ready, last), start ? 0 : host, last + 1);
+      auto batch = &chunks[start];
+      auto grouped = group_slices(batch, count, slice_units[(last + 1) % in_flight], slice_counts);
+      if (!grouped.empty()) {
+        batch = grouped.data();
+        count = grouped.size();
+      }
+      for (size_t i = 0; i < count; i++)
+        samples.push_back({batch[i].kind, batch[i].units, 0});
+      submit(batch, count, std::max(ready, last), start ? 0 : host, last + 1);
     } catch (...) {
       samples.resize(old);
       retire(last);

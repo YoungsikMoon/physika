@@ -45,6 +45,30 @@ struct Arrays {
   Floats root[2], turn[2], body[2], face;
 };
 
+// Own one destination plane per task. Walk the three source planes in
+// soft() order, unpacking each occupied cell once for all nine neighbours.
+// eight() leaves the outside layer empty in every direction.
+inline void settlePlane(const World &w, int k) {
+  int area = w.nx * w.ny;
+  float *out = w.cell + CELL * k * area;
+  std::fill_n(out, CELL * area, 0.f);
+  for (int z = std::max(1, k - 1); z <= std::min(k + 1, w.nz - 2); z++)
+    for (int j = 1; j < w.ny - 1; j++) for (int i = 1; i < w.nx - 1; i++) {
+      int c = i + w.nx * j, slot = c + area * z;
+      const int *s = w.sum + SUMS * slot;
+      int used = 0;
+      for (int r = 0; r < SUMS; r++) used |= s[r];
+      if (!used && (!w.graded || !material(w, slot)[1])) continue;
+      float m[MOMENTS] = {};
+      moments(w, slot, m);
+      for (int b = -1; b <= 1; b++) for (int a = -1; a <= 1; a++) {
+        float f = smoothWeight(a, b, z - k);
+        spread(w, slot, m, f, out + CELL * (c + a + w.nx * b));
+      }
+    }
+  for (int c = 0; c < area; c++) settle(w, c + k * area, out + CELL * c);
+}
+
 struct Bins {
   std::vector<int> binFirst, binTri;
   std::vector<F3> built; // body positions when the lists were made
@@ -459,7 +483,15 @@ private:
     int c = hi.x - lo.x >= std::max(hi.y - lo.y, hi.z - lo.z) ? 0 : hi.y - lo.y >= hi.z - lo.z ? 1 : 2;
     std::vector<int> o(hairs);
     std::iota(o.begin(), o.end(), 0);
-    std::sort(o.begin(), o.end(), [&](int p, int q) { double x = (&r[p].x)[c], y = (&r[q].x)[c]; return x < y || x == y && p < q; });
+    // Break ties by position so subsampling a row doesn't depend on guide order.
+    std::sort(o.begin(), o.end(), [&](int p, int q) {
+      for (int i = 0; i < 3; i++) {
+        int axis = (c + i) % 3;
+        double a = (&r[p].x)[axis], b = (&r[q].x)[axis];
+        if (a != b) return a < b;
+      }
+      return false;
+    });
     int step = std::max(1, hairs / 512), n = 0;
     double sum = 0;
     for (int i = 0; i < hairs; i += step, n++) {

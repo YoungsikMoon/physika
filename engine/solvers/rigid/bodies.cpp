@@ -2,6 +2,8 @@
 #include "state.h"
 #include <Jolt/Geometry/Indexify.h>
 #include <limits>
+#include <map>
+#include <numeric>
 #include "iterations.h"
 #include "inertia.h"
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
@@ -19,8 +21,63 @@
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include "mesh.h"
+#include <Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h>
 
 namespace physika::rigid {
+static void add_mesh(StaticCompoundShapeSettings &shells, TriangleList &triangles) {
+  // Share identical endpoints only. Jolt's default 0.1 mm weld
+  // collapses short edges even on otherwise large triangles.
+  VertexList vertices;
+  IndexedTriangleList faces;
+  Indexify(triangles, vertices, faces, 0);
+  if (faces.empty()) return;
+  // Assess the whole group on one grid before constructing either BVH.
+  // Never let input order decide which side gets the available precision.
+  TriangleCodecIndexed8BitPackSOA4Flags::ValidationContext grid(faces, vertices);
+  if (std::none_of(faces.begin(), faces.end(), [&](const auto &f) { return grid.IsDegenerate(f); })) {
+    // Jolt culls back faces. Separate BVHs keep two neighbours per edge.
+    shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(vertices, faces));
+    for (auto &face : faces) std::swap(face.mIdx[1], face.mIdx[2]);
+    shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(std::move(vertices), std::move(faces)));
+    return;
+  }
+
+  // Two grids can round a common vertex to different positions.
+  // Partition only between components with no shared vertices.
+  std::vector<uint32> parent(vertices.size());
+  std::iota(parent.begin(), parent.end(), 0);
+  auto root = [&](uint32 i) {
+    while (i != parent[i]) {
+      parent[i] = parent[parent[i]];
+      i = parent[i];
+    }
+    return i;
+  };
+  for (const auto &face : faces) {
+    const auto &i = face.mIdx;
+    auto r = root(i[0]);
+    parent[root(i[1])] = r;
+    parent[root(i[2])] = r;
+  }
+  std::map<uint32, TriangleList> parts;
+  for (const auto &face : faces) {
+    const auto &i = face.mIdx;
+    parts[root(i[0])].emplace_back(Vec3(vertices[i[0]]), Vec3(vertices[i[1]]), Vec3(vertices[i[2]]));
+  }
+  if (parts.size() > 1) {
+    for (auto &part : parts) add_mesh(shells, part.second);
+    return;
+  }
+
+  // A connected component that cannot fit one grid needs the exact
+  // vertices throughout, just as for shells with a margin.
+  for (const auto &face : faces) {
+    const auto &i = face.mIdx;
+    shells.AddShape(Vec3::sZero(), Quat::sIdentity(),
+                    new MarginShape(Vec3(vertices[i[0]]), Vec3(vertices[i[1]]), Vec3(vertices[i[2]]), 0));
+  }
+}
+
 static float damping_for_step(float damping, float dt) {
   // Blender stores the fraction lost in one second. Give Jolt's linear
   // step the same velocity multiplier, even for high damping or large steps.
@@ -123,9 +180,6 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
         r = RotatedTranslatedShapeSettings(Vec3::sZero(), rotation, r.Get()).Create();
       }
     } else if (b.shape->kind == "MESH" && !dynamic) {
-      // Jolt culls back faces in both the solver and LinearCast. Keep
-      // opposite windings in separate BVHs so a shared edge still has
-      // two neighbours (four would force every internal edge active).
       TriangleList triangles;
       StaticCompoundShapeSettings shells;
       auto vertex = [&](size_t j) {
@@ -140,16 +194,7 @@ RefConst<Shape> Solver::State::make_shape(const PieceSetup &b, float margin, boo
           triangles.emplace_back(a, mid, c);
         }
       }
-      if (margin == 0) {
-        // Share identical endpoints only. Jolt's default 0.1 mm weld
-        // collapses short edges even on otherwise large triangles.
-        VertexList vertices;
-        IndexedTriangleList faces;
-        Indexify(triangles, vertices, faces, 0);
-        shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(vertices, faces));
-        for (auto &face : faces) std::swap(face.mIdx[1], face.mIdx[2]);
-        shells.AddShape(Vec3::sZero(), Quat::sIdentity(), new MeshShapeSettings(std::move(vertices), std::move(faces)));
-      }
+      if (margin == 0) add_mesh(shells, triangles);
       r = shells.Create();
     } else if (b.shape->kind == "MESH") {
       MassProperties mass;
@@ -262,6 +307,7 @@ void Solver::State::add_body(uint i, const float *v, const float *w) {
   BodyCreationSettings s(shape, RVec3(b.xf.p[0], b.xf.p[1], b.xf.p[2]), to_quat(b.xf), mt,
                          mt == EMotionType::Static ? Layers::NON_MOVING : Layers::MOVING);
   s.mEnhancedInternalEdgeRemoval = !dynamic && contains_mesh(b);
+  if (mt == EMotionType::Static && s.mEnhancedInternalEdgeRemoval) ovb.mesh_settings = &settings;
   if (mt == EMotionType::Dynamic) {
     s.mLinearVelocity = Vec3(v[0],v[1],v[2]);
     s.mAngularVelocity = Vec3(w[0],w[1],w[2]);
@@ -360,6 +406,12 @@ void Solver::State::reshape(size_t i) {
   AABox updated = bi.GetTransformedShape(id).GetWorldSpaceBounds();
   if (bi.GetMotionType(id) == EMotionType::Static) surfaces.Encapsulate(updated);
   affected.Encapsulate(updated);
+  wake_neighbors(id, affected);
+  refresh(id);
+}
+
+void Solver::State::wake_neighbors(BodyID id, AABox affected) {
+  auto &bi = sys.GetBodyInterfaceNoLock();
   affected.ExpandBy(Vec3::sReplicate(sys.GetPhysicsSettings().mSpeculativeContactDistance));
   AllHitCollisionCollector<CollideShapeBodyCollector> candidates;
   sys.GetBroadPhaseQuery().CollideAABox(affected, candidates, SpecifiedBroadPhaseLayerFilter(BPLayers::MOVING));
@@ -371,7 +423,6 @@ void Solver::State::reshape(size_t i) {
         group.CanCollide(neighbor->GetCollisionGroup()))
       bi.ActivateBody(other);
   }
-  refresh(ids[i]);
 }
 
 void Solver::State::apply_changes(int frame) {
@@ -428,13 +479,18 @@ void Solver::State::apply_changes(int frame) {
         auto *motion = body->GetMotionProperties();
         set_mass(motion, mass, motion->GetAllowedDOFs());
       }
+      if (b.friction != m.friction || b.restitution != m.restitution)
+        wake_neighbors(ids[i], body->GetWorldSpaceBounds());
       b.mass = m.mass;
       b.friction = m.friction;
       b.restitution = m.restitution;
       b.lin_damp = m.linear;
       b.ang_damp = m.angular;
-      body->SetFriction(m.friction);
-      body->SetRestitution(m.restitution);
+      glue->update_contact(i);
+      if (body->GetUserData() == i) {
+        body->SetFriction(m.friction);
+        body->SetRestitution(m.restitution);
+      }
     }
     float dt = settings.step_seconds();
     if (!body->IsStatic() && dt > 0 && (previous_dt != dt || sample != change.materials.end())) {

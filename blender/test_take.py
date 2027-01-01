@@ -5,6 +5,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 
 import bpy
 import numpy as np
@@ -60,7 +61,21 @@ scene.render.fps_base = 1.001
 scene.rigidbody_world.point_cache.frame_end = 4
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "input.vsim"
-    export(scene, path, print)
+    # A file monitor can briefly deny replacement of a newly closed pack.
+    replace = Path.replace
+    attempts = []
+    def publish(source, target):
+        if target.name == "scene.pack":
+            attempts.append(target)
+            if len(attempts) == 1:
+                busy = PermissionError("Sharing violation")
+                busy.winerror = 32
+                raise busy
+        return replace(source, target)
+
+    with patch.object(Path, "replace", publish):
+        export(scene, path, print)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
     reader = physika_vsim.Reader(path)
     assert reader.manifest["clock"]["spans"] == [dict(dt="1001/24000", ticks=3)]
     assert reader.manifest["slots"] == slots

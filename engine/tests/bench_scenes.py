@@ -53,17 +53,46 @@ def rain():
         )
 
 
+def dense():
+    # A 0.5 m face can overlap hundreds of triangles. Keep all 480
+    # solver ticks so this also exercises pose reuse as the boxes settle.
+    settings = "1 .5 0 0 0 1 0 0 0 1 .4 .5"
+    for i in range(111):
+        x, z = 0.65 * (i % 11 - 5), 0.65 * (i // 11 - 5)
+        pose = f"{x} {1 + 0.003*i} {z} 0 0 0 1 1 1 1"
+        scene.append(Piece(str(i), True, 0, "BOX", settings, pose, ".25 .25 .25"))
+
+    def vertex(i, j):
+        x, z = i / 20, j / 20
+        height = 0.1 + 0.04 * math.cos(2*x) * math.sin(2*z)
+        return f"{x} {height} {z}"
+
+    points = {(i, j): vertex(i, j) for i in range(-90, 91) for j in range(-90, 91)}
+    triangles = []
+    for i in range(-90, 90):
+        for j in range(-90, 90):
+            a, b = points[i, j], points[i, j+1]
+            c, d = points[i+1, j+1], points[i+1, j]
+            triangles.extend((a, b, c, a, c, d))
+    scene.append(Piece("floor", False, 0, "MESH", settings, "0 -.1 0 0 0 0 1 1 1 1", " ".join(triangles)))
+
+
 CASES = [
     (pile, 60, 10000),
     (glued, 72, 1000),
     (dominoes, 96, 10000),
     (rain, 144, 2000),
+    (dense, 481, 111),
 ]
 
 
 def generate_input(source, generate, frames):
     global scene
     scene = []
+    if generate is dense:
+        dense()
+        return write(source, World((0, -9.81, 0), 240, 1, 10, 1, 1, frames), *scene,
+                     ("contact", "geometric_mean", "max"))
     body("floor", 0, 0, -0.5, "50 50 .5", kind="PASSIVE")
     generate()
     return write(source, World((0, 0, -9.81), 24, 10, 10, 1, 1, frames), *scene)

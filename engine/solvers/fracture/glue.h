@@ -41,7 +41,7 @@ class Glue final : public JPH::ContactListener {
     JPH::Mat44 inertia;
     JPH::Quat rotation = JPH::Quat::sIdentity();
     Vec impact = Vec::sZero(), release = Vec::sZero(), spin = Vec::sZero();
-    Vec pending = Vec::sZero(), pending_torque = Vec::sZero();
+    Vec pending = Vec::sZero(), pending_torque = Vec::sZero(), pending_release = Vec::sZero();
     float share = 0;
     int depth = -1;
     bool structural = false, merged = false;
@@ -55,6 +55,7 @@ class Glue final : public JPH::ContactListener {
   std::vector<Piece> pieces;
   std::vector<Bond> bonds;
   std::unordered_map<Index, Set> groups;
+  Set requested;
   struct Reaction {
     Index piece;
     Vec force, torque, point, normal;
@@ -101,7 +102,7 @@ class Glue final : public JPH::ContactListener {
     uint64_t pair;
     float fraction;
     dust::XYZ point, normal, impulse, relative;
-    bool initial;
+    bool initial, incoming;
     std::unique_ptr<dust::Event> powder;
   };
   // The map is frozen during Update. Multiple manifolds can mark one
@@ -123,6 +124,8 @@ class Glue final : public JPH::ContactListener {
     JPH::UnorderedMap<uint64_t, Episode, PairHash> active;
     std::vector<Patch> onset;
     std::vector<Exchange> exchanges;
+    Set requested;
+    uint64_t reaction_bytes = 0;
   };
   std::array<Stripe, 128> contacts;
   Stripe& stripe(uint64_t pair) {
@@ -164,6 +167,11 @@ class Glue final : public JPH::ContactListener {
   Glue(JPH::PhysicsSystem&, std::vector<JPH::BodyID>&, const std::vector<PieceSetup>&, const Settings&, bool has_impact);
   using MassFor = std::function<JPH::MassProperties(const JPH::Shape*, float)>;
   size_t assemble(std::vector<LinkSetup>&, const MassFor&);
+  void update_contact(Index i) {
+    if (i >= pieces.size() || pieces[i].edges.empty()) return;
+    pieces[i].rest.mFriction = records[i].friction;
+    pieces[i].rest.mRestitution = records[i].restitution;
+  }
   void update_damping(Index i, float linear, float angular) {
     if (i >= pieces.size() || pieces[i].edges.empty()) return;
     pieces[i].rest.mLinearDamping = linear;
@@ -188,7 +196,10 @@ class Glue final : public JPH::ContactListener {
   JPH::Vec3 pose(Index, const JPH::Body&, JPH::RVec3&, JPH::Quat&) const;
   void gravity_changed() {
     for (auto& group : groups)
-      if (pieces[group.first].pinned) pieces[group.first].check_weight = true;
+      if (pieces[group.first].pinned) {
+        pieces[group.first].check_weight = true;
+        requested.push_back(group.first);
+      }
   }
   std::vector<dust::Event> events;
   void enable_dust(const std::vector<LinkSetup>&);
@@ -199,8 +210,9 @@ class Glue final : public JPH::ContactListener {
   uint64_t contact_bytes() const {
     uint64_t bytes = reports.capacity() * sizeof(dust::Event) + incoming.capacity() * sizeof(std::optional<Motion>);
     bytes += reactions.capacity() * sizeof(std::vector<Reaction>);
-    for (const auto& rows : reactions) bytes += rows.capacity() * sizeof(Reaction);
+    bytes += (requested.capacity() + captured.capacity()) * sizeof(Index);
     for (const auto &s : contacts) {
+      bytes += s.reaction_bytes + s.requested.capacity() * sizeof(Index);
       bytes += s.exchanges.capacity() * sizeof(Exchange);
       bytes += s.onset.capacity() * sizeof(Patch);
       // Include the two iterators per bucket and list sentinel used by
@@ -215,9 +227,11 @@ class Glue final : public JPH::ContactListener {
     ++substep;
     if (pinned_groups) incoming.resize(records.size());
     dt = seconds;
-    for (auto& [root, part] : groups)
-      pieces[root].rotation = pieces[root].pinned ? JPH::Quat::sIdentity()
-          : sys.GetBodyInterfaceNoLock().GetRotation(ids[root]);
+    // Cache the orientation once at creation or resume, then refresh only
+    // the bodies that could have moved since the previous step.
+    for (auto root : requested)
+      if (groups.count(root) && !pieces[root].pinned)
+        pieces[root].rotation = sys.GetBodyInterfaceNoLock().GetRotation(ids[root]);
     first_event = events.size();
     step_start = float(index) / count;
     step_end = float(index + 1) / count;
@@ -229,6 +243,11 @@ class Glue final : public JPH::ContactListener {
     Vec at(Vec arm) const { return v + w.Cross(arm); }
   };
   std::vector<Before> before;
+  Set captured;
+  void capture(Index i, const JPH::Body& body) {
+    before[i] = {body.GetLinearVelocity(), body.GetAngularVelocity()};
+    if (grouped(i) && !pieces[i].pinned) pieces[i].rotation = body.GetRotation();
+  }
   // Only allocated by mixed worlds. Each integration job writes its own row.
   std::vector<uint8_t> largeTurns;
   struct Strike { Index body, other; Vec point, normal; float impulse, energy, width; };
@@ -258,7 +277,8 @@ class Glue final : public JPH::ContactListener {
              float gap, Index& i, Index& j, bool& reactions);
   float dissipated_share(Index, Index, float closing, std::optional<float> recovered) const;
   void onset(const JPH::Body&, Index, const JPH::Body&, Index, Vec, Vec, Vec, Vec, float fraction, bool seeded,
-             JPH::SubShapeID, JPH::SubShapeID, const Vec* corners, uint32_t count, std::optional<float> recovered = {});
+             JPH::SubShapeID, JPH::SubShapeID, const Vec* corners, uint32_t count, std::optional<float> recovered = {},
+             const float* loads = nullptr);
   bool patch(const JPH::Body&, JPH::SubShapeID, const JPH::Body&, JPH::SubShapeID,
              Vec, Vec, Vec, Vec, float fraction, std::optional<float> recovered = {});
   void reaction(const JPH::Body&, JPH::SubShapeID, JPH::SubShapeID, Vec, Vec, Vec, const JPH::Body* other = nullptr,

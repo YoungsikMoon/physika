@@ -106,6 +106,27 @@ int main() {
     g.rows[1].count_1 = 1;
     g.links[0] = corrupt ? 0 : none;
   });
+  // A single incoming edge is kept as is. Two edges to
+  // the same parent still sum in place, in first-encounter order.
+  for (bool duplicate : {false, true}) {
+    Graph g;
+    levels(g, 2, 2);
+    g.info[0] = 2;
+    g.info[3] = 2;
+    g.info[4] = 2;
+    g.info[6] = 1;
+    g.info[8] = 1;
+    g.heads[2] = 0;
+    g.heads[3] = 1;
+    g.rows[0] = {0, 2, 6.f, 2, none, 0};
+    g.rows[1].parent_0 = 3;
+    g.edges[0] = {1, 2.f};
+    g.edges[1] = {duplicate ? 1u : none, 4.f};
+    if (g.run(11, 1) || g.run(13, 1) ||
+        g.rows[2].end_0 != (duplicate ? 3u : 4u) || g.edges[2].to_0 != 3 ||
+        g.edges[2].weight_0 != (duplicate ? 3.f : 1.f) || g.rows[2].diagonal_0 != 3.f)
+      ++failed;
+  }
   // Room flood: a fine-level count smaller than the connected room.
   failed |= walk("growRoom", 17, 0, 16, [](Graph &g, bool corrupt) {
     levels(g, corrupt ? 1 : 2, 0);

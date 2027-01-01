@@ -197,7 +197,7 @@ void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
       bindings[9] = temp(n);
       bindings[10] = temp(n);
       bindings[11] = temp((n + 1023) / 1024);
-      bindings[12] = temp(6);
+      bindings[12] = temp(7);
       bindings[23] = temp(n);
       bindings[24] = temp(n);
       bindings[25] = temp(3 + 2 * blocks);
@@ -373,21 +373,28 @@ void Solver::solve(Step &step, const core::DeviceGrid &grid, float dt,
   }
   if (rooms)
     launch({9, 0, n, n});
-  launch({16, 0, n, 1});
+  // Let the initial batch and its first doubling keep the original
+  // Krylov sequence. Longer solves can lose the residual to roundoff.
+  constexpr Index restart = 2 * cycles;
+  launch({16, 0, n, restart});
   launch({17, 2, 1, blocks});
   auto end = step.chunks.size();
   auto limit = unchanged ? c.data->iterations : budget;
-  for (Index k = 1; k < limit; ++k)
+  for (Index k = 1; k < limit; ++k) {
+    // Replacing r with rhs - A*x can reintroduce a roundoff-sized mean
+    // in a sealed component. Project it before the next V-cycle.
+    if (rooms && k % restart == 0) {
+      newChunk = true;
+      launch({19, 0, n, n});
+    }
     for (auto i = first; i < end; ++i)
       step.chunks.push_back(step.chunks[i]);
+  }
 
-  if (rooms && grid.fields.count("incident_source"))
-    launch({19, 0, n, n});
   c.faces(1, fine, bindings, scale);
   if (reuse)
     c.repeated.assign(step.chunks.begin() + start, step.chunks.end());
 }
-gpu::Page Solver::compatible_rhs() const { return cache->bindings[24]; }
 const gpu::Pages &Solver::pages() const { return cache->bindings; }
 void Solver::measure(gpu::Page prior_status) {
   if (!cache)

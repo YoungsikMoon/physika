@@ -120,8 +120,9 @@ def animation_owners():
 
 def strangers(handlers):
     """Handlers that can change the scene. Our own that watch the timeline for cloth do nothing without a live one."""
-    from . import cloth_panel, scene_updated
-    ours = {scene_updated, cloth_panel._edited, cloth_panel._comes}
+    from . import cloth_panel, liquid_playback, native_rebake, scene_updated
+    ours = {native_rebake, scene_updated, liquid_playback.show_water, liquid_playback.edited,
+            cloth_panel._edited, cloth_panel._comes}
     if not any(o.physika_cloth.live for o in bpy.data.objects):
         ours.add(cloth_panel._moved)
     return [fn for fn in handlers if fn not in ours]
@@ -154,7 +155,8 @@ def validate(sc, bodies, constraints, warnings, targets, rows):
     errors = Counter()
     w = sc.rigidbody_world
     cache = w.point_cache
-    if not w.enabled or cache.is_baked or cache.is_baking or cache.use_external or cache.use_disk_cache:
+    from . import _world_playback
+    if not w.enabled or (cache.is_baked and not _world_playback(sc)) or cache.is_baking or cache.use_external or cache.use_disk_cache:
         errors["disabled, baked or externally cached rigid body world"] += 1
     if (not isfinite(w.time_scale) or w.time_scale < 0 or cache.frame_end < cache.frame_start
             or not isfinite(sc.render.fps_base) or sc.render.fps_base <= 0):
@@ -343,11 +345,58 @@ def round_scale(shape, half, scale):
     if not radius:
         raise ValueError(f"{shape} has no radial extent")
     factors = [extent * abs(s) / radius for extent, s in zip(radial, scale)]
-    reference = factors[radial.index(radius)]
+    reference = factors[radial.index(radius)] or max(factors)
     result = [value or reference for value in factors]
     if shape != 'SPHERE':
         result.append(abs(scale[2]))
     return result
+
+
+class ScaleTrack:
+    """Sample rigid resize rows relative to the initial collision geometry."""
+
+    def __init__(self, item):
+        self.shape = item.rigid_body.collision_shape
+        self.start = self.previous = item.matrix_world.to_scale()
+        if self.shape in {'BOX', 'SPHERE', 'CYLINDER', 'CAPSULE'}:
+            self.half = half_extents(item)
+            if self.shape == 'BOX' and self.half.count(0) == 1:
+                # A flat mesh may grow thickness. Use one local unit
+                # for that hull axis and start it at zero scale.
+                self.start = self.previous = tuple(s if h else 0 for s, h in zip(self.start, self.half))
+                self.half = tuple(h or 1 for h in self.half)
+        self.collapsed = False
+
+    def box_hull(self):
+        # Keep all eight corners so a collapsed axis can expand again.
+        from itertools import product
+        half = [h * (abs(s) or 1) for h, s in zip(self.half, self.start)]
+        corners = product(*[(-h, h) for h in half])
+        return 'CONVEX_HULL', dict(data=tuple(v for corner in corners for v in corner))
+
+    def sample(self, obj, frame, item):
+        current = item.matrix_world.to_scale()
+        # Blender sizes primitives from the evaluated bounds. Express that
+        # size in the original shape's units, including changes to the mesh.
+        if hasattr(self, "half"):
+            current = tuple(s*h/h0 if h0 else s for s, h, h0 in
+                            zip(current, half_extents(item), self.half))
+        # Blender compare_size_v3v3(old_scale, new_scale, 0.001).
+        if all(abs(abs(x / y) - 1) <= .001 if y else not x for x, y in zip(self.previous, current)):
+            return
+        if self.shape == 'COMPOUND':
+            raise ValueError(f"{obj.name}: compound child offsets cannot be rescaled at frame {frame}")
+        if self.shape == 'BOX':
+            self.collapsed |= 0 in self.start or 0 in current
+            size = [abs(x / (y or 1)) for x, y in zip(current, self.start)]
+        elif self.shape in {'SPHERE', 'CYLINDER', 'CAPSULE'}:
+            size = round_scale(self.shape, self.half, current)
+            if 0 in size:
+                raise ValueError(f"{obj.name}: zero body scale on {self.shape} at frame {frame}")
+        else:
+            size = list(map(abs, current))
+        self.previous = current
+        return size
 
 
 def geometry(o, shape, xf, evaluated, name, bounds, body_type=None):
@@ -420,6 +469,35 @@ def primitive(o, shape, xf, evaluated, name, me):
     if shape == 'SPHERE':
         return shape, dict(data=(max(x, y, z),))
     return shape, dict(data=(max(x, y), z))
+
+
+def compound_leaves(make_shape, graph, o, evaluated, children, sources, bounds):
+    rb = o.rigid_body
+    leaves = []
+    # Bake inherited scale into leaves. Offsets are measured from
+    # the parent's rigid frame, not its scaled object matrix.
+    loc, rot, _ = evaluated.matrix_world.decompose()
+    inverse = rot.to_matrix().to_4x4()
+    inverse.translation = loc
+    inverse.invert()
+    pending = list(children.get(o, ()))
+    while pending:
+        leaf = pending.pop()
+        if leaf in children:
+            pending.extend(children[leaf])
+            continue
+        cr = leaf.rigid_body
+        kind = cr.collision_shape
+        if kind == 'CONE':
+            kind = 'CONVEX_HULL'
+        local = mat_rows(inverse @ leaf.evaluated_get(graph).matrix_world)
+        source = sources.get(leaf, leaf)
+        kind, payload = geometry(source, kind, local, source.evaluated_get(graph),
+                                 leaf.name, bounds, rb.type)
+        margin = cr.collision_margin if cr.use_margin else 0
+        leaves.append(dict(shape=make_shape(kind, payload), P=local[:3],
+                           orient=local[3:7], scale=local[7:], margin=margin))
+    return leaves
 
 
 def environment(scene):
@@ -707,7 +785,9 @@ def export(sc, path, warn, rows=()):
         raise ValueError("Add a rigid body world with active bodies first. For an existing Fluid domain, "
                          "make it active and run bpy.ops.physika.bake_gas() for gas or liquid. "
                          "For a Cloth modifier use bpy.ops.physika.bake_cloth().")
+    from . import cache as playback
     members, locks, roots, compound = world_members(w.collection)
+    roots = playback.authored(sc, roots)
     slots = len(roots)
     constraints = sorted((o for o in w.constraints.all_objects if o.rigid_body_constraint),
                          key=lambda o: o.name) if w.constraints else []
@@ -733,24 +813,29 @@ def export(sc, path, warn, rows=()):
                     (full or (o.rigid_body_constraint.enabled and o.rigid_body_constraint.use_breaking))}
         active = {o for o in candidates if full or not o.rigid_body.kinematic}
         validate_targets(sc, ids, rows, emitters(ids, active, possible))
-    f0, f1 = w.point_cache.frame_start, w.point_cache.frame_end
+    f0, f1 = w.point_cache.frame_start, sc.get(playback.ORIGINAL_END, w.point_cache.frame_end)
     count = f1 - f0 + 1
     # Even passive bodies feed the simulation. A parent that receives
     # rigid-body sync closes a cycle, including through ordinary empties.
     synced = set(candidates)
-    nearest = nearest_ancestors((o.parent for o in parented), synced)
+    # Playback helpers break dependency cycles. Sample the original parent
+    # rather than the helper's already simulated motion during a retry.
+    originals = {entry["helper"]: entry["parent"] for entry in sc.get(playback.PARENTS, {}).values()}
+    def parent_of(o):
+        return originals.get(o.parent, o.parent)
+    nearest = nearest_ancestors(map(parent_of, parented), synced)
     anchors = set()
     shared = {o for scene in bpy.data.scenes if scene != sc for o in scene.objects}
     for o in parented:
-        ancestor = nearest.get(o.parent)
+        ancestor = nearest.get(parent_of(o))
         if not ancestor:
             continue
         if o.parent_type != 'OBJECT' or not o.is_editable or o.override_library or o in shared:
             raise ValueError(f"{o.name}: playback needs editable, single-scene object parenting")
-        children_by_parent[o.parent].append(o)
+        children_by_parent[parent_of(o)].append(o)
         # Each higher candidate is itself a body, so its own parent
         # lookup covers the next candidate if this one stays Animated.
-        anchors.update((o.parent, ancestor))
+        anchors.update((parent_of(o), ancestor))
     # Always-Animated bodies consume cache slots but no solver output.
     check_resources(path, count, slots, recorded)
     tracks = {o: Track(count) for o in observed}
@@ -766,10 +851,16 @@ def export(sc, path, warn, rows=()):
     modifier_paths = defaultdict(set)
     sample = None
     try:
-        if plain and not children and at_rest(sc, f0, targets, bodies, constraints):
+        if not w.point_cache.is_baked and plain and not children and at_rest(sc, f0, targets, bodies, constraints):
             graph = bpy.context.evaluated_depsgraph_get()
         else:
             sample = sampling_scene(sc, view_layer, actions, modifier_paths)
+            for child in parented:
+                if child.parent in originals:
+                    proxy = proxies[child] = copied(child)
+                    copies.append(proxy)
+                    playback.reparent(proxy, parent_of(child))
+                    sample.collection.objects.link(proxy)
             sample.frame_set(f0)
             graph = sample.view_layers[view_layer].depsgraph
         for o in constraints:
@@ -835,8 +926,7 @@ def export(sc, path, warn, rows=()):
         writer.world(f0, gravity, speed, stepping)
         joint_changes = []
         previous = {}
-        collapsing_boxes = set()
-        scales = {o: o.evaluated_get(graph).matrix_world.to_scale() for o in rescaled}
+        scales = {o: ScaleTrack(o.evaluated_get(graph)) for o in rescaled}
         moving_tracks = {o: rows for o, rows in tracks.items() if full or varies(o, targets)}
         moving_parents = {o: rows for o, rows in parent_samples.items() if full or varies(o, targets)}
         all_fields = list(enumerate(field_sources))
@@ -923,33 +1013,11 @@ def export(sc, path, warn, rows=()):
                     key = writer.shape("MESH", dict(data=triangles.ravel()))
                     writer.sample(f, "deform", writer.piece(o), np.frombuffer(bytes.fromhex(key), "<u4"))
                     previous['mesh', o] = indices, current, sign
-            for o, start in scales.items():
-                if f == f0:
-                    previous['scale', o] = start
-                    if o.rigid_body.collision_shape in {'SPHERE', 'CAPSULE', 'CYLINDER'}:
-                        previous['half', o] = half_extents(o.evaluated_get(graph))
-                    continue
-                evaluated = proxies.get(o, o).evaluated_get(graph)
-                current = evaluated.matrix_world.to_scale()
-                old = previous['scale', o]
-                # Blender compare_size_v3v3(old_scale, new_scale, 0.001).
-                if all(abs(abs(x / y) - 1) <= .001 if y else not x for x, y in zip(old, current)):
-                    continue
-                shape = o.rigid_body.collision_shape
-                if shape == 'COMPOUND':
-                    raise ValueError(f"{o.name}: compound child offsets cannot be rescaled at frame {f}")
-                if shape in {'SPHERE', 'CYLINDER', 'CAPSULE'}:
-                    if 0 in start or 0 in current:
-                        raise ValueError(f"{o.name}: zero body scale on {shape} at frame {f}")
-                size = list(map(abs, current))
-                if shape == 'BOX':
-                    if 0 in start or 0 in current:
-                        collapsing_boxes.add(o)
-                    size = [abs(x / (y or 1)) for x, y in zip(current, start)]
-                elif ('half', o) in previous:
-                    size = round_scale(shape, previous['half', o], current)
-                writer.sample(f, "resize", writer.piece(o), size)
-                previous['scale', o] = current
+            if f != f0:
+                for o, scale in scales.items():
+                    size = scale.sample(o, f, proxies.get(o, o).evaluated_get(graph))
+                    if size is not None:
+                        writer.sample(f, "resize", writer.piece(o), size)
             for o, track in (tracks if f == f0 else moving_tracks).items():
                 evaluated = proxies.get(o, o).evaluated_get(graph)
                 rb = evaluated.rigid_body
@@ -965,6 +1033,8 @@ def export(sc, path, warn, rows=()):
         if sampling:
             if isolated:
                 bpy.data.scenes.remove(isolated)
+                for obj in sampled:
+                    del proxies[obj]
                 isolated = None
             sample.frame_set(f0)
             if mirrors:
@@ -1004,7 +1074,7 @@ def export(sc, path, warn, rows=()):
         dusty = any(row["kind"] == "smoke" and row.get("amount", 1) for row in rows)
         bounds = {}
         for o in bodies:
-            evaluated = o.evaluated_get(graph)
+            evaluated = proxies.get(o, o).evaluated_get(graph)
             if not evaluated.is_evaluated:
                 raise ValueError(f"{o.name}: missing from the active view layer's dependency graph")
             rb = evaluated.rigid_body
@@ -1018,50 +1088,23 @@ def export(sc, path, warn, rows=()):
                 raise ValueError(f"{o.name}: zero body scale on {shape}")
             if shape in {'SPHERE', 'CAPSULE', 'CYLINDER'} and not np.allclose(xf[7:], xf[7], atol=0):
                 warnings["non-uniform round shapes approximated"].append(o.name)
-            if o in collapsing_boxes:
-                # Keep all eight corners so a collapsed axis can expand again.
-                # Resize rows are relative to the nonzero initial dimensions.
-                from itertools import product
-                half = [h * (abs(s) or 1) for h, s in zip(half_extents(evaluated), xf[7:])]
-                xf[7:] = [1 if s else 0 for s in xf[7:]]
-                corners = product(*[(-h, h) for h in half])
-                shape, data = 'CONVEX_HULL', dict(data=tuple(v for corner in corners for v in corner))
+            collapsed = o in scales and scales[o].collapsed
+            if collapsed:
+                shape, data = scales[o].box_hull()
+                xf[7:] = [1 if s else 0 for s in scales[o].start]
             else:
                 source = sources.get(o, o)
                 mesh_object = source.evaluated_get(graph) if source != o else evaluated
                 shape, data = geometry(source, shape, xf, mesh_object, o.name, bounds)
             mask = collision_mask(rb.collision_collections[:])
             mode = 2 if o in switching else int(o in tracks)
-            leaves = []
-            if shape == 'COMPOUND':
-                # Bake inherited scale into leaves. Offsets are measured from
-                # the parent's rigid frame, not its scaled object matrix.
-                loc, rot, _ = evaluated.matrix_world.decompose()
-                inverse = rot.to_matrix().to_4x4()
-                inverse.translation = loc
-                inverse.invert()
-                pending = list(children.get(o, ()))
-                while pending:
-                    leaf = pending.pop()
-                    if leaf in children:
-                        pending.extend(children[leaf])
-                        continue
-                    cr = leaf.rigid_body
-                    kind = cr.collision_shape
-                    if kind == 'CONE':
-                        kind = 'CONVEX_HULL'
-                    local = mat_rows(inverse @ leaf.evaluated_get(graph).matrix_world)
-                    source = sources.get(leaf, leaf)
-                    kind, payload = geometry(source, kind, local, source.evaluated_get(graph),
-                                             leaf.name, bounds, rb.type)
-                    margin = cr.collision_margin if cr.use_margin else 0
-                    leaves.append(dict(shape=writer.shape(kind, payload), P=local[:3],
-                                       orient=local[3:7], scale=local[7:], margin=margin))
-            ancestor = nearest.get(o.parent) if o in tracks else None
+            leaves = (compound_leaves(writer.shape, graph, o, evaluated, children, sources, bounds)
+                      if shape == 'COMPOUND' else [])
+            ancestor = nearest.get(parent_of(o)) if o in tracks else None
             dynamic_sample = o in active and (not mode or any(m == 0 for _, m in tracks[o].values))
             mesh = None
             if (dusty and shape == 'CONVEX_HULL' and rb.mesh_source == 'BASE' and
-                    o.get("physika_fracture_material") and o not in collapsing_boxes):
+                    o.get("physika_fracture_material") and not collapsed):
                 base = source.data
                 triangles = np.empty(len(base.loop_triangles) * 3, "<u4")
                 base.loop_triangles.foreach_get("vertices", triangles)

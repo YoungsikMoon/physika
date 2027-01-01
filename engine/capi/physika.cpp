@@ -342,19 +342,8 @@ void physika::cli::charge_output(vs_world &w, uint64_t bytes) {
   w.written += bytes;
 }
 
-void physika::cli::copy_prefix(vs_world &w, const std::filesystem::path &source,
-                              const std::filesystem::path &dest, int64_t tick) {
-  namespace fs = std::filesystem;
-  w.catalog = vsim::prefix(source, tick);
-  for (int64_t k = 0; k <= tick; ++k) {
-    auto name = std::to_string(k);
-    if (name.size() < 6) name.insert(0, 6-name.size(), '0');
-    auto pack = fs::path("packs") / (name+".pack");
-    auto index = fs::path("ticks") / (name+".json");
-    charge_output(w, fs::file_size(source / pack));
-    fs::copy_file(source / pack, dest / pack);
-    fs::copy_file(source / index, dest / index);
-  }
+void physika::cli::load_prefix(vs_world &w, const std::filesystem::path &take, int64_t tick) {
+  w.catalog = vsim::prefix(take, tick);
 }
 
 bool physika::cli::host_sampled(const vs_world &w) { return w.engine.host_sampled(); }

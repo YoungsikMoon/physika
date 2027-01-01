@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 import bpy
 from mathutils import Vector
 
-from .dynamics import go_to
+from . import liquid_playback
+from .dynamics import frame_position, go_to
 from .schema import public
 
 
@@ -78,6 +79,10 @@ def preview(frames, output, scene=None):
     with TemporaryDirectory(dir=directory) as tmp, ExitStack() as stack:
         # A scene copy keeps the embedded cache and evaluates off the active
         # depsgraph for framing. Render settings stay on the copy.
+        # Copies share mesh datablocks. Refill the caller's window after
+        # disposing of the copy, including on cancellation or publish errors.
+        if liquid_playback.show_water in bpy.app.handlers.frame_change_post:
+            stack.callback(go_to, scene, *frame_position(scene))
         scene = scene.copy()
         stack.callback(bpy.data.scenes.remove, scene)
         render = scene.render

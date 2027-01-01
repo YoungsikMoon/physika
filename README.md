@@ -18,7 +18,7 @@
 <p align="center"><b>The free, open-source physics engine for AI agents, starting in Blender.</b></p>
 
 <p align="center">
-  <a href="docs/cloth.md">Cloth</a>, <a href="docs/soft-body.md">soft bodies</a>, <a href="docs/hair.md">hair</a>, <a href="docs/particles.md">particles</a>, <a href="blender/README.md#fracture">destruction</a> and rigid bodies.
+  <a href="docs/water.md">Water</a>, <a href="docs/cloth.md">cloth</a>, <a href="docs/soft-body.md">soft bodies</a>, <a href="docs/hair.md">hair</a>, <a href="docs/particles.md">particles</a>, <a href="blender/README.md#fracture">destruction</a> and rigid bodies.
   Keep your Blender setup and press bake, or write the scene in Python.
 </p>
 
@@ -41,11 +41,11 @@
 </p>
 
 <p align="center">
-  <a href="#new-in-04-everything-soft"><img src="docs/images/soft.webp" width="800" alt="A lion turns its head and its mane swings. Then a cannonball tears a ship's sail open."></a>
+  <a href="#cloth-soft-bodies-hair-and-particles"><img src="docs/images/soft.webp" width="800" alt="A lion turns its head and its mane swings. Then a cannonball tears a ship's sail open."></a>
 </p>
 
 <p align="center">
-  New in 0.4: cloth, soft bodies, and a preview of hair and fur.
+  Cloth, soft bodies, hair and fur.
 </p>
 
 <table>
@@ -60,17 +60,27 @@
 | | Best for | Start |
 | --- | --- | --- |
 | **Agent or CLI** | Describe the shot or run a headless bake with [JSON reports](python/README.md) | [Copy the prompt](#paste-this-into-your-agent) or install the skill with `npx skills add voyager-so/physika` |
-| **Blender** | Bake rigid bodies or import [Fluid domains](docs/bake-with-physika.md), [Cloth, Soft Body and hair](docs/drop-in.md) or [particles](docs/particles.md) | [Install the extension](#install) |
+| **Blender** | [Make water](docs/water.md), bake rigid bodies or import [Fluid domains](docs/bake-with-physika.md), [Cloth, Soft Body and hair](docs/drop-in.md) or [particles](docs/particles.md) | [Install the extension](#install) |
 | **Plain Python** | Build a scene, resume a take and export USD, Alembic, [glTF or VAT](docs/game-engines.md) | [Bake a wall](docs/standalone.md) |
 
-## New in 0.4: everything soft
+## Water in 0.6
+
+[Drop water into a tank in five steps](docs/water.md#first-water-in-five-steps).
+Start with **Add Liquid Domain** in Physics Properties. Use a flow to fill
+the tank or feed a stream. Water can float a crate or turn a hinged wheel.
+Bake spray, foam and bubbles with the water, then select the banks and
+choose **Bake Wetness** to leave a drying trail.
+
+<a id="new-in-04-everything-soft"></a>
+
+## Cloth, soft bodies, hair and particles
 
 Select the object, keep its modifiers and bake. Physika reads the settings you already have and
 plays the result back in Blender.
 
 | | What it does | Start |
 | --- | --- | --- |
-| **Cloth** | Blender's own Cloth modifier with real fabrics: cotton, denim, silk, jersey. Pins, wind, sewing, pressure, no layer goes through another | Physics Properties → Cloth → **Bake with Physika** · [Guide](docs/cloth.md) |
+| **Cloth** | Blender's own Cloth modifier with real fabrics: cotton, denim, silk, jersey. Pins, wind, sewing, pressure and contact between layers | Physics Properties → Cloth → **Bake with Physika** · [Guide](docs/cloth.md) |
 | **Soft bodies** | What has an inside is solid all the way through, so jelly squashes and flesh keeps its volume, also with small holes in the mesh. Sheets and wires are springs, as in Blender | Physics Properties → Soft Body → **Bake with Physika** · [Guide](docs/soft-body.md) |
 | **Hair and fur (preview)** | Particle hair and Curves, each in its own panel. How it moves can still change | Hair Dynamics → **Bake with Physika** · [Guide](docs/hair.md) |
 | **Particles** | Sparks, rain, debris and flocks of boids, with moving emitters and force fields | Particle Properties → **Bake particles with Physika** · [Guide](docs/particles.md) |
@@ -157,18 +167,19 @@ Cloth, soft bodies and hair need an NVIDIA GTX 16, RTX 20 or later with driver 5
   [Bake with Physika](docs/bake-with-physika.md) in Fluid settings and review the translation report.
   Without a usable GPU, combined bakes skip gas and continue rigid motion, fracture and debris.
 
-- **Liquids.** [Drop a box into water](docs/standalone.md#bake-liquid) and let pressure push it back.
+- **[Water in plain Python](docs/standalone.md#bake-liquid).** Drop a box into water and let pressure push it back.
   Export changing meshes, spray, foam and bubbles to Alembic or USD.
 - **Real destruction.** [Fracture](blender/README.md#fracture) concrete, stone, wood or glass into
   bonded pieces with detailed cut surfaces. Structures crack under their own weight, on their bearings or on impact.
   Breaks and impacts throw [chips](blender/README.md#chip-playback) and
   [dust](blender/README.md#volume-playback) that settle against the solids.
-- **Renders without the add-on.** Blender stores rigid motion in the .blend. Geometry Nodes
+- **Rendering on another machine.** Blender stores rigid motion in the .blend. Geometry Nodes
   instances read chip motion from mesh caches and dust uses a Volume sequence.
   Baked cloth, soft bodies and hair are in Blender's own caches.
   Send the .blend, `blendcache_*`, debris and dust folders and imported `physika_gas_*`
-  folders together to the render farm. Include `physika_liquid_*` for imported liquids. [Make imported Volume paths relative](docs/bake-with-physika.md)
-  before moving the project.
+  folders together to the render farm. [Make imported Volume paths relative](docs/bake-with-physika.md)
+  before moving the project. **Liquid takes require Physika on each render machine.**
+  [Copy the entire water folder](docs/bake-with-physika.md#moving-a-liquid-bake) with the project.
 - **Control motion.** [Drive a body](docs/standalone.md#apply-forces) with forces and torque
   calculated every substep. Weld pieces into rigid compounds and read [impact events](engine/README.md#impact-events)
   to time sound or animation.
@@ -250,7 +261,11 @@ Each figure is the median scene on the second and later bakes.
 
 These are mostly small scenes. Very small ones and the first bake of a session can take longer than Blender.
 
-[Rigid body and liquid timings](docs/benchmarks.md#liquid-against-mantaflow) come from 0.3.0.
+The [rigid body timings](docs/benchmarks.md#default-scenes) come from 0.3.0.
+The [eight water scenes](docs/benchmarks.md#liquid-against-mantaflow) compare
+Physika on an NVIDIA L4 and six AMD EPYC 7R13 threads with Blender 5.2.1
+on four AMD EPYC 9R14 threads (eight for the glass). Some scenes took
+longer to bake in Physika.
 
 ## Install
 
@@ -275,8 +290,8 @@ another destination or `--in-place` to replace the input. [Command line](python/
 
 **In Blender.** Download your platform's extension ZIP and `dominoes.blend` from the
 latest GitHub release. In Preferences → Add-ons → menu → **Install from Disk**, select the ZIP and
-enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**, then save. For cloth start with
-[the first bake](docs/cloth.md#the-first-bake).
+enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**, then save. For a new scene, start with
+[water](docs/water.md) or [cloth](docs/cloth.md#the-first-bake).
 
 [Build from source](blender/README.md#build-from-source)
 
@@ -288,7 +303,8 @@ enable Physika. Open the scene, choose Scene Properties → Physika → **Bake**
 - Gas uses sparse grids. If a plume exceeds available tiles, increase voxel width.
 - Loads on standalone cloth welds and stitches can spike and break them early when fast motion raises the step count. [Leave a wide margin](docs/constraints.md#cloth-loads) and check the fastest motion.
 - A particle can still slip through a surface on a rare grazing hit, more often hundreds of metres from the origin.
-- Smoke, fire, liquids, hair and fur are previews.
+- [Water](docs/limits.md#water) needs Metal or Vulkan. Keep Physika enabled for playback and rendering.
+- Smoke, fire, hair and fur are previews.
 - Cloth, soft bodies and hair have [limits of their own](docs/limits.md): the graphics card, coarse meshes, a few settings that are refused.
 - Keep external caches beside the .blend and use **Clear** before editing a baked scene.
 

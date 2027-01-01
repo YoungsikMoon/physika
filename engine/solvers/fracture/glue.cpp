@@ -42,8 +42,8 @@ bool physika_initial(ContactListener* listener, const Body& a, const Body& b) {
 }
 void physika_onset(ContactListener* listener, const Body& a, uint32 i, const Body& b, uint32 j,
                    Vec3 ra, Vec3 rb, Vec3 normal, Vec3 impulse, bool initial,
-                   SubShapeID sa, SubShapeID sb, const Vec3* corners, uint32 count) {
-  static_cast<physika::fracture::Glue*>(listener)->onset(a, i, b, j, ra, rb, normal, impulse, -1, initial, sa, sb, corners, count);
+                   SubShapeID sa, SubShapeID sb, const Vec3* corners, uint32 count, const float* loads) {
+  static_cast<physika::fracture::Glue*>(listener)->onset(a, i, b, j, ra, rb, normal, impulse, -1, initial, sa, sb, corners, count, {}, loads);
 }
 void physika_reaction(ContactListener* listener, const Body& body, SubShapeID sub, SubShapeID other_sub, Vec3 r, Vec3 f, Vec3 m,
                       const Body& other, Vec3 point, Vec3 normal, float friction, Vec3 share, float area, Vec3 centroid) {
@@ -350,6 +350,8 @@ void Glue::build(const Set& part, const Body* parent) {
   pieces[root].merged = part.size() > 1;
   if (grouped(root)) {
     groups[root] = part;
+    if (pinned) pieces[root].rotation = Quat::sIdentity();
+    requested.push_back(root);
     auto& order = structures[root].order;
     order = part;
     std::sort(order.begin(), order.end());
@@ -383,6 +385,7 @@ Vec3 Glue::sample(Index i, Vec& center) const {
 void Glue::apply(Index i, Vec force, Vec torque) {
   auto& body = *sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[i]);
   if (groups.count(body.GetUserData())) {
+    requested.push_back(body.GetUserData());
     auto& p = pieces[i];
     auto inverse = p.pinned ? Quat::sIdentity() : body.GetRotation().Conjugated();
     p.impact += dt * (inverse * force);
@@ -491,6 +494,7 @@ void Glue::pressure(Index i, Vec load, Vec moment, double closing, double magnit
   moment = fraction * moment + spin_load;
   if (load == Vec::sZero() && moment == Vec::sZero()) return;
   if (group != groups.end()) {
+    requested.push_back(group->first);
     pieces[i].impact += merged ? q.Conjugated() * load : load;
     pieces[i].torque += merged ? q.Conjugated() * moment : moment;
     pieces[i].loaded = true;
@@ -505,7 +509,6 @@ void Glue::pressure(Index i, Vec load, Vec moment, double closing, double magnit
 }
 
 void Glue::collect(Structure& structure) {
-  structure.supports.clear();
   auto key3 = [](Vec v) { return std::make_tuple(v.GetX(), v.GetY(), v.GetZ()); };
   // Per-piece queues preserve the global piece order without moving every
   // corner through one lock and one scene-wide sort.
@@ -559,7 +562,8 @@ void Glue::collect_hits() {
 // its drivers so their combined impulse stays within their energy budgets.
 void Glue::release() {
   hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const Hit& h) {
-    return h.release == 0 || pieces[h.piece].pinned;
+    auto &piece = pieces[h.piece];
+    return h.release == 0 || (piece.pinned && !(h.cast && piece.structural));
   }), hits.end());
   if (hits.empty()) return;
   for (auto& h : hits) pieces[h.piece].share += h.release;
@@ -595,6 +599,8 @@ void Glue::release() {
     budget.lost += before.energy - kinetic(body);
   }
   for (auto& h : hits) {
+    if (pieces[h.piece].pinned)
+      requested.push_back(sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[h.piece])->GetUserData());
     double scale = 1;
     if (incoming[h.driver]) {
       auto& budget = *incoming[root(h.driver)];
@@ -602,7 +608,12 @@ void Glue::release() {
       double requested = budget.requested.Length();
       if (requested > 0) scale = std::min(scale, budget.delta.Length() / requested);
     }
-    pieces[h.piece].release += float(scale * h.release) * h.normal;
+    // Compute the budget while the driver and its exchanges are still
+    // available. Carry the bounded impulse with the delayed cast load.
+    auto &piece = pieces[h.piece];
+    auto &impulse = piece.pinned ? piece.pending_release : piece.release;
+    impulse += float(scale * h.release) * h.normal;
+    piece.share = 0;
   }
 }
 
@@ -761,18 +772,10 @@ float Glue::dissipated_share(Index i, Index j, float closing, std::optional<floa
 // world point and incoming velocity at the accepted time of impact.
 void Glue::onset(const Body& a, Index i, const Body& b, Index j,
                  Vec x, Vec y, Vec normal, Vec impulse, float fraction, bool seeded,
-                 SubShapeID sa, SubShapeID sb, const Vec* corners, uint32_t count, std::optional<float> recovered) try {
+                 SubShapeID sa, SubShapeID sb, const Vec* corners, uint32_t count, std::optional<float> recovered, const float* loads) try {
   uint64_t key = (uint64_t(std::min(i, j)) << 32) | std::max(i, j);
   auto& bucket = stripe(key);
   if (fraction < 0) {
-    Vec ra = a.GetRotation() * x, rb = b.GetRotation() * y;
-    Vec pa = a.GetCenterOfMassPosition() + ra, pb = b.GetCenterOfMassPosition() + rb;
-    // The manifold endpoints are paired along the contact normal.
-    // Project the midpoint onto the static surface or event endpoint a.
-    Vec plane = a.IsStatic() || (!b.IsStatic() && i < j) ? pa : pb;
-    x = (pa + pb) * .5f;
-    x += normal * (plane - x).Dot(normal);
-    y = before[a.GetUserData()].at(ra) - before[b.GetUserData()].at(rb);
     // Rounded collision cores can leave a speculative gap at an
     // authored box edge. Seed the episode from the actual box extents.
     if (!seeded && initial(a.GetUserData()) && initial(b.GetUserData()) &&
@@ -787,13 +790,41 @@ void Glue::onset(const Body& a, Index i, const Body& b, Index j,
       };
       seeded = box(i, a).Overlaps(box(j, b));
     }
+    // A rotating body may approach only at one edge. For contacts
+    // present at world start measure motion at the centre of pressure.
+    // Keep the ordinary centroid for later and speculative impacts.
+    if (seeded && substep == 1 && loads) {
+      float total = 0;
+      Vec first = Vec::sZero(), second = Vec::sZero();
+      for (uint32_t k = 0; k < count; ++k) {
+        total += loads[k];
+        first += loads[k] * corners[2*k];
+        second += loads[k] * corners[2*k+1];
+      }
+      if (total > 0) {
+        x = first / total;
+        y = second / total;
+      }
+    }
+    Vec ra = a.GetRotation() * x, rb = b.GetRotation() * y;
+    Vec pa = a.GetCenterOfMassPosition() + ra, pb = b.GetCenterOfMassPosition() + rb;
+    // The manifold endpoints are paired along the contact normal.
+    // Project the midpoint onto the static surface or event endpoint a.
+    Vec plane = a.IsStatic() || (!b.IsStatic() && i < j) ? pa : pb;
+    x = (pa + pb) * .5f;
+    x += normal * (plane - x).Dot(normal);
+    y = before[a.GetUserData()].at(ra) - before[b.GetUserData()].at(rb);
     fraction = 0;
   }
   // Evaluate each solved patch before summing nonparallel impulses.
   // Speculative neighbours and pure sliding carry no crushing work.
   std::unique_ptr<dust::Event> powder;
   float closing=normal.Dot(y), pressure=normal.Dot(impulse);
-  if (!seeded && closing>1.4f && pressure>0 && !fragments.empty() && (fragments[i] || fragments[j])) {
+  // Incoming discrete velocity was captured before gravity. A resting
+  // support can carry load without any approach. Only the first world
+  // substep can turn an initially touching patch into a new impact.
+  bool incoming = seeded && substep == 1 && closing > 0 && pressure > 0;
+  if ((!seeded || incoming) && closing>1.4f && pressure>0 && !fragments.empty() && (fragments[i] || fragments[j])) {
     auto vb=before[b.GetUserData()].at(x-b.GetCenterOfMassPosition());
     powder=std::make_unique<dust::Event>();
     auto& e=*powder;
@@ -832,7 +863,7 @@ void Glue::onset(const Body& a, Index i, const Body& b, Index j,
     y = -y;
   }
   std::lock_guard<std::mutex> lock(bucket.lock);
-  bucket.onset.push_back({key, fraction, xyz(x), xyz(normal), xyz(impulse), xyz(y), seeded, std::move(powder)});
+  bucket.onset.push_back({key, fraction, xyz(x), xyz(normal), xyz(impulse), xyz(y), seeded, incoming, std::move(powder)});
 } catch (...) {
   capture_error();
 }
@@ -857,17 +888,20 @@ void Glue::finish_contacts() {
     };
     std::sort(patches.begin(), patches.end(), [&](auto& a, auto& b) { return order(a) < order(b); });
     for (size_t k = 0; k < patches.size();) {
-      const auto& p = patches[k];
-      bucket.active.try_emplace(p.pair);
+      auto pair = patches[k].pair;
+      bucket.active.try_emplace(pair);
       bool seeded = false;
+      const Patch* incoming = nullptr;
       Vec sum = Vec::sZero();
       size_t begin=k;
       do {
         seeded |= patches[k].initial;
+        if (patches[k].incoming && !incoming) incoming = &patches[k];
         auto& f = patches[k++].impulse;
         sum += Vec(f[0], f[1], f[2]);
-      } while (k < patches.size() && patches[k].pair == p.pair);
-      if (seeded) continue;
+      } while (k < patches.size() && patches[k].pair == pair);
+      if (seeded && !incoming) continue;
+      const auto& p = incoming ? *incoming : patches[begin];
       for (size_t j=begin;j<k;++j) if (patches[j].powder) {
         if (events.size()>=event_limit)
           throw BudgetError("bake.events",0,"dust exceeds 262144 events per frame, reduce fragment count or stagger impacts across frames");
@@ -950,12 +984,16 @@ void Glue::reaction(const Body& body, SubShapeID sub, SubShapeID other_sub, Vec 
     }
   }
   Vec m = (r - pieces[i].arm).Cross(f) + spin;
-  std::lock_guard<std::mutex> lock(contacts[i % contacts.size()].lock);
+  auto& bucket = contacts[i % contacts.size()];
+  std::lock_guard<std::mutex> lock(bucket.lock);
+  if (reactions[i].empty()) bucket.requested.push_back(index);
+  auto capacity = reactions[i].capacity();
   // Separate moving bearings must each retain their own resultant.
   // Static bearings all share the ground frame.
   Index bearing = support && !other->IsStatic() ? Index(other->GetUserData()) + 1 : 0;
   reactions[i].push_back({i, f, m, r, support ? normal : Vec::sZero(), friction, share, cast_speed.has_value(), bearing, area,
                        support ? normal.Dot(centroid - r) : 0.f});
+  bucket.reaction_bytes += (reactions[i].capacity() - capacity) * sizeof(Reaction);
 } catch (...) {
   capture_error();
 }
@@ -1602,6 +1640,7 @@ void Glue::checkpoint(core::Checkpoint& io) {
   for (auto& piece : pieces) {
     io(piece.pending);
     io(piece.pending_torque);
+    io(piece.pending_release);
     io(piece.impact);
     io(piece.torque);
     io(piece.loaded);
@@ -1673,16 +1712,35 @@ int Glue::advance(const ForEach& for_each) {
     const Set& part;
     Structure& structure;
     std::vector<Rupture> failures;
+    bool again = false;
   };
   std::vector<Work> work;
-  work.reserve(groups.size());
-  for (auto& [root, part] : groups) work.push_back({part, structures.at(root), {}});
+  // Fold the workers' contact queues in a deterministic order. A rebuild
+  // may have retired a requested root during checkpoint reconstruction.
+  for (auto& bucket : contacts) {
+    requested.insert(requested.end(), bucket.requested.begin(), bucket.requested.end());
+    bucket.requested.clear();
+  }
+  if (!groups.empty())
+    for (Index i : captured)
+      if (grouped(i) && before[i].w != Vec::sZero()) requested.push_back(i);
+  for (auto& h : hits)
+    requested.push_back(sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[h.piece])->GetUserData());
+  std::sort(requested.begin(), requested.end());
+  requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+  work.reserve(requested.size());
+  for (Index root : requested)
+    if (auto it = groups.find(root); it != groups.end())
+      work.push_back({it->second, structures.at(root), {}});
+  requested.clear();
   if (!work.empty()) for_each(work.size(), [&](size_t j) {
     auto& w = work[j];
     // Cast impulses arrive after the velocity solve. Carry them across
     // precisely one boundary, including when resuming a checkpoint.
     for (Index i : w.part) {
       auto& p = pieces[i];
+      p.release += p.pending_release;
+      p.pending_release = Vec::sZero();
       p.impact += p.pending;
       p.torque += p.pending_torque;
       p.loaded |= p.pending != Vec::sZero() || p.pending_torque != Vec::sZero();
@@ -1697,25 +1755,35 @@ int Glue::advance(const ForEach& for_each) {
     auto& w = work[j];
     const auto& part = w.part;
     Index root = part.front();
-    bool impact =
-        std::any_of(part.begin(), part.end(), [&](Index i) { return pieces[i].loaded; });
-    if (!impact && !pieces[root].check_weight && !pieces[root].zero) {
-      // A detached rotating group can still be in centrifugal tension.
-      auto* body = sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[root]);
-      if (pieces[root].pinned || (body->GetAngularVelocity().LengthSq() == 0 &&
-          before[root].w.LengthSq() == 0)) return;
+    auto& p = pieces[root];
+    bool impact = false;
+    for (Index i : part) {
+      auto& piece = pieces[i];
+      impact |= piece.loaded;
+      w.again |= piece.pending != Vec::sZero() || piece.pending_torque != Vec::sZero();
     }
-    pieces[root].check_weight = pieces[root].pinned && impact && sys.GetGravity().LengthSq() > 0;
-    load(part, w.structure, w.failures);
-    for (Index i : w.part) {
-      pieces[i].impact = Vec::sZero();
-      pieces[i].torque = Vec::sZero();
-      pieces[i].loaded = false;
-      if (w.failures.empty() && pieces[root].pinned) pieces[i].release = pieces[i].spin = Vec::sZero();
+    auto* body = p.pinned ? nullptr : sys.GetBodyLockInterfaceNoLock().TryGetBody(ids[root]);
+    // A detached rotating group can still be in centrifugal tension.
+    if (impact || p.check_weight || p.zero || (body && (body->GetAngularVelocity().LengthSq() != 0 ||
+                                                        before[root].w.LengthSq() != 0))) {
+      p.check_weight = p.pinned && impact && sys.GetGravity().LengthSq() > 0;
+      load(part, w.structure, w.failures);
+      for (Index i : part) {
+        pieces[i].impact = Vec::sZero();
+        pieces[i].torque = Vec::sZero();
+        pieces[i].loaded = false;
+        if (w.failures.empty() && p.pinned) pieces[i].release = pieces[i].spin = Vec::sZero();
+      }
     }
+    // Retire each group's supports on its worker, while the part is
+    // still local. Only the ordered publication of results is serial.
+    w.structure.supports.clear();
+    if (body && !body->IsActive()) p.rotation = body->GetRotation();
+    w.again |= p.zero || p.check_weight;
   });
   for (auto& w : work) {
     Index root = w.part.front();
+    if (w.again) requested.push_back(root);
     if (!w.failures.empty()) {
       dirty.push_back(root);
       if (w.failures.size() > event_limit - ruptures.size())
@@ -1735,6 +1803,8 @@ int Glue::advance(const ForEach& for_each) {
     split_log.push_back(Index(dirty.size()));
     split_log.insert(split_log.end(), dirty.begin(), dirty.end());
     rebuild(dirty, false);
+  } else {
+    release();
   }
   hits.clear();
   for (auto& bucket : contacts) bucket.exchanges.clear();

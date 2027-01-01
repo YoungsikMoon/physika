@@ -73,6 +73,9 @@ struct Chunk {
   std::string kind;
   uint32_t units; // positive, for scaling the timestamp estimate
   std::vector<Command> commands;
+  // No execution dependency between adjacent slices of this kind
+  // within a run bounded by barriers.
+  bool independent = false;
 };
 using Chunks = std::vector<Chunk>;
 struct Timing { std::string kind; uint32_t units; uint64_t nanoseconds; };
@@ -84,7 +87,8 @@ class Executor {
   // Wait on engine and optional host timeline before the first command.
   virtual Receipt run(const Chunks &, Value ready, Value host_wait,
                       const std::function<bool(Progress)> &progress) = 0;
-  virtual std::vector<Timing> collect() = 0; // consume completed timestamps
+  // Adjacent independent dispatches can share a timing sample.
+  virtual std::vector<Timing> collect() = 0;
 };
 class Device {
  public:

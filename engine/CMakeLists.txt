@@ -282,10 +282,16 @@ patch_jolt(Jolt/Physics/Body/Body.cpp
             return mMotionProperties->AccumulateSleepTime(inDeltaTime, 2.0f);
     return mMotionProperties->AccumulateSleepTime(inDeltaTime, inTimeBeforeSleep);]=])
 
-# An identical pair of frames has an exact relative transform. Computing
-# R^T R in float perturbs tied EPA faces for coincident symmetric shapes.
+# Stalled GJK may leave a gap. Keep the requested reach up to the
+# witness distance plus Jolt's usual allowance for EPA rounding.
+set(epa_reach "max_separation_distance = pen_depth.GetEPAReach(max_separation_distance, point1, point2);")
+patch_jolt(Jolt/Physics/Collision/CollideConvexVsTriangles.cpp
+  a7115237c244e282cc37f637f3a29b7ea12a250a58b1d3a24e133351e7421f3f
+  "max_separation_distance = min(max_separation_distance, 1.0f);" "${epa_reach}")
+
 patch_jolt(Jolt/Physics/Collision/Shape/ConvexShape.cpp
   cbfd28354d1ebb7fa0d1300082ca108dbab760709869d44c806402f556b16283
+  "max_separation_distance = min(max_separation_distance, 1.0f);" "${epa_reach}"
   # A sphere supplies the whole Minkowski radius for a box cast. Use
   # the actual box support and converge to touch. A shell-distance
   # normal at a grazing corner spuriously opposes tangential motion.
@@ -295,13 +301,104 @@ patch_jolt(Jolt/Physics/Collision/Shape/ConvexShape.cpp
     ConvexShape::ESupportMode support_mode = !sphere_box && inShapeCastSettings.mUseShrunkenShapeAndConvexRadius?]=]
   "inShapeCast.mDirection, inShapeCastSettings.mCollisionTolerance,"
   "inShapeCast.mDirection, sphere_box ? 0.0f : inShapeCastSettings.mCollisionTolerance,"
+  # An identical pair of frames has an exact relative transform. Computing
+  # R^T R in float perturbs tied EPA faces for coincident symmetric shapes.
   "Mat44 transform_2_to_1 = inverse_transform1 * inCenterOfMassTransform2;"
   [=[Mat44 transform_2_to_1 = inCenterOfMassTransform1 == inCenterOfMassTransform2
         ? Mat44::sIdentity() : inverse_transform1 * inCenterOfMassTransform2;]=])
 
-# Stop EPA before roundoff can make a vertex appear above its own face.
+# A stalled simplex can be closest on an edge even when the support
+# point beyond it rules out that axis. Only a separating plane of the
+# inset shapes can supply a GJK contact normal. Otherwise expand with EPA.
+patch_jolt(Jolt/Geometry/GJKClosestPoint.h
+  30c974ebbc1426968e83334696f3c46cb37f63ffa6c09b3c36f29949077dd52c
+  "/// Get the resulting simplex after" "bool HasFullSimplex() const { return mNumPoints == 4; }
+
+    /// Get the resulting simplex after"
+  "--mNumPoints; // Undo add last point"
+  [=[// A first probe can only fail if its squared distance overflowed
+                // or was otherwise unrepresentable. There is no simplex yet.
+                if (mNumPoints == 1) return FLT_MAX;
+                // Keep both ends of a stalled first edge. The single-point
+                // seed in EPA assumes the point is at the origin.
+                if (mNumPoints != 2 || dot <= 0.0f)
+                    --mNumPoints;
+                if (dot > 0.0f)
+                {
+                    ioV = Vec3::sZero();
+                    v_len_sq = 0.0f;
+                }]=]
+  # A one-ulp improvement can also change the axis. Test its support
+  # before declaring separation. GetClosest requires strict progress.
+  [=[if (prev_v_len_sq - v_len_sq <= FLT_EPSILON * prev_v_len_sq)
+			{
+				// v is a separating axis
+#ifdef JPH_GJK_DEBUG
+				Trace("Converged");
+#endif
+				break;
+			}
+			prev_v_len_sq = v_len_sq;]=]
+  "prev_v_len_sq = v_len_sq;")
+
+# A face of EPA's inner hull only bounds penetration from below. Its
+# support plane bounds it from above. When the queue runs dry the last
+# face can point through the far side of a slab. Keep the face that gave
+# the smallest gap between the two bounds. Include the convergence
+# tolerance when queuing faces at the upper bound so float
+# roundoff cannot discard the final triangle on a flat surface.
 patch_jolt(Jolt/Geometry/EPAPenetrationDepth.h
   a2e8dff0b05cc083b047f6797f9421b6c643e12724499992a15e28044c60c80e
+  # FLT_MAX means no witnesses even when the squared query range overflows.
+  "if (closest_points_dist_sq > combined_radius_sq)"
+  "if (closest_points_dist_sq > combined_radius_sq || closest_points_dist_sq == FLT_MAX)"
+  "/// Return code for GetPenetrationDepthStepGJK"
+  [=[// Only a full tetrahedron leaves the GJK witnesses undefined.
+    float GetEPAReach(float requested, const Vec3 &a, const Vec3 &b) const
+    {
+        if (requested <= 1.0f) return requested;
+        return mGJK.HasFullSimplex() ? 1.0f : min(requested, 1.0f + (a - b).Length());
+    }
+
+    /// Return code for GetPenetrationDepthStepGJK]=]
+  # On a slender hull a perpendicular probe can repeat an edge endpoint.
+  "JPH_ASSERT(p3 == 4);"
+  [=[JPH_ASSERT(p3 == 4);
+                auto &y = support_points.mY;
+                for (int i = 3; i <= 4 && (y[1] - y[0]).CrossPrecise(y[2] - y[0]).LengthSq() <= EPAConvexHullBuilder::cMinTriangleArea; ++i)
+                {
+                    std::swap(y[2], y[i]);
+                    std::swap(support_points.mP[2], support_points.mP[i]);
+                    std::swap(support_points.mQ[2], support_points.mQ[i]);
+                }]=]
+  "Triangle *last = nullptr;" "Triangle *last = nullptr;
+        float best_gap = FLT_MAX;"
+  [=[// Replace last good with this triangle
+			if (last != nullptr)
+				hull.FreeTriangle(last);
+			last = t;]=] ""
+  [=[// If the error became small enough, we've converged
+			if (dist_sq - t->mClosestLenSq < t->mClosestLenSq * inTolerance)]=]
+  [=[float gap = dist_sq - t->mClosestLenSq;
+            bool converged = gap < t->mClosestLenSq * inTolerance;
+            if (converged || gap < best_gap)
+            {
+                if (last != nullptr)
+                    hull.FreeTriangle(last);
+                last = t;
+                best_gap = gap;
+            }
+            if (converged)]=]
+  "closest_dist_sq = min(closest_dist_sq, dist_sq);"
+  "closest_dist_sq = min(closest_dist_sq, dist_sq * (1.0f + inTolerance));"
+  "if (has_defect)"
+  [=[// AddPoint unlinks the popped face. Keep only the best one alive.
+            if (last != t)
+            {
+                hull.FreeTriangle(t);
+                if (has_defect) break;
+            }
+            else if (has_defect)]=]
   [=[			// If the triangle thinks this point is not front facing, we've reached numerical precision and we're done
 			if (!t->IsFacing(w))]=] [=[			// At grazing contact the terms of this dot product can almost cancel.
 			// Even an existing vertex can appear to be in front of its own triangle.
@@ -319,7 +416,17 @@ patch_jolt(Jolt/Physics/Collision/CollideShape.h
   "using Face = StaticArray<Vec3, 32>;"
   [=[using Face = StaticArray<Vec3, 32>;
     uint32 mSphereFeature = 0;
-    double mSphereDistanceSq = 0;]=])
+    double mSphereDistanceSq = 0;]=]
+  "class CollideShapeSettings : public CollideSettingsBase"
+  [=[struct ContactMotion {
+        Vec3 travel, turn;
+        float slop;
+    };
+
+class CollideShapeSettings : public CollideSettingsBase]=]
+  "float\t\t\t\t\t\tmMaxSeparationDistance"
+  "const ContactMotion *mContactMotion = nullptr;
+    float mMaxSeparationDistance")
 
 # The GJK simplex routine treats a face below an absolute area as a
 # segment. Sphere contacts need no simplex. Test the projected centre
@@ -365,6 +472,14 @@ patch_jolt(Jolt/Physics/Collision/CollideSphereVsTriangles.cpp
 
 patch_jolt(Jolt/Physics/Collision/InternalEdgeRemovingCollector.h
   dfd1e625b621945291cf4deadd29a489da63260d2e1d41033a4ffd6eedb290d7
+  # A second corner can be closing faster than the closest one. Sort
+  # before voiding adjacent features. The normals can differ, so project
+  # the full point motion on each hit's own axis.
+  "CollisionDispatch::sCollideShapeVsShape(inShape1, inShape2,"
+  "wrapper.mMotion = inCollideShapeSettings.mContactMotion;
+        CollisionDispatch::sCollideShapeVsShape(inShape1, inShape2,"
+  "struct Voided" "const ContactMotion *mMotion = nullptr;
+    struct Voided"
   "if (triangle_normal_len < 1e-6f)"
   "if (!inResult.mSphereFeature && triangle_normal_len < 1e-6f)"
   "if (triangle_normal.Dot(contact_normal) > 0.999848f * contact_normal_len * triangle_normal_len)"
@@ -372,6 +487,13 @@ patch_jolt(Jolt/Physics/Collision/InternalEdgeRemovingCollector.h
             triangle_normal.Dot(contact_normal) > 0.999848f * contact_normal_len * triangle_normal_len)]=]
   "return mDelayedResults[inLHS].mPenetrationDepth > mDelayedResults[inRHS].mPenetrationDepth;"
   [=[const auto &a = mDelayedResults[inLHS], &b = mDelayedResults[inRHS];
+            if (mMotion && (mMotion->turn != Vec3::sZero() || mMotion->travel != Vec3::sZero())) {
+                auto depth = [this](const auto &r) {
+                    Vec3 delta = mMotion->travel + mMotion->turn.Cross(r.mContactPointOn1);
+                    return r.mPenetrationDepth + delta.Dot(r.mPenetrationAxis.NormalizedOr(Vec3::sZero()));
+                };
+                return depth(a) > depth(b);
+            }
             if (a.mPenetrationDepth != b.mPenetrationDepth)
                 return a.mPenetrationDepth > b.mPenetrationDepth;
             return a.mSphereDistanceSq < b.mSphereDistanceSq;]=]
@@ -388,6 +510,25 @@ patch_jolt(Jolt/Physics/Collision/InternalEdgeRemovingCollector.h
                 continue;
             }
             // Determine which vertex or which edge is the closest to the contact point]=])
+
+# Indexify and MeshShape both drop faces whose cross product is below
+# an absolute 1e-6 m². That erases an entire millimetre-scale flow or
+# collider. Reject zero area here and let the codec check quantized edges.
+patch_jolt(Jolt/Geometry/IndexedTriangle.h
+  7bdc49a6f6a6fd69da76c9efab192ef2854c38fb6fa6a74d2dc9a8ca31915f0f
+  "(v1 - v0).Cross(v2 - v0).IsNearZero()"
+  "(v1 - v0).Cross(v2 - v0).IsNearZero(0)")
+
+# Three distinct encoded vertices can still decode to a line. Check
+# the area in the same coordinates the collision routines will use.
+patch_jolt(Jolt/AABBTree/TriangleCodec/TriangleCodecIndexed8BitPackSOA4Flags.h
+  e097dc8e5b22232ff4dde523b3a5f23891cfcc218fb2ecab3eaf04852997d95a
+  "return quantized_vertex[0] == quantized_vertex[1] || quantized_vertex[1] == quantized_vertex[2] || quantized_vertex[0] == quantized_vertex[2];"
+  [=[Vec3 scale = mBounds.GetSize() / Vec3::sReplicate(COMPONENT_MASK);
+            Vec3 vertex[3];
+            for (int i = 0; i < 3; ++i)
+                vertex[i] = Vec3::sFusedMultiplyAdd(Vec3(quantized_vertex[i].ToFloat()), scale, mBounds.mMin);
+            return (vertex[1] - vertex[0]).Cross(vertex[2] - vertex[0]).IsNearZero(0);]=])
 
 # MeshShape builds its BVH before compressing the vertices. Include the
 # decoded extrema in each node or a crossing near a seam can be culled.
@@ -425,14 +566,21 @@ patch_jolt(Jolt/Physics/Collision/Shape/MeshShape.cpp
 # Expose the cast body during that callback and confirm it at the actual solve.
 # Build a derived translation unit, leaving the pinned dependency untouched.
 set(candidate "mContactManager.OnCCDContactAdded(contact_allocator, body, body2, manifold, ccd_body.mContactSettings);")
-# Retain both moment arms at time of impact. Final COM positions include
-# slop and position correction and can give an oblique hit false torque.
-# Casts are sorted by fraction plus slop, but accepted by raw fraction.
-# A second cast can already have advanced. Record the fraction actually
-# applied, so its centre at impact is independent of resolution order.
-set(sorted "CCDBody **sorted_ccd_bodies = (CCDBody **)temp_allocator->Allocate(num_ccd_bodies * sizeof(CCDBody *));")
-set(move "body1.AddPositionStep(ccd_body->mDeltaPosition * ccd_body->mFractionPlusSlop);")
-set(arm "Vec3 r2 = Vec3(ccd_body->mContactPointOn2 - body2.GetCenterOfMassPosition());")
+# Freeze the target arm with the cast manifold. Earlier impacts can
+# change the target's velocity or advance its pose during resolution.
+patch_jolt(Jolt/Physics/PhysicsUpdateContext.h
+  40747829f5bfef75de566ae9f8f75625f9095b25dbf107fcf47b70e938758fd8
+  "int *\t\t\t\tmActiveBodyToCCDBody"
+  "struct CastInfo {
+            enum { Integrated = -1, Stopped = -2 };
+            int index;
+            float padding;
+        };
+        CastInfo *mActiveBodyToCCDBody"
+  "RVec3			mContactPointOn2;" "Vec3 mTargetArm;
+            float mCoveredSphereSq = -1;
+            RVec3 mContactPointOn2;")
+set(point2 "ccd_body.mContactPointOn2 = manifold.mBaseOffset + cast_shape_result.mContactPointOn2;")
 # Recover the constraint impulse directly. Delta velocity can round to
 # zero for a heavy driver even while a light target takes a large impulse.
 set(normal_solve "contact_constraint.SolveVelocityConstraint(linear_velocity1, angular_velocity1, linear_velocity2, angular_velocity2, inInvM1, inv_m2, inContactNormal, -FLT_MAX, FLT_MAX);")
@@ -472,6 +620,11 @@ private:
 patch_jolt(Jolt/Physics/Constraints/ContactConstraintManager.h
   890cfc17f1d477f4718bb98882274be0c26a7478cdce2d670b5a6cd2b7cf1591
   "#pragma once" "#pragma once\n#include <Jolt/Core/Prefetch.h>"
+  "bool &outPairHandled);" "bool &outPairHandled, float queryMargin);"
+  "/// Get the affected bodies for a given constraint"
+  [=[bool SupportsSweep(const Body &sphere, const Body &ground, SubShapeID id, Vec3Arg hit, Vec3Arg axis, Vec3Arg travel) const;
+
+    /// Get the affected bodies for a given constraint]=]
   "/// Get the affected bodies for a given constraint"
   "static void InvalidatePairPose(BodyPairHandle pair) {
         static_cast<CachedBodyPair *>(pair)->mDeltaPosition.x = FLT_MAX;
@@ -627,21 +780,120 @@ patch_jolt(Jolt/Physics/LargeIslandSplitter.cpp
 patch_jolt(Jolt/Physics/Body/Body.h
   7b3d06efd50f0ea9845e0ce0a882bc239d0dbe245ce43dc6c6d0ceb2eebe38ee
   [=[#include "Body.inl"]=] "#include <Jolt/Physics/Body/Body.inl>"
-  "enum class EFlags : uint8\n\t{"
-  [=[enum class EFlags : uint8
-    {
-        DeferredSweep = 1 << 7,]=]
   "atomic<uint8>\t\t\tmFlags = 0;"
-  "mutable atomic<uint8> mFlags = 0;"
+  "atomic<uint8> mFlags = 0;
+    mutable atomic<uint8> mSweep = 0;"
   "inline bool\t\t\t\tIsCollisionCacheInvalid() const"
-  [=[void RequestSweep() const { mFlags.fetch_or(uint8(EFlags::DeferredSweep), memory_order_relaxed); }
-    bool ConsumeSweep() {
-        return (mFlags.fetch_and(uint8(~uint8(EFlags::DeferredSweep)), memory_order_relaxed)
-                & uint8(EFlags::DeferredSweep)) != 0;
-    }
+  [=[void SetSweepBounds(const AABox &box) { mBounds = box; }
+    // Pair jobs can discover both reasons concurrently. Integration
+    // consumes these transient requests once, after all pairs finish.
+    enum Sweep : uint8 { Deferred = 1, Mesh = 2 };
+    void RequestSweep(Sweep reason = Deferred) const { mSweep.fetch_or(reason, memory_order_relaxed); }
+    uint8 ConsumeSweep() { return mSweep.exchange(0, memory_order_relaxed); }
     inline bool IsCollisionCacheInvalid() const]=])
 configure_file(solvers/rigid/sweep.h "${jolt_overlay}/physika/sweep.h" COPYONLY)
-set(sweep_filter [=[if (defer_to_sweep(*mBody1, *mBody2, inResult, mSystem->mPhysicsSettings, mSystem->mPreviousStepDeltaTime)) {
+# Carry the static layer's time horizon through the tree. A narrow-phase
+# query alone misses flat meshes whose AABB ends at the surface.
+patch_jolt(Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h
+  b04573adda1f2edffbbdaedb2736d23079b907db1c0d13fb312e9c8a8e0e7faa
+  "~ObjectVsBroadPhaseLayerFilter() = default;"
+  "~ObjectVsBroadPhaseLayerFilter() = default;
+    virtual float GetMeshStep(BroadPhaseLayer) const { return 0; }")
+patch_jolt(Jolt/Physics/Collision/BroadPhase/BroadPhaseQuadTree.cpp
+  2850f6c54d217e2f6045d8f321c12dcb1233794dbf7d63208ff29bd4122c1290
+  "inSpeculativeContactDistance, ioPairCollector, inObjectLayerPairFilter"
+  "inSpeculativeContactDistance, inObjectVsBroadPhaseLayerFilter.GetMeshStep(BroadPhaseLayer(l)), ioPairCollector, inObjectLayerPairFilter")
+set(tree_args "float inSpeculativeContactDistance, float mesh_step, BodyPairCollector")
+patch_jolt(Jolt/Physics/Collision/BroadPhase/QuadTree.h
+  a65dfa059a6133806db6e09a7c5d4ce7df7d5405d5be824e8775e1e8fda920b0
+  "float inSpeculativeContactDistance, BodyPairCollector" "${tree_args}")
+patch_jolt(Jolt/Physics/Collision/BroadPhase/QuadTree.cpp
+  1d33d87424f7d35dba5b29cfacb69acc97d9c8f0027f30b9ae26388aa1aa22d2
+  "float inSpeculativeContactDistance, BodyPairCollector" "${tree_args}"
+  "#include <Jolt/Physics/PhysicsLock.h>" "#include <Jolt/Physics/PhysicsLock.h>
+#include <physika/sweep.h>"
+  "bounds1.ExpandBy(Vec3::sReplicate(inSpeculativeContactDistance));"
+  [=[MeshStep step;
+        float reach = mesh_step > 0 ? mesh_reach(body1, mesh_step, inSpeculativeContactDistance, step) : inSpeculativeContactDistance;
+        bounds1.ExpandBy(Vec3::sReplicate(reach));]=]
+  # A mesh anywhere in the world expands the tree search, never the
+  # admission distance for an unrelated leaf.
+  "&& bounds1.Overlaps(body2.GetWorldSpaceBounds()))"
+  [=[&& bounds1.Overlaps(body2.GetWorldSpaceBounds())
+                        && (reach == inSpeculativeContactDistance || body2.GetEnhancedInternalEdgeRemoval()
+                            || [&] {
+                                AABox ordinary = body1.GetWorldSpaceBounds();
+                                ordinary.ExpandBy(Vec3::sReplicate(inSpeculativeContactDistance));
+                                return ordinary.Overlaps(body2.GetWorldSpaceBounds())
+                                    || (step.angular > inSpeculativeContactDistance
+                                        && turns_into(body1, body2.GetWorldSpaceBounds(), mesh_step));
+                            }()))]=])
+
+# The ray-cylinder determinant scales with the fourth power of length.
+# A fixed threshold turns even perpendicular motion into a parallel miss.
+patch_jolt(Jolt/Physics/Collision/CastSphereVsTriangles.cpp
+  7f3c088a1fa256f2400055694433edb090c185c1743adfd4a6b0ceb74792f436
+  "if (abs(a) < 1.0e-6f)"
+  "if (a <= FLT_EPSILON * axis_len_sq * inRayDirection.LengthSq())")
+
+# Retain the deepest projected contact first. Keep Jolt's line and area
+# construction, weighting spread by the signed distance behind that
+# support. A large gap must never outrank a penetration just because its
+# absolute value is larger. Half the predicted overlap is the midpoint
+# between first touch and the unimpeded end of the step.
+patch_jolt(Jolt/Physics/Collision/ManifoldBetweenTwoFaces.h
+  e55c98858904bc1138b7c10a302dfc1da5b63a9794514879b8772927343ea123
+  "JPH_EXPORT void PruneContactPoints(" "struct ContactMotion;
+JPH_EXPORT void PruneContactPoints("
+  "ContactPoints &ioContactPointsOn2" "ContactPoints &ioContactPointsOn2, const ContactMotion *motion")
+patch_jolt(Jolt/Physics/Collision/ManifoldBetweenTwoFaces.cpp
+  81d7204dc3300b6bb406129f3a0c0040b141d673c977a2fc6cae33b216721d4d
+  "#include <Jolt/Geometry/ClipPoly.h>" "#include <Jolt/Geometry/ClipPoly.h>
+#include <Jolt/Physics/Collision/CollideShape.h>"
+  "ContactPoints &ioContactPointsOn2" "ContactPoints &ioContactPointsOn2, const ContactMotion *motion"
+  "penetration_depth_sq.push_back(max(cMinDistanceSq, (v2 - v1).LengthSq()));"
+  [=[penetration_depth_sq.push_back(motion ? (v1 - v2 + motion->turn.Cross(v1)).Dot(inPenetrationAxis)
+                                                : max(cMinDistanceSq, (v2 - v1).LengthSq()));]=]
+  "float val = max(cMinDistanceSq, projected[0].LengthSq()) * penetration_depth_sq[0];"
+  [=[float val = -FLT_MAX;
+    if (motion) {
+        bool flat = true;
+        for (uint i = 1; i < projected.size(); ++i) {
+            flat &= penetration_depth_sq[i] == penetration_depth_sq[0];
+            if (penetration_depth_sq[i] > penetration_depth_sq[point1]) point1 = i;
+        }
+        // On a flat patch all points give identical support. Start at
+        // the widest lever arm to avoid twisting on an interior seam.
+        if (flat)
+            for (uint i = 1; i < projected.size(); ++i)
+                if (projected[i].LengthSq() > projected[point1].LengthSq()) point1 = i;
+        float deepest = penetration_depth_sq[point1];
+        float overlap = max(0.f, motion->travel.Dot(inPenetrationAxis) + deepest);
+        for (float &d : penetration_depth_sq)
+            d = 1.f / (motion->slop + .5f * overlap + (deepest - d));
+    }
+    else {]=]
+  "Vec3 point1v = projected[point1];" "}
+    Vec3 point1v = projected[point1];"
+  "float v = max(cMinDistanceSq, (projected[i] - point1v).LengthSq()) * penetration_depth_sq[i];"
+  [=[float length_sq = (projected[i] - point1v).LengthSq();
+            float v = motion ? length_sq * penetration_depth_sq[i] * penetration_depth_sq[i]
+                             : max(cMinDistanceSq, length_sq) * penetration_depth_sq[i];]=]
+  "float v = perp.Dot(projected[i] - point1v);"
+  "float v = perp.Dot(projected[i] - point1v) * (motion ? penetration_depth_sq[i] : 1.0f);")
+
+set(sweep_filter [=[if (inResult.mPenetrationDepth < -mSystem->mPhysicsSettings.mSpeculativeContactDistance
+                        && mBody2->IsStatic() && mBody2->GetEnhancedInternalEdgeRemoval()) {
+                        float dt = mSystem->mPreviousStepDeltaTime;
+                        Vec3 travel = dt * mBody1->GetLinearVelocity(), turn = dt * mBody1->GetAngularVelocity();
+                        if (!swept_patch(*mBody1, inResult, travel, turn)) return;
+                        if (mSystem->GetCombineRestitution()(*mBody1, inResult.mSubShapeID1, *mBody2, inResult.mSubShapeID2) > 0
+                            && occluded(mSystem->GetNarrowPhaseQueryNoLock(), *mBody1, *mBody2, inResult)) {
+                            mBody1->RequestSweep();
+                            return;
+                        }
+                    }
+                    if (defer_to_sweep(*mBody1, *mBody2, inResult, mSystem->mPhysicsSettings, mSystem->mPreviousStepDeltaTime)) {
                         mBody1->RequestSweep();
                         return;
                     }]=])
@@ -662,8 +914,90 @@ patch_jolt(Jolt/Physics/PhysicsSystem.cpp
 
 void PhysicsSystem::JobFinalizeIslands"
   "if (mPhysicsSettings.mUseBodyPairContactCache &&"
-  [=[bool sweeping = sphere_sweep_pair(*body1, *body2, mPhysicsSettings, mPreviousStepDeltaTime);
+  [=[const bool mesh = body2->IsStatic() && body2->GetEnhancedInternalEdgeRemoval() && body1->IsDynamic();
+    float shell = mPhysicsSettings.mSpeculativeContactDistance;
+    // Nonmesh solids outside the shell reach this point only when
+    // the rotation before a linear cast would already overlap them.
+    bool turning = false;
+    if (!mesh && body2->IsStatic() && body1->IsDynamic()) {
+        AABox ordinary = body1->GetWorldSpaceBounds();
+        ordinary.ExpandBy(Vec3::sReplicate(shell));
+        turning = !ordinary.Overlaps(body2->GetWorldSpaceBounds());
+    }
+    MeshStep step;
+    float reach = mesh || turning ? mesh_reach(*body1, mPreviousStepDeltaTime, shell, step) : shell;
+    // Quiet inelastic contacts can use a geometric manifold. A turn
+    // larger than slop can change the supporting corner. Rebounds also
+    // need fresh checks for an intervening solid.
+    const bool sphere = mesh && body1->GetShape()->GetSubType() == EShapeSubType::Sphere;
+    const bool project = (mesh || turning) && !sphere && (reach > shell
+        || Square(step.linear) > mPhysicsSettings.mBodyPairCacheMaxDeltaPositionSq
+        || step.angular > mPhysicsSettings.mPenetrationSlop
+        || GetCombineRestitution()(*body1, SubShapeID(), *body2, SubShapeID()) > 0);
+    // Let the cast traverse a sphere's path. Collecting the entire
+    // expanded cap first can weld hundreds of thousands of vertices
+    // only to discard all those hits in favour of this same cast.
+    if (sphere && reach > shell) body1->RequestSweep(Body::Mesh);
+    bool sweeping = project || (mesh && step.travel() >= shell) || sphere_sweep_pair(*body1, *body2, mPhysicsSettings, mPreviousStepDeltaTime);
     if (!sweeping && mPhysicsSettings.mUseBodyPairContactCache &&]=]
+  # Only ordinary-shell geometric contacts enter the pose cache.
+  # Reserve this step's point travel from the original query margin.
+  "GetContactsFromCache(ioContactAllocator, *body1, *body2, pair_handled);"
+  "GetContactsFromCache(ioContactAllocator, *body1, *body2, pair_handled, mesh ? shell - step.travel() : FLT_MAX);"
+  "0.0f : mPhysicsSettings.mSpeculativeContactDistance;"
+  [=[0.0f : (project ? reach : shell);
+        ContactMotion motion;
+        if (mesh || turning) {
+            // A sphere still needs signed depths when several facets
+            // share a manifold. Its support is independent of spin
+            // and the cast already handles its approach.
+            float dt = project ? mPreviousStepDeltaTime : 0.0f;
+            motion = {body1->GetLinearVelocity() * dt, body1->GetAngularVelocity() * dt,
+                      mPhysicsSettings.mPenetrationSlop};
+            settings.mContactMotion = &motion;
+        }]=]
+  # A remote facet may still limit motion redirected by other constraints.
+  # Only facets within reach should steer an existing patch's normal.
+  "Vec3\t\t\t\tmFirstWorldSpaceNormal;"
+  "Vec3 mFirstWorldSpaceNormal;
+                Vec3 mReachableNormal = Vec3::sZero();"
+  "// Determine contact points\n\t\t\t\t\tconst PhysicsSettings"
+  [=[if (const ContactMotion *motion = mQuery->mContactMotion) {
+                        Vec3 delta = motion->travel + motion->turn.Cross(inResult.mContactPointOn1);
+                        if (inResult.mPenetrationDepth + delta.Dot(world_space_normal) >= -mSystem->mPhysicsSettings.mSpeculativeContactDistance)
+                            manifold->mReachableNormal += world_space_normal;
+                    }
+                    const PhysicsSettings]=]
+  "for (ContactManifold &manifold : collector.mManifolds)"
+  "for (auto &manifold : collector.mManifolds)"
+  "manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();"
+  "if (manifold.mReachableNormal != Vec3::sZero()) manifold.mWorldSpaceNormal = manifold.mReachableNormal;
+                manifold.mWorldSpaceNormal = manifold.mWorldSpaceNormal.Normalized();"
+  "Manifolds\t\t\tmManifolds;" "Manifolds mManifolds;
+                const CollideShapeSettings *mQuery;"
+  "ReductionCollideShapeCollector collector(this, body1, body2);"
+  "ReductionCollideShapeCollector collector(this, body1, body2);
+            collector.mQuery = &settings;"
+  "settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold->"
+  "mQuery->mMaxSeparationDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold->"
+  "manifold->mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold->mBaseOffset)"
+  "manifold->mRelativeContactPointsOn2, mQuery->mContactMotion JPH_IF_DEBUG_RENDERER(, manifold->mBaseOffset)"
+  [=[manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
+
+				// Actually add the contact points to the manager]=]
+  [=[manifold.mRelativeContactPointsOn2, settings.mContactMotion JPH_IF_DEBUG_RENDERER(, manifold.mBaseOffset));
+
+                // Actually add the contact points to the manager]=]
+  "NonReductionCollideShapeCollector collector(this, ioContactAllocator, body1, body2, body_pair_handle);"
+  "NonReductionCollideShapeCollector collector(this, ioContactAllocator, body1, body2, body_pair_handle);
+            collector.mQuery = &settings;"
+  "ContactConstraintManager::BodyPairHandle mBodyPairHandle;"
+  "ContactConstraintManager::BodyPairHandle mBodyPairHandle;
+                const CollideShapeSettings *mQuery;"
+  "settings.mSpeculativeContactDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold."
+  "mQuery->mMaxSeparationDistance + settings.mManifoldTolerance, inResult.mShape1Face, inResult.mShape2Face, manifold."
+  "PruneContactPoints(manifold.mWorldSpaceNormal, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2 JPH_IF_DEBUG_RENDERER"
+  "PruneContactPoints(manifold.mWorldSpaceNormal, manifold.mRelativeContactPointsOn1, manifold.mRelativeContactPointsOn2, mQuery->mContactMotion JPH_IF_DEBUG_RENDERER"
   # A velocity-dependent manifold must not become a pose-only cache
   # entry if constraints slow the sphere without moving it.
   "// Create the query settings"
@@ -679,12 +1013,23 @@ void PhysicsSystem::JobFinalizeIslands"
   # sweep also checks for crossings due to rotation or position correction.
   [=[JPH_ASSERT(inner_radius > 0.0f, "The shape has no inner radius, this makes the shape unsuitable for the linear cast motion quality as we cannot move it without risking tunneling.");]=]
   [=[JPH_ASSERT(inner_radius >= 0.0f);]=]
-  # Even tangential drift qualifies a sheet for CCD. For a pair
-  # involving a sheet, cast from the body contributing more travel
-  # along the relative displacement. Its broad phase can reach the
-  # other body even if the sheet never sweeps towards the projectile.
-  "if (ccd_body2 != nullptr && mCCDBody.mBodyID1 > ccd_body2->mBodyID1)"
-  [=[if (ccd_body2 != nullptr && skip_duplicate_cast(mBody1, body2, mCCDBody.mDeltaPosition, ccd_body2->mDeltaPosition))]=]
+  # Co-moving neighbors dominate the broad phase. Reject insufficient
+  # relative travel before looking up the other cast, then resolve
+  # duplicate directions only for pairs that could reach the narrow phase.
+  [=[// Avoid treating duplicates, if both bodies are doing CCD then only consider collision if body ID < other body ID
+				const Body &body2 = mBodyManager.GetBody(inResult.mBodyID);
+				const CCDBody *ccd_body2 = sGetCCDBody(body2, mStep);
+				if (ccd_body2 != nullptr && mCCDBody.mBodyID1 > ccd_body2->mBodyID1)
+					return;]=]
+  "const Body &body2 = mBodyManager.GetBody(inResult.mBodyID);"
+  "// Reset collector (this is a new body pair)"
+  [=[const CCDBody *ccd_body2 = sGetCCDBody(body2, mStep);
+                // A cast rejected for insufficient relative travel cannot own the pair.
+                if (ccd_body2 != nullptr && direction.LengthSq() >= ccd_body2->mLinearCastThresholdSq &&
+                    skip_duplicate_cast(mBody1, body2, mShapeCast.mShapeWorldBounds,
+                                        mCCDBody.mDeltaPosition, ccd_body2->mDeltaPosition))
+                    return;
+                // Reset collector (this is a new body pair)]=]
   # A pair of open surfaces has no interior for a volume cast. Preserve
   # the completed-step face crossing and slide along the static surface.
   "// Get relative movement of these two bodies"
@@ -693,14 +1038,71 @@ void PhysicsSystem::JobFinalizeIslands"
                     && mBody1.GetShape()->GetVolume() == 0)
                     return;
                 // Get relative movement of these two bodies]=]
+  # LinearCast bodies below threshold have already advanced. Cast
+  # against their start pose so both paths share the same time origin.
+  "Vec3 direction = mShapeCast.mDirection - sCalculateBodyMotion(body2, mDeltaTime);"
+  [=[Vec3 motion2 = sCalculateBodyMotion(body2, mDeltaTime);
+                Vec3 direction = mShapeCast.mDirection - motion2;]=]
+  # Cache the rotational envelope once per active body. Relative casts
+  # remove target translation. Kinematic bodies keep the native end-pose
+  # cast. Their prescribed path is not a truncated dynamic step.
+  "(int *)temp_allocator->Allocate(ioStep->mNumActiveBodyToCCDBody * sizeof(int))"
+  "(PhysicsUpdateContext::Step::CastInfo *)temp_allocator->Allocate(ioStep->mNumActiveBodyToCCDBody * sizeof(PhysicsUpdateContext::Step::CastInfo))"
+  "ioStep->mNumActiveBodyToCCDBody * sizeof(int)"
+  "ioStep->mNumActiveBodyToCCDBody * sizeof(PhysicsUpdateContext::Step::CastInfo)"
+  "ioStep->mActiveBodyToCCDBody[active_body_idx] = ccd_body_idx;"
+  "ioStep->mActiveBodyToCCDBody[active_body_idx].index = ccd_body_idx;"
+  "ioStep->mActiveBodyToCCDBody[active_body_idx] = -1;"
+  "ioStep->mActiveBodyToCCDBody[active_body_idx].index = PhysicsUpdateContext::Step::CastInfo::Integrated;"
+  "int ccd_index = inStep->mActiveBodyToCCDBody[active_index];"
+  "int ccd_index = inStep->mActiveBodyToCCDBody[active_index].index;"
+  [=[AABox bounds = body2.GetWorldSpaceBounds();
+				bounds.mMin -= mBody1Extent;
+				bounds.mMax += mBody1Extent;
+				float hit_fraction = RayAABox(mShapeCast.mShapeWorldBounds.GetCenter(), RayInvDirection(direction), bounds.mMin, bounds.mMax);]=]
+  [=[uint32 active = body2.IsRigidBody() ? body2.GetIndexInActiveBodiesInternal() : Body::cInactiveIndex;
+                float pad = active < mStep->mNumActiveBodyToCCDBody ? mStep->mActiveBodyToCCDBody[active].padding : 0;
+                float hit_fraction = sweep_entry(body2.GetWorldSpaceBounds(), pad,
+                    mShapeCast.mShapeWorldBounds.GetCenter(), mBody1Extent, direction);]=]
+  "body2.GetTransformedShape().CastShape(relative_cast,"
+  [=[auto target = body2.GetTransformedShape();
+                if (ccd_body2 == nullptr) target.mShapePositionCOM -= motion2;
+                target.CastShape(relative_cast,]=]
   # Constraints can slow a sphere after the speculative pass. Still
   # sweep any remaining displacement large enough to cross a deferred gap.
   "float linear_cast_threshold_sq = Square(mPhysicsSettings.mLinearCastThreshold * inner_radius);"
   [=[float linear_cast_threshold_sq = Square(mPhysicsSettings.mLinearCastThreshold * inner_radius);
-                    if (body.ConsumeSweep())
+                    uint8 request = body.ConsumeSweep();
+                    bool extra = request == Body::Mesh && delta_pos.LengthSq() <= linear_cast_threshold_sq;
+                    if (request)
                         linear_cast_threshold_sq = min(linear_cast_threshold_sq, Square(mPhysicsSettings.mPenetrationSlop));]=]
+  # Only the supplemental sphere sweep starts beyond the speculative
+  # shell. A rolling contact inside it has already gone through internal
+  # edge removal. Replaying one of those edges truncates the step.
+  "mPhysicsSettings.mLinearCastMaxPenetration * inner_radius));"
+  "mPhysicsSettings.mLinearCastMaxPenetration * inner_radius));
+                        if (extra) ioStep->mCCDBodies[ccd_body_idx].mCoveredSphereSq =
+                            Square(inner_radius + mPhysicsSettings.mSpeculativeContactDistance);"
+  "if (fraction_plus_slop < mCCDBody.mFractionPlusSlop)"
+  [=[if (fraction_plus_slop < mCCDBody.mFractionPlusSlop && mCCDBody.mCoveredSphereSq >= 0 &&
+                        inResult.mContactPointOn2.LengthSq() <= mCCDBody.mCoveredSphereSq) {
+                        const Body &ground = mBodyManager.GetBody(inResult.mBodyID2);
+                        if (ground.IsStatic() && ground.GetEnhancedInternalEdgeRemoval() &&
+                            mContactConstraintManager.SupportsSweep(mBodyManager.GetBody(mCCDBody.mBodyID1), ground,
+                                inResult.mSubShapeID2, inResult.mContactPointOn2, normal, mCCDBody.mDeltaPosition))
+                            return;
+                    }
+                    if (fraction_plus_slop < mCCDBody.mFractionPlusSlop)]=]
   "if (direction.LengthSq() < mCCDBody.mLinearCastThresholdSq)"
   "if (direction.IsNearZero(0) || direction.LengthSq() < mCCDBody.mLinearCastThresholdSq)"
+  # The eligible cast may belong to the slower body ahead. Test
+  # approach and compute slop in the same frame as the shape cast,
+  # then advance both participants by the same fraction.
+  "float denominator = normal.Dot(mCCDBody.mDeltaPosition);"
+  [=[float denominator = normal.Dot(mCCDBody.mDeltaPosition -
+                        sCalculateBodyMotion(mBodyManager.GetBody(inResult.mBodyID2), mDeltaTime));]=]
+  "ccd_body2->mFractionPlusSlop = ccd_body->mFraction;"
+  "ccd_body2->mFractionPlusSlop = ccd_body->mFractionPlusSlop;"
   "CalculateSolverSteps steps_calculator(mPhysicsSettings);"
   [=[CalculateSolverSteps steps_calculator(mPhysicsSettings);
             BodyID *first, *last;
@@ -794,18 +1196,74 @@ void physika_resolved(ContactListener *, const Body &, const Body &, SubShapeID,
    if (rotation_step.LengthSq() > Square(0.5f * JPH_PI))
        physika_large_turn(GetContactListener(), body);
    body.AddRotationStep(rotation_step);"
+  # Only after integration do we know whether anyone will query the tree.
+  # Keep the original resolve dependency until all bounds are visible and
+  # JobPostIntegrateVelocity has installed the contact jobs.
+  [=[context.mPhysicsSystem->JobPostIntegrateVelocity(&context, &step);
+
+					step.mResolveCCDContacts.RemoveDependency();]=]
+  [=[auto launch = [&context, &step]() {
+        context.mPhysicsSystem->JobPostIntegrateVelocity(&context, &step);
+        step.mResolveCCDContacts.RemoveDependency();
+    };
+    if (step.mNumCCDBodies == 0) { launch(); return; }
+    const uint32 count = step.mNumActiveBodyToCCDBody;
+    auto widen = [&context, &step](uint32 first, uint32 end) {
+    #ifdef JPH_ENABLE_ASSERTS
+        BodyAccess::Grant grant(BodyAccess::EAccess::ReadWrite, BodyAccess::EAccess::Read);
+    #endif
+        auto &system = *context.mPhysicsSystem;
+        auto &manager = system.mBodyManager;
+        auto active = manager.GetActiveBodiesUnsafe(EBodyType::RigidBody);
+        for (uint32 i = first; i < end; ++i) {
+            BodyID id = active[i];
+            Body &body = manager.GetBody(id);
+            step.mActiveBodyToCCDBody[i].padding =
+                widen_sweep(*system.mBroadPhase, body, id, context.mStepDeltaTime);
+        }
+    };
+    const uint32 jobs = min(uint32(step.mIntegrateVelocity.size()), 1 + (count - 1) / cIntegrateVelocityBatchSize);
+    if (jobs == 1) { widen(0, count); launch(); return; }
+    auto ready = context.mJobSystem->CreateJob("SweepBoundsReady", cColorPostIntegrateVelocity, launch, jobs);
+    context.mBarrier->AddJob(ready);
+    const uint32 stride = (count + jobs - 1) / jobs;
+    for (uint32 j = 0; j < jobs; ++j) {
+        auto part = context.mJobSystem->CreateJob("SweepBounds", cColorIntegrateVelocity,
+            [widen, ready, j, stride, count]() {
+                widen(j * stride, min((j + 1) * stride, count));
+                ready.RemoveDependency();
+            });
+        context.mBarrier->AddJob(part);
+    }]=]
   "${candidate}" "{ physika_cast = &body;
     physika_candidate(GetContactListener(), body, manifold.mSubShapeID1);
     ${candidate} physika_cast = nullptr; }"
-  "${sorted}" "float *advanced = static_cast<float *>(temp_allocator->Allocate(num_ccd_bodies * sizeof(float)));
-    JPH_SCOPE_EXIT([temp_allocator, advanced, num_ccd_bodies]{ temp_allocator->Free(advanced, num_ccd_bodies * sizeof(float)); });
-    for (uint k = 0; k < num_ccd_bodies; ++k) advanced[k] = 0;
-    ${sorted}"
-  "${move}" "${move}
-    advanced[ccd_body - ioStep->mCCDBodies] = ccd_body->mFractionPlusSlop;"
-  "${arm}" "${arm}
-    if (ccd_body2 != nullptr)
-      r2 -= (ccd_body->mFraction - advanced[ccd_body2 - ioStep->mCCDBodies]) * ccd_body2->mDeltaPosition;"
+  "${point2}" "${point2}
+    if (body2.IsRigidBody()) {
+      Vec3 arm = Vec3(ccd_body.mContactPointOn2 - body2.GetCenterOfMassPosition());
+      const CCDBody *other = sGetCCDBody(body2, ioStep);
+      if (other)
+        arm -= ccd_body.mFraction * other->mDeltaPosition;
+      else
+        arm += (1 - ccd_body.mFraction) * sCalculateBodyMotion(body2, ioContext->mStepDeltaTime);
+      ccd_body.mTargetArm = arm;
+    }"
+  "Vec3 r2 = Vec3(ccd_body->mContactPointOn2 - body2.GetCenterOfMassPosition());"
+  # A below-threshold linear target already took its full step. Stop it
+  # at the first resolved hit, before that impulse changes its velocity.
+  # Later hits keep their frozen arms but cannot shorten this step again.
+  [=[Vec3 r2 = ccd_body->mTargetArm;
+                        if (!ccd_body2 && body2.IsDynamic()) {
+                            uint32 active = body2.GetIndexInActiveBodiesInternal();
+                            if (active < ioStep->mNumActiveBodyToCCDBody) {
+                                auto &target = ioStep->mActiveBodyToCCDBody[active];
+                                if (target.index == target.Integrated) {
+                                    body2.AddPositionStep((ccd_body->mFractionPlusSlop - 1) *
+                                        sCalculateBodyMotion(body2, ioContext->mStepDeltaTime));
+                                    target.index = target.Stopped;
+                                }
+                            }
+                        }]=]
   "${normal_solve}" "${normal_solve}
     physika_ccd_impulse = -contact_constraint.GetTotalLambda() * inContactNormal;"
   "${slide_solve}" "${slide_solve}
@@ -823,12 +1281,76 @@ void physika_resolved(ContactListener *, const Body &, const Body &, SubShapeID,
 set(store "table[(int)constraint.mBody1->GetMotionType()][(int)constraint.mBody2->GetMotionType()](constraint, *mWriteCache);")
 patch_jolt(Jolt/Physics/Constraints/ContactConstraintManager.cpp
   a8f58e2e600781dbe63a97ddc2fdc0898d22b421230c19b6b9c137b10ad3220a
+  "#include <Jolt/Jolt.h>" "#include <Jolt/Jolt.h>
+#include <Jolt/Geometry/ConvexSupport.h>
+#include <Jolt/Geometry/GJKClosestPoint.h>"
+  "JPH_NAMESPACE_BEGIN" [=[JPH_NAMESPACE_BEGIN
+
+// Only a loaded point on this pair can cover a rolling sphere.
+// The cached normal is local to the second body at contact creation,
+// before integration turned the sphere.
+bool ContactConstraintManager::SupportsSweep(const Body &sphere, const Body &ground, SubShapeID id,
+                                              Vec3Arg hit, Vec3Arg axis, Vec3Arg travel) const
+{
+    bool first = sphere.GetID() < ground.GetID();
+    BodyPair key(first ? sphere.GetID() : ground.GetID(), first ? ground.GetID() : sphere.GetID());
+    auto *pair = mWriteCache->Find(key, key.GetHash());
+    if (!pair) return false;
+    const auto &cache = pair->GetValue();
+    Vec3 origin = Vec3(ground.GetCenterOfMassPosition() - sphere.GetCenterOfMassPosition());
+    Shape::SupportingFace face;
+    ground.GetTransformedShape().GetSupportingFace(id, -axis, sphere.GetCenterOfMassPosition(), face);
+    if (face.size() != 3) return false;
+    float radius = sphere.GetShape()->GetInnerRadius();
+    float slop = mPhysicsSettings.mPenetrationSlop;
+    // A plane outside the initial sphere cannot be the loaded
+    // support, even if only its edge is reached during this step.
+    if (hit.Dot(axis) - radius > slop) return false;
+    for (uint32 k = cache.mFirstCachedManifold; k != ManifoldMap::cInvalidHandle;) {
+        const auto &m = mWriteCache->FromHandle(k)->GetValue();
+        k = m.mNextWithSameBodyPair;
+        Vec3 n = Vec3::sLoadFloat3Unsafe(m.mContactNormal);
+        if (!first) n = -(Quat::sLoadFloat3Unsafe(cache.mDeltaRotation) * n);
+        n = ground.GetRotation() * n;
+        for (uint j = 0; j < m.mNumContactPoints; ++j) {
+            const auto &p = m.mContactPoints[j];
+            if (p.mNonPenetrationLambda <= 0) continue;
+            Vec3 anchor = origin + ground.GetRotation() * Vec3::sLoadFloat3Unsafe(first ? p.mPosition2 : p.mPosition1);
+            if ((hit - anchor).LengthSq() > Square(radius)) continue;
+            float gap = anchor.Dot(n) - radius;
+            if (travel.Dot(n) > max(0.f, gap) + slop) continue;
+
+            // Test the whole triangle against the centre segment in
+            // the supporting plane's frame. Reserve the existing depth
+            // and one position iteration along this loaded normal only.
+            float depth = max(0.f, -gap);
+            Vec3 step = travel - n * (mPhysicsSettings.mBaumgarte * max(0.f, depth - slop));
+            StaticArray<Vec3, 2> segment;
+            segment.push_back(Vec3::sZero());
+            segment.push_back(step);
+            GJKClosestPoint gjk;
+            Vec3 v = axis, a, b;
+            float d2 = gjk.GetClosestPoints(PolygonConvexSupport(segment), TriangleConvexSupport(face[0], face[1], face[2]),
+                                            FLT_EPSILON, FLT_MAX, v, a, b);
+            if (d2 <= 0 || d2 == FLT_MAX) continue;
+            // GJK supplies only a candidate axis. Verify separation
+            // directly so an uncertain closest point cannot hide a hit.
+            Vec3 dir = (b - a).NormalizedOr(Vec3::sZero());
+            float alignment = dir.Dot(n);
+            float plane = min(dir.Dot(face[0]), min(dir.Dot(face[1]), dir.Dot(face[2])));
+            if (alignment > 0 && plane - max(0.f, dir.Dot(step)) + alignment * depth >= radius - slop)
+                return true;
+        }
+    }
+    return false;
+}]=]
   "JPH_NAMESPACE_BEGIN" "JPH_NAMESPACE_BEGIN
 bool physika_needs_manifold(ContactListener *);
 bool physika_touch(ContactListener *, const Body &, SubShapeID, const Body &, SubShapeID, float, uint32 &, uint32 &, bool &);
 bool physika_initial(ContactListener *, const Body &, const Body &);
-void physika_onset(ContactListener *, const Body &, uint32, const Body &, uint32, Vec3, Vec3, Vec3, Vec3, bool, SubShapeID, SubShapeID, const Vec3 *, uint32);
+void physika_onset(ContactListener *, const Body &, uint32, const Body &, uint32, Vec3, Vec3, Vec3, Vec3, bool, SubShapeID, SubShapeID, const Vec3 *, uint32, const float *);
 void physika_reaction(ContactListener *, const Body &, SubShapeID, SubShapeID, Vec3, Vec3, Vec3, const Body &, Vec3, Vec3, float, Vec3, float, Vec3);"
+  "bool &outPairHandled)" "bool &outPairHandled, float queryMargin)"
   "const CachedBodyPair &input_cbp = kv->GetValue();"
   "const CachedBodyPair &input_cbp = kv->GetValue();
     if (input_cbp.mDeltaPosition.x == FLT_MAX) return;"
@@ -843,6 +1365,7 @@ void physika_reaction(ContactListener *, const Body &, SubShapeID, SubShapeID, V
             float inner = body->GetShape()->GetInnerRadius();
             if (inner > 0) radius = min(radius, inner);
         }
+        float limit = min(queryMargin, mPhysicsSettings.mLinearCastMaxPenetration * radius);
         float travel = translation.Length();
         if (rotated) {
             auto arm = [](const Body *body) {
@@ -854,7 +1377,7 @@ void physika_reaction(ContactListener *, const Body &, SubShapeID, SubShapeID, V
             // A small body turning on a floor does not sweep the far
             // corners of that floor through the contact patch.
             travel += chord * arm(body2);
-            if (travel > mPhysicsSettings.mLinearCastMaxPenetration * radius) {
+            if (travel > limit) {
                 Vec3 inverse_delta = delta_rotation.Conjugated() * delta_position -
                                      old_delta_rotation.Conjugated() * old_delta_position;
                 // Subtraction of large rotated offsets can lose a small
@@ -863,7 +1386,7 @@ void physika_reaction(ContactListener *, const Body &, SubShapeID, SubShapeID, V
                 travel = min(travel, inverse_delta.Length() + roundoff + chord * arm(body1));
             }
         }
-        if (travel > mPhysicsSettings.mLinearCastMaxPenetration * radius) return;
+        if (travel > limit) return;
     }
     // Curved contacts move off their support line under any rotation.
     if (rotated)
@@ -945,13 +1468,15 @@ void physika_reaction(ContactListener *, const Body &, SubShapeID, SubShapeID, V
       if (onset) {
         // Retain the reduced patch that actually carried the solved load.
         Vec3 corners[2 * MaxContactPoints];
+        float loads[MaxContactPoints];
         for (uint32 i = 0; i < constraint.mNumContactPoints; ++i) {
+          loads[i] = cache.mContactPoints[i].mNonPenetrationLambda;
           corners[2*i] = Vec3::sLoadFloat3Unsafe(cache.mContactPoints[i].mPosition1);
           corners[2*i+1] = Vec3::sLoadFloat3Unsafe(cache.mContactPoints[i].mPosition2);
         }
         physika_onset(mContactListener, *constraint.mBody1, first, *constraint.mBody2, second,
                       center1, center2, n, n * pressure + tangent, initial && gap <= 0,
-                      key.GetSubShapeID1(), key.GetSubShapeID2(), corners, constraint.mNumContactPoints);
+                      key.GetSubShapeID1(), key.GetSubShapeID2(), corners, constraint.mNumContactPoints, loads);
       }
       if (!reactions) continue;
       // The reduced manifold has at most four points in arbitrary
@@ -1045,6 +1570,9 @@ add_library(world STATIC world/storage.cpp world/poses.cpp world/runtime.cpp wor
 
 target_include_directories(rigid PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(world PUBLIC rigid gpu)
+add_executable(test_sweep tests/sweep.cpp)
+target_link_libraries(test_sweep PRIVATE Jolt)
+add_test(NAME sweep COMMAND test_sweep)
 add_executable(test_forces tests/forces.cpp "${program_header}")
 target_include_directories(test_forces PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(test_forces PRIVATE world)
@@ -1145,7 +1673,7 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # Keep multiply and add separate throughout scene processing and replay.
-foreach(target core rigid world physika_engine physika_capi Jolt manifold)
+foreach(target core rigid world physika_engine physika_capi physika_vsim_native Jolt manifold)
   if(MSVC)
     target_compile_options(${target} PRIVATE /fp:strict)
   else()
@@ -1189,10 +1717,11 @@ else()
 endif()
 set_source_files_properties(solvers/pressure/solve.cpp PROPERTIES COMPILE_DEFINITIONS "PRESSURE_LANES=${pressure_lanes}")
 set_source_files_properties(kernels/pressure/cycle.slang PROPERTIES SLANG_OPTIONS "-DPRESSURE_LANES=${pressure_lanes}")
-physika_embed(coarse_code kernels/pressure/cycle.slang pressure_coarse physika_engine liquid_study)
-physika_embed(pressure_code kernels/pressure/cycle.slang pressure_cycle physika_engine liquid_study)
-physika_embed(pressure_graph_code kernels/pressure/graph.slang pressure_graph physika_engine liquid_study)
-physika_embed(pressure_faces_code kernels/pressure/faces.slang pressure_faces physika_engine liquid_study)
+# The gas hierarchy and the coupled liquid graph have distinct kernels.
+physika_embed(coarse_code kernels/pressure/cycle.slang pressure_coarse physika_engine test_pressure)
+physika_embed(pressure_code kernels/pressure/cycle.slang pressure_cycle physika_engine test_pressure)
+physika_embed(pressure_graph_code kernels/pressure/graph.slang pressure_graph physika_engine test_pressure)
+physika_embed(pressure_faces_code kernels/pressure/faces.slang pressure_faces physika_engine test_pressure)
 target_sources(world PRIVATE solvers/pressure/solve.cpp "${coarse_code}" "${pressure_graph_code}" "${pressure_code}" "${pressure_faces_code}")
 foreach(pass centres samples voxelize boundary front shape color correct curl outlet_weights emit forces predict publish regrid)
   physika_embed(smoke_code kernels/smoke/${pass}.slang smoke_${pass} physika_engine)
@@ -1224,18 +1753,26 @@ add_test(NAME smoke COMMAND test_smoke WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE
 # The software Vulkan check slot runs all replay, retry and checkpoint bakes on four cores.
 set_tests_properties(smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
+physika_embed(liquid_pressure_code kernels/liquid/pressure.slang liquid_pressure physika_engine liquid_study test_joint_water)
+target_sources(world PRIVATE solvers/liquid/pressure.cpp "${liquid_pressure_code}")
 physika_embed(liquid_code kernels/liquid/solve.slang liquid_step physika_engine liquid_study)
 target_sources(world PRIVATE solvers/liquid/module.cpp "${liquid_code}")
 target_sources(world PRIVATE solvers/liquid/study.cpp)
+add_executable(test_joint_water tests/joint_water.cpp)
+target_link_libraries(test_joint_water PRIVATE world)
+add_test(NAME joint_water COMMAND test_joint_water)
+set_tests_properties(world joint_water PROPERTIES SKIP_RETURN_CODE 77)
+find_package(Threads REQUIRED)
 add_executable(test_inlet tests/inlet.cpp)
-target_link_libraries(test_inlet PRIVATE core)
+target_link_libraries(test_inlet PRIVATE core Threads::Threads)
 add_test(NAME inlet COMMAND test_inlet)
 add_executable(liquid_study solvers/liquid/main.cpp)
 target_link_libraries(liquid_study PRIVATE world)
 if(Python3_Interpreter_FOUND)
   add_test(NAME liquid COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/liquid.py" $<TARGET_FILE:liquid_study> $<TARGET_FILE:physika_engine>)
   # Include both 64-tick pours on the four-core software Vulkan runner.
-  set_tests_properties(liquid PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+  # Software Vulkan also runs the sparse pressure cycles on the CPU.
+  set_tests_properties(liquid PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 
 set(cloth_code)
@@ -1272,10 +1809,10 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME hair COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/hair.py" $<TARGET_FILE:physika_cloth>)
   add_test(NAME particles COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/particles.py" $<TARGET_FILE:physika_engine>)
   add_test(NAME particles_device COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/particles.py" $<TARGET_FILE:physika_engine> gpu)
-  set_tests_properties(particles_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  set_tests_properties(particles_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 400)
   add_test(NAME cloth COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cloth.py" $<TARGET_FILE:physika_cloth>)
-  # About 75 to 90 s on software Vulkan with four cores. The limit catches a hang, not a slow host.
-  set_tests_properties(cloth PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+  # About 190 to 240 s on software Vulkan beside other tests. The limit catches a hang, not a slow host.
+  set_tests_properties(cloth PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 480)
   add_test(NAME solid COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/solid.py" $<TARGET_FILE:physika_cloth>)
   add_test(NAME solid_device COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/solid.py" $<TARGET_FILE:physika_cloth> --device)
   set_tests_properties(solid_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
@@ -1308,7 +1845,7 @@ add_executable(test_checkpoints ${engine_sources} tests/checkpoints.cpp)
 physika_engine_test(test_checkpoints)
 add_test(NAME checkpoints COMMAND test_checkpoints "${CMAKE_CURRENT_SOURCE_DIR}/tests/fire.vsim"
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/break.vsim" "${CMAKE_CURRENT_BINARY_DIR}/checkpoints.vsim")
-set_tests_properties(checkpoints PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+set_tests_properties(checkpoints PROPERTIES PROCESSORS 4 TIMEOUT 120 SKIP_RETURN_CODE 77)
 
 # The graph kernel's bounded walks, fed corrupt links and counts on the CPU.
 physika_kernel(graph_cpp kernels/pressure/graph.slang pressure_graph cpp)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read evaluated fluid settings without modifying Fluid modifiers or their caches."""
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 import json
@@ -8,7 +9,7 @@ import re
 import bpy
 from mathutils import Vector
 from .cache import project_path
-from .dynamics import frame_position, go_to
+from .dynamics import frame_position, go_to, sample_frame
 
 
 # Empirical Blender units to the fire profile.
@@ -35,10 +36,10 @@ class Translation:
         self.properties = []
         self.blockers = []
 
-    def read(self, obj, settings, names):
+    def read(self, obj, settings, names, *, overrides=None):
         values = {}
         for key in names.split():
-            value = _value(getattr(settings, key))
+            value = _value(overrides[key] if overrides and key in overrides else getattr(settings, key))
             self.properties.append(dict(object=obj.name, property=key, value=value))
             values[key] = value
         return values
@@ -46,11 +47,11 @@ class Translation:
     def block(self, obj, key, remedy):
         self.blockers.append(dict(object=obj.name, property=key, remedy=remedy))
 
-    def domain(self, obj, d):
+    def domain(self, obj, d, *, liquid_fields=None):
         read = lambda names: self.read(obj, d, names)
         if d.domain_type == "LIQUID":
             from .manta_liquid import domain_settings
-            values = domain_settings(self, obj, d)
+            values = domain_settings(self, obj, d, liquid_fields)
         else:
             values = read("domain_type resolution_max use_adaptive_domain use_noise use_guide "
                       "cache_frame_start cache_frame_end cache_frame_offset time_scale "
@@ -105,12 +106,20 @@ class Translation:
             return values
         lo, hi = [Vector([fn(v[i] for v in corners) for i in range(3)]) for fn in (min, max)]
         if any(matrix[i][j] != 0 for i in range(3) for j in range(3) if i != j):
-            self.block(obj, "matrix_world", "Apply domain rotation and use an axis-aligned box.")
+            if obj.parent:
+                remedy = (f"The domain must line up with the world axes. Check the rotation of its parent "
+                          f"‘{obj.parent.name}’. To detach the domain, select it and use Object > Parent > "
+                          "Clear Parent, then Object > Clear > Rotation.")
+            else:
+                remedy = ("The domain is rotated. In Object Mode, select it and use Object > Clear > Rotation.")
+            if obj.constraints:
+                remedy += " Check any constraints that rotate the domain."
+            self.block(obj, "matrix_world", remedy)
         if any(x <= 0 for x in hi-lo):
             self.block(obj, "dimensions", "Give the domain positive dimensions on all axes.")
         scale = values.get("noise_scale", 1)
         length = max(hi-lo)
-        values.update(bounds=[list(lo), list(hi)], voxel=length/(d.resolution_max*scale))
+        values.update(bounds=[list(lo), list(hi)], voxel=length/(values["resolution_max"]*scale))
         if d.domain_type == "LIQUID":
             values["viscosity"] = d.viscosity_base*10.**(-d.viscosity_exponent) if d.use_diffusion else 0.
             if d.use_viscosity:
@@ -216,14 +225,34 @@ def fluid_field(item, d, report=None):
     return values
 
 
-def inspect_domain(context, domain):
+class _Member(dict):
+    """Keep the original object through export, outside the JSON report."""
+
+    def __init__(self, item, settings):
+        super().__init__(object=item.name, **settings)
+        self.owner = item.original
+
+
+def same_members(left, right):
+    return [item.owner for item in left] == [item.owner for item in right]
+
+
+def collection_members(group):
+    # Local and library objects may share a name. Evaluated objects
+    # and their originals must select the same sources.
+    return {item.original.session_uid for item in group.all_objects} if group else None
+
+
+def inspect_domain(context, domain, *, liquid_fields=None):
     graph = context.evaluated_depsgraph_get()
     report = Translation(graph)
     obj = domain.evaluated_get(graph)
     mod, = [m for m in obj.modifiers if m.type == "FLUID" and m.fluid_type == "DOMAIN"]
     d = mod.domain_settings
-    settings = report.domain(obj, d)
+    settings = report.domain(obj, d, liquid_fields=liquid_fields)
     flows, effectors, forces = [], [], []
+    sources = collection_members(d.fluid_group)
+    obstacles = collection_members(d.effector_group)
     for item in sorted(graph.objects, key=lambda ob: ob.name_full):
         field = fluid_field(item, d, report)
         if field:
@@ -240,8 +269,8 @@ def inspect_domain(context, domain):
             if m.type != "FLUID" or m.fluid_type not in {"FLOW", "EFFECTOR"}:
                 continue
             flow = m.fluid_type == "FLOW"
-            group = d.fluid_group if flow else d.effector_group
-            if group and item.name not in group.all_objects:
+            members = sources if flow else obstacles
+            if members is not None and item.original.session_uid not in members:
                 continue
             if not m.show_render or not m.show_viewport:
                 if m.show_render != m.show_viewport:
@@ -258,25 +287,30 @@ def inspect_domain(context, domain):
                     values = flow_settings(report, item, m.flow_settings, settings.get("voxel", 0))
                 else:
                     values = report.flow(item, m.flow_settings, settings.get("voxel", 0)*settings.get("noise_scale", 1))
-                flows.append(dict(object=item.name, **values))
+                flows.append(_Member(item, values))
             else:
                 effector = report.effector(item, m.effector_settings, d.use_guide and d.guide_source == "EFFECTOR")
                 if effector["effector_type"] == "GUIDE" and (not d.use_guide or d.guide_source != "EFFECTOR"):
                     effector["target"] = "ignored, enable Effector guiding on this domain"
-                effectors.append(dict(object=item.name, **effector))
+                effectors.append(_Member(item, effector))
     if d.domain_type == "GAS" and len(flows) > 1:
         # Blender writes inlet heat in collision-relation order. Renaming
         # one of two overlapping emitters must not switch the winner.
         objects = d.fluid_group.all_objects if d.fluid_group else context.view_layer.objects
-        order = {item.name: i for i, item in enumerate(objects)}
-        flows.sort(key=lambda flow: order.get(flow["object"], len(order)))
-    if not flows:
+        order = {item.original.session_uid: i for i, item in enumerate(objects)}
+        flows.sort(key=lambda flow: order.get(flow.owner.session_uid, len(order)))
+    if not flows and d.domain_type == "GAS":
         report.block(obj, "fluid_group", "Include at least one flow in the domain collection.")
+    result = dict(frame=context.scene.frame_current, object=obj.name, domain=settings,
+                  flows=flows, effectors=effectors, forces=forces, properties=report.properties, blockers=report.blockers)
     if d.domain_type == "LIQUID":
-        from .manta_liquid import validate
+        from .manta_liquid import step_notice, validate
         validate(report, obj, settings, flows, effectors)
-    return dict(frame=context.scene.frame_current, object=obj.name, domain=settings,
-                flows=flows, effectors=effectors, forces=forces, properties=report.properties, blockers=report.blockers)
+        notice = step_notice(settings["use_adaptive_timesteps"], settings["cfl_condition"],
+                             settings["timesteps_min"], settings["timesteps_max"])
+        if notice:
+            result["step_notice"] = notice
+    return result
 
 
 _TARGETS = {
@@ -348,7 +382,7 @@ def write_report(report, path):
 
 
 def playback(scene):
-    return (o for o in scene.objects if o.type == "VOLUME" and "physika_domain" in o
+    return (o for o in scene.objects if o.type == "VOLUME" and "physika_mist" not in o and "physika_domain" in o
             and "physika_domain_hidden" in o and "physika_domain_hide_render" in o)
 
 
@@ -480,16 +514,22 @@ def install_volume(scene, domain, first_file, first, last):
         raise
 
 
-def install_playback(scene, domain, obj, outputs, retire, frames=None, *, visibility=None, register=None):
+def install_playback(*args, **kwargs):
+    with replacing_playback(*args, **kwargs) as obj:
+        return obj
+
+
+@contextmanager
+def replacing_playback(scene, domain, obj, outputs, retire, frames=None, *, visibility=None, register=None):
     """Swap playback and remember the source visibility on each view layer."""
     from . import dust
     previous = [o for o in outputs(scene) if o.get("physika_domain") == domain]
     if outputs is playback:
-        from .liquid import generated, retire as retire_water
+        from .liquid import generated, is_generated, retire as retire_water
         previous.extend(o for o in generated(scene) if o.get("physika_domain")==domain)
         def retire(old):
-            water = [pair for pair in old if pair[0].type == "MESH"]
-            dust.retire([pair for pair in old if pair[0].type == "VOLUME"])
+            water = [pair for pair in old if is_generated(pair[0])]
+            dust.retire([pair for pair in old if not is_generated(pair[0])])
             retire_water(water)
     objects = frames or [obj]
     for frame in objects:
@@ -552,8 +592,10 @@ def install_playback(scene, domain, obj, outputs, retire, frames=None, *, visibi
             if register:
                 register(domain, obj, {key: obj[key] for key in (
                     "physika_domain_hidden", "physika_domain_hide_render", "physika_domain_hide_viewport")})
+            # Validate and detach every old link before the caller frees
+            # a native cache. A failed switch relinks the previous playback.
+            yield obj
         dust.cleanup(retire, links)
-        return obj
     except BaseException:
         domain.hide_viewport, domain.hide_render = viewport, render
         for old, layer, hidden in eyes:
@@ -571,10 +613,11 @@ def guide_sample(item, e, d, writer, previous, pitch, fps):
     mesh = item.data
     triangles = np.asarray([t.vertices[:] for t in mesh.loop_triangles], dtype=np.int32)
     vertices = np.asarray([item.matrix_world @ v.co for v in mesh.vertices], dtype="<f4")
-    old, topology = previous.get(item.name, (vertices, triangles))
+    uid = item.original.session_uid
+    old, topology = previous.get(uid, (vertices, triangles))
     if not len(triangles) or old.shape != vertices.shape or not np.array_equal(topology, triangles):
         raise ValueError(f"{item.name}: use a nonempty guide with fixed triangle topology.")
-    previous[item.name] = vertices, triangles
+    previous[uid] = vertices, triangles
     velocity = (vertices-old)*(fps*e.velocity_factor*d.guide_vel_factor/d.time_scale)
     data = np.concatenate((vertices[triangles], velocity[triangles]), axis=1)
     key = tuple(np.frombuffer(bytes.fromhex(writer.asset(data.tobytes())), "<u4"))
@@ -617,7 +660,7 @@ def parent_sample(d, writer, frame, lower, extent, fps):
             max(1.,fps), fps/max(.01,d.guide_alpha), 1., 0., 0., pitch, 0.)
 
 
-def sample_fields(domain, graph, frame, writer, previous, origin):
+def sample_fields(domain, graph, frame, writer, previous, origin, copies, *, resolution=None):
     from .fields import field_sample
     obj = domain.evaluated_get(graph)
     d = next(m.domain_settings for m in obj.modifiers if m.type == "FLUID" and m.fluid_type == "DOMAIN")
@@ -627,8 +670,14 @@ def sample_fields(domain, graph, frame, writer, previous, origin):
     corners = [obj.matrix_world @ v.co for v in obj.original.data.vertices]
     lower = [min(v[i] for v in corners) for i in range(3)]
     extent = max(max(v[i] for v in corners)-lower[i] for i in range(3))
+    pitch = extent / (d.resolution_max if resolution is None else resolution)
     rows = []
+    guides = collection_members(d.effector_group) if d.use_guide else None
     for item in sorted(graph.objects, key=lambda ob: ob.name_full):
+        # A DEFORM prefix is a temporary mesh sampler. Its original
+        # already contributes any force field and guide to the domain.
+        if item.original in copies:
+            continue
         if fluid_field(item, d):
             source = item.original
             row = field_sample(graph, (source, source, None, None), writer, d.effector_weights,
@@ -636,13 +685,13 @@ def sample_fields(domain, graph, frame, writer, previous, origin):
             rows.append((0,*row[1:]))
         if not d.use_guide or d.guide_source != "EFFECTOR":
             continue
-        if d.effector_group and item.name not in d.effector_group.all_objects:
+        if guides is not None and item.original.session_uid not in guides:
             continue
         for m in item.modifiers:
             if m.type == "FLUID" and m.fluid_type == "EFFECTOR" and m.show_viewport:
                 e = m.effector_settings
                 if e.effector_type == "GUIDE" and e.use_effector:
-                    rows.append(guide_sample(item, e, d, writer, previous, extent/d.resolution_max, fps))
+                    rows.append(guide_sample(item, e, d, writer, previous, pitch, fps))
     if frame > writer.first:
         if d.use_guide and d.guide_source == "DOMAIN":
             rows.append(parent_sample(d, writer, frame, lower, extent, fps))
@@ -674,15 +723,88 @@ def _liquid_box(mesh):
     return half if len(planes)==6 else None
 
 
+def _same_geometry(original, current):
+    import numpy as np
+    if original is None or current is None:
+        return original is current
+    kind, params = original
+    other, values = current
+    x, y = params.get("data", ()), values.get("data", ())
+    if kind != other or np.shape(x) != np.shape(y):
+        return False
+    # Active mesh inertia includes loose vertices too.
+    if ("mean_square" in params) != ("mean_square" in values):
+        return False
+    if "mean_square" in params and not np.allclose(params["mean_square"], values["mean_square"], atol=0):
+        return False
+    if kind in {"MESH", "CONVEX_HULL"}:
+        # Bound local roundoff by the span even for off-centre meshes.
+        points = np.asarray(x).reshape(-1, 3)
+        return np.allclose(points, np.asarray(y).reshape(-1, 3),
+                           rtol=0, atol=np.ptp(points, axis=0)*1.e-5)
+    return np.allclose(x, y, atol=0)
+
+
+def _same_proxy_scale(obstacle, original, current):
+    # The evaluated relative scale already includes constraints and
+    # cancelling parents. Allow float32 rotation/decomposition noise,
+    # then bound actual movement by mesh span, not distance to origin.
+    import numpy as np
+    if np.array_equal(original, current):
+        return True
+    points = np.asarray(obstacle[1]["data"]).reshape(-1, 3)
+    return np.allclose(points*original, points*current, rtol=4*np.finfo(np.float32).eps,
+                       atol=np.ptp(points, axis=0)*np.abs(original)*1.e-5)
+
+
+def _same_parts(original, current):
+    # Composition and inversion of Blender matrices round to float32.
+    # Compare local dimensions and transforms before encoding shape hashes.
+    import numpy as np
+    if len(original) != len(current):
+        return False
+    for a, b in zip(original, current):
+        if (not _same_geometry(a["shape"], b["shape"])
+                or not np.allclose(a["P"], b["P"], atol=1.e-6)
+                or not np.allclose(a["scale"], b["scale"], atol=0)
+                or min(np.linalg.norm(np.subtract(a["orient"], b["orient"])),
+                       np.linalg.norm(np.add(a["orient"], b["orient"]))) > 1.e-5):
+            return False
+    return True
+
+
+def _only_joint_users(scene, receivers, joints):
+    """A parent, driver or Copy Location target can feed another sampled track."""
+    drivers = scene.animation_data.drivers if scene.animation_data else ()
+    if any(t.id in receivers for d in drivers for v in d.driver.variables for t in v.targets):
+        return False
+    links = set(joints)
+    for body, users in bpy.data.user_map(subset=receivers).items():
+        for user in users:
+            if user == scene or isinstance(user, bpy.types.Collection):
+                continue
+            # A joint can also use its endpoint a second time, e.g. as a parent.
+            if user not in links or user.user_of_id(body) != 1:
+                return False
+    # Geometry Nodes and instances can read the bodies through a collection.
+    groups = {c for c in bpy.data.collections if any(o in receivers for o in c.all_objects)}
+    for group, users in bpy.data.user_map(subset=groups).items():
+        for user in users:
+            if (isinstance(user, bpy.types.NodeTree) or isinstance(user, bpy.types.Object) and
+                    (user.instance_collection == group or any(m.type == 'NODES' for m in user.modifiers))):
+                return False
+    return True
+
+
 def export_colliders(context, objects, records, first, last, path, *, sample=None, time_scale=1., tank=None,
                      domain=None):
-    """Write animated passive meshes through the existing piece and pose tables.
+    """Write tracked obstacles and coupled liquid receivers to the piece table.
 
-    No Blender rigid bodies, point cache or playback slots are created.
+    Coupled liquid records the existing rigid cache slots for playback.
     """
     from types import SimpleNamespace
     import numpy as np
-    from .export import Track, mat_rows, mesh_geometry, pose_sample
+    from .export import ScaleTrack, Track, mat_rows, mesh_geometry, pose_sample
     from .records import Writer
 
     scene = context.scene
@@ -692,83 +814,314 @@ def export_colliders(context, objects, records, first, last, path, *, sample=Non
     # so cache frame one receives its own emission interval.
     liquid = bool(records) and all(r["kind"]=="liquid" for r in records)
     start = first - 1 if records and not liquid else first
-    writer = Writer(scene, [], objects, [], records, start, last)
+    from .export import compound_leaves, deform_source, environment, geometry, material, joint_values, step_seconds, world_members
+    receivers = set()
+    animated = {}
+    slots = []
+    effectors = set(objects)
+    rigid = set()
+    children = {}
+    if tank:
+        from .manta_liquid import receiver
+        receivers = {o for o in objects if o != tank[0] and receiver(o)}
+    world = scene.rigidbody_world
+    joints = []
+    external = []
+    optional = set()
+    stepping = (1, 1)
+    if receivers:
+        if not world or not world.enabled or not world.collection:
+            raise ValueError("Enable the rigid world to bake active liquid effectors")
+        if world.time_scale != time_scale:
+            raise ValueError("Match liquid and rigid time scales for a coupled bake")
+        members, locks, slots, compound = world_members(world.collection)
+        roots = set(members) - compound - {tank[0]}
+        if not receivers <= roots:
+            raise ValueError("Include active liquid effectors in the rigid world")
+        if receiver(tank[0]):
+            raise ValueError("Keep the liquid domain separate from dynamic rigid bodies")
+        if any(o.rigid_body.collision_shape == "COMPOUND" or o in locks for o in receivers):
+            raise ValueError("Coupled liquid requires unlocked simple active effectors")
+        receivers = {o for o in roots if receiver(o)}
+        if any(o.parent for o in receivers):
+            raise ValueError("Coupled liquid requires unparented dynamic rigid bodies")
+        for ob in world.collection.all_objects:
+            if ob in compound and ob.rigid_body:
+                children.setdefault(ob.parent, []).append(ob)
+        # Playback includes every Active slot, even the domain. Keep disabled
+        # bodies out of contacts and prescribed effectors on their fluid
+        # geometry unless a joint requires their rigid shape.
+        animated = {o: Track(last-first+1) for o in slots
+                    if o.rigid_body and o.rigid_body.type == "ACTIVE" and o not in receivers}
+        rigid = {o for o in roots if o not in animated or (o not in effectors and o.rigid_body.enabled)}
+        stepping = world.substeps_per_frame, world.solver_iterations
+        for link in world.constraints.all_objects if world.constraints else ():
+            c = link.rigid_body_constraint
+            if c and (c.object1 in receivers or c.object2 in receivers):
+                if c.object1 == c.object2 or c.object1 not in roots or c.object2 not in roots:
+                    external.append(link)
+                else:
+                    joints.append(link)
+                    optional.update({c.object1, c.object2} - rigid)
+        objects = sorted(effectors | rigid | optional, key=lambda ob: ob.name_full)
+    # Even a frame handler can turn a support on. Collect its samples in
+    # this pass, then assign piece IDs only to bodies used by the shot.
+    writer = Writer(scene, slots, None, None, records, start, last)
     passive = SimpleNamespace(type="PASSIVE", kinematic=True, use_start_deactivated=False,
                               use_deactivation=False, use_margin=False, collision_margin=0.,
                               deactivate_linear_velocity=0., deactivate_angular_velocity=0.)
+    anchors = {}
+    enabled = set()
+    joint_samples = {}
+    initial = {}
+    resize = []
+    errors = {}
     tracks = {o: Track(last-start+1) for o in objects}
     assets = {}
+    scales = {}
     previous = {}
+    copies, sources = [], {}
+
+    def collider(obj, item, solid):
+        matrix = item.matrix_world
+        if tank:
+            matrix = matrix.copy()
+            matrix.translation = [x-o for x,o in zip(matrix.translation,tank[1]["origin"])]
+        xf = mat_rows(matrix)
+        axes = matrix.to_3x3().normalized()
+        if any(abs(axes.col[i].dot(axes.col[j])) > 1e-5 for i in range(3) for j in range(i)):
+            raise ValueError(f"{obj.name}: apply shear before importing frame {frame}")
+        if item.type != "MESH":
+            raise ValueError(f"{obj.name}: convert the flow or obstacle to a mesh")
+        receiving = obj in receivers
+        if receiving and not receiver(item):
+            raise ValueError(f"{obj.name}: changing rigid mode during a coupled bake")
+        if obj not in effectors:
+            # Only the rigid shape changes size. There is no fluid
+            # surface to compare against the first frame.
+            if frame == start:
+                scales[obj] = ScaleTrack(item)
+                if scales[obj].shape == 'BOX' and 0 in scales[obj].start:
+                    resize.append((frame, obj, [int(bool(s)) for s in scales[obj].start]))
+            else:
+                size = scales[obj].sample(obj, frame, item)
+                if size is not None:
+                    resize.append((frame, obj, size))
+                return matrix
+        half = _liquid_box(item.data) if liquid and tank else None
+        fluid = None
+        mesh_scale = (1, 1, 1)
+        direct = None
+        if solid:
+            rb = obj.rigid_body
+            kind = "CONVEX_HULL" if rb.collision_shape == "CONE" else rb.collision_shape
+            scale = np.asarray(xf[7:])
+            if kind == "BOX" and obj in scales and 0 in scales[obj].start:
+                shape, params = scales[obj].box_hull()
+                xf[7:] = [1, 1, 1]
+            else:
+                shape, params = geometry(obj, kind, xf, sources[obj].evaluated_get(graph), obj.name, {})
+            if obj not in effectors:
+                fluid = "EMPTY", {}
+            else:
+                # Rigid primitives absorb some or all of the scale.
+                # Keep the evaluated effector in the same body frame.
+                relative = scale / xf[7:]
+                if half is not None:
+                    fluid = "BOX", dict(data=tuple(half*abs(relative)))
+                else:
+                    _, mesh = mesh_geometry(item.data, "MESH", xf.copy(), obj.name, "PASSIVE")
+                    mesh_scale = relative
+                    # Unconstrained local scale is exact even for
+                    # changes smaller than matrix rounding error.
+                    # Bone, vertex and curve attachment can change
+                    # independently of the parent object matrix.
+                    ordinary = not item.parent or (item.parent_type == 'OBJECT' and item.parent.type != 'CURVE')
+                    if ordinary and not any(not c.mute and c.influence for c in item.constraints):
+                        basis = (tuple(np.asarray(item.parent.matrix_world.to_3x3()).flat)
+                                 if item.parent else ())
+                        direct = basis, tuple(np.multiply(item.scale, item.delta_scale, dtype=np.float32))
+                    fluid = "MESH", mesh
+        elif half is not None:
+            shape,params = "BOX",dict(data=half)
+        elif liquid and not tank:
+            # Named box studies supply world-space box tracks.
+            # Keep the original analytic primitive and origin offset.
+            from .liquid import _box
+            from mathutils import Matrix
+            centre,half = _box(item)
+            matrix = Matrix.Translation(centre)
+            xf = mat_rows(matrix)
+            shape,params = "BOX",dict(data=tuple(map(float,half)))
+        else:
+            shape, params = mesh_geometry(item.data, "MESH", xf, obj.name, "PASSIVE")
+        leaves = (compound_leaves(lambda k, data: (k, data), graph, obj, item, children, sources, {})
+                  if shape == "COMPOUND" else [])
+        if frame == start:
+            assets[obj, solid] = xf[7:], (shape, params), fluid, leaves, mesh_scale, direct
+            # Bake scale once. A rotating off-centre mesh can move
+            # many local ulps under transform decomposition alone.
+            if fluid is not None and fluid[0] == "MESH":
+                data = fluid[1]["data"].copy()
+                data.reshape(-1, 3)[:] *= mesh_scale
+                fluid = "MESH", dict(data=data)
+            # Keep signed scale for animation checks. Only the body
+            # dimensions of a centered box are reflection invariant.
+            if shape=="BOX":
+                xf[7:] = [abs(v) for v in xf[7:]]
+            rb = obj.rigid_body if solid else passive
+            mask = (1 << 20)-1 if receivers else 0
+            properties = (1., 0., 0., 0., 0.)
+            if rb is not passive:
+                mask = sum(1 << i for i, enabled in enumerate(rb.collision_collections) if enabled)
+                properties = material(rb)
+                # Frame handlers can also change margin and sleep settings.
+                rb = SimpleNamespace(**{name: getattr(rb, name) for name in vars(passive)})
+            initial[obj, solid] = rb, xf, (shape, params), leaves, fluid, mask, properties
+        else:
+            scale, original, obstacle, parts, old_mesh_scale, old_direct = assets[obj, solid]
+            # Local units are arbitrary. An absolute tolerance can
+            # hide a reflection of a large mesh with tiny scale.
+            if (not np.allclose(scale, xf[7:], atol=0) or not _same_geometry(original, (shape, params))
+                    or (direct and old_direct and direct[0] == old_direct[0] and direct[1] != old_direct[1])
+                    or not np.allclose(old_mesh_scale, mesh_scale, atol=0)
+                    or (obstacle and obstacle[0]=="MESH" and not _same_proxy_scale(
+                        obstacle, np.multiply(scale, old_mesh_scale), np.multiply(xf[7:], mesh_scale)))
+                    or not _same_geometry(obstacle, fluid) or not _same_parts(parts, leaves)):
+                raise ValueError(f"{obj.name}: apply scale and bake deformation before importing frame {frame}")
+        return matrix
+
+    # A retry samples authored motion behind the baked cache. On a first
+    # bake, skip Bullet where no prescribed Active track or other object
+    # needs the native motion. Blender can crash in that preview, as it
+    # rebuilds the shape of an edited, animated body on every frame without
+    # waiting for its mesh. It can also delete joints after their bodies.
+    paused = receivers and (world.point_cache.is_baked or
+                            (not animated and _only_joint_users(scene, receivers, joints)))
+    if paused:
+        world.enabled = False
     try:
+        sampled = current[0] if current == (first, 0.) else None
         for frame in range(start, last+1):
-            go_to(scene, max(first, frame))
+            target = max(first, frame)
+            sample_frame(scene, target, sampled)
+            sampled = target
             graph = context.evaluated_depsgraph_get()
+            if frame == start and receivers:
+                sources = {o: deform_source(o, scene, graph, copies) for o in members}
+                if copies:
+                    graph.update()
             evaluated = graph.scene_eval
             gravity = list(evaluated.gravity) if evaluated.use_gravity else [0.]*3
             if sample and frame >= first:
                 sample(frame, graph)
             if domain is not None:
                 gravity = sample_fields(domain, graph, frame, writer, previous,
-                                        tank[1]["origin"] if tank else (0.,)*3)
-            writer.world(frame, gravity, time_scale, (1, 1))
-            for order, obj in enumerate(objects):
-                item = obj.evaluated_get(graph)
+                                        tank[1]["origin"] if tank else (0.,)*3, set(copies),
+                                        resolution=tank[1]["resolution_max"] if tank else None)
+            if receivers and not np.allclose(gravity, environment(evaluated)[0]):
+                raise ValueError("Match effective liquid and rigid gravity for a coupled bake")
+            if receivers:
+                clock = evaluated.rigidbody_world
+                if (clock.time_scale != time_scale or
+                        (clock.substeps_per_frame, clock.solver_iterations) != stepping):
+                    raise ValueError(f"Coupled liquid requires constant rigid timing and iterations (frame {frame})")
+                for obj, track in animated.items():
+                    item = obj.evaluated_get(graph)
+                    if receiver(item):
+                        raise ValueError(f"{obj.name}: changing rigid mode during a coupled bake")
+                    track.add(frame-first, item.matrix_world, 1)
+                for link in external:
+                    if link.evaluated_get(graph).rigid_body_constraint.enabled:
+                        raise ValueError(f"{link.name}: both joint ends need distinct bodies in the rigid world (frame {frame})")
+            writer.world(frame, gravity, time_scale, stepping)
+            for obj in objects:
                 if tank and obj == tank[0]:
-                    from .manta_liquid import walls
                     from mathutils import Matrix
-                    if frame == start:
-                        writer.body(obj, order, passive, 1, False, mat_rows(Matrix.Identity(4)),
-                                    walls(writer, tank[1]), 0, 0, (1., 0., 0., 0., 0.), None)
-                        writer.poses[writer.piece(obj)] = tracks[obj], None
                     tracks[obj].add(frame-start, Matrix.Identity(4), 1)
                     continue
-                matrix = item.matrix_world
-                if tank:
-                    matrix = matrix.copy()
-                    matrix.translation = [x-o for x,o in zip(matrix.translation,tank[1]["origin"])]
-                xf = mat_rows(matrix)
-                axes = matrix.to_3x3().normalized()
-                if any(abs(axes.col[i].dot(axes.col[j])) > 1e-5 for i in range(3) for j in range(i)):
-                    raise ValueError(f"{obj.name}: apply shear before importing frame {frame}")
-                if item.type != "MESH":
-                    raise ValueError(f"{obj.name}: convert the flow or obstacle to a mesh")
-                half = _liquid_box(item.data) if liquid and tank else None
-                if half is not None:
-                    shape,params = "BOX",dict(data=half)
-                elif liquid and not tank:
-                    # Named box studies supply world-space box tracks.
-                    # Keep the original analytic primitive and origin offset.
-                    from .liquid import _box
-                    from mathutils import Matrix
-                    centre,half = _box(item)
-                    matrix = Matrix.Translation(centre)
-                    xf = mat_rows(matrix)
-                    shape,params = "BOX",dict(data=tuple(map(float,half)))
+                item = obj.evaluated_get(graph)
+                if obj in optional:
+                    # Until engagement a wet support may need only its
+                    # fluid proxy. A never-used dry shape cannot veto it.
+                    matrix = item.matrix_world
+                    for solid in ((True, False) if obj in effectors else (True,)):
+                        if (obj, solid) not in errors:
+                            try:
+                                matrix = collider(obj, item, solid)
+                            except ValueError as exc:
+                                errors[obj, solid] = exc.with_traceback(None)
                 else:
-                    shape, params = mesh_geometry(item.data, "MESH", xf, obj.name, "PASSIVE")
+                    matrix = collider(obj, item, obj in rigid)
+                if obj not in receivers:
+                    tracks[obj].add(frame-start, matrix, 1)
+
+            for link in joints:
+                item = link.evaluated_get(graph)
+                settings = joint_values(item, step_seconds(evaluated))
+                if item.rigid_body_constraint.enabled:
+                    enabled.add(link)
                 if frame == start:
-                    assets[obj] = xf[7:], params["data"]
-                    # Keep signed scale for animation checks. Only the body
-                    # dimensions of a centered box are reflection invariant.
-                    if shape=="BOX":
-                        xf[7:] = [abs(v) for v in xf[7:]]
-                    writer.body(obj, order, passive, 1, False, xf, writer.shape(shape, params),
-                                0, 0, (1., 0., 0., 0., 0.), None)
-                    writer.poses[writer.piece(obj)] = tracks[obj], None
-                else:
-                    scale, vertices = assets[obj]
-                    # Local units are arbitrary. An absolute tolerance can
-                    # hide a reflection of a large mesh with tiny scale.
-                    if not np.allclose(scale, xf[7:], atol=0) or not np.array_equal(vertices, params["data"]):
-                        raise ValueError(f"{obj.name}: apply scale and bake deformation before importing frame {frame}")
-                tracks[obj].add(frame-start, matrix, 1)
+                    anchor = mat_rows(item.matrix_world)
+                    anchor[:3] = [x-o for x,o in zip(anchor,tank[1]["origin"])]
+                    anchor[7:] = [1., 1., 1.]
+                    c = link.rigid_body_constraint
+                    anchors[link] = c.type, c.object1, c.object2, anchor, link.get("physika_bond_area", 0.)
+                    joint_samples[link] = []
+                if not joint_samples[link] or joint_samples[link][-1][1] != settings:
+                    joint_samples[link].append((frame, settings))
+
+        active = []
+        for link in joints:
+            _, a, b, _, _ = anchors[link]
+            if link in enabled or (a in receivers and b in receivers):
+                active.append(link)
+                rigid.update((a, b))
+        objects = [o for o in objects if o in effectors or o in rigid]
+        writer.bind(scene, slots, objects, active)
+        for order, obj in enumerate(objects):
+            receiving = obj in receivers
+            if tank and obj == tank[0]:
+                from .manta_liquid import walls
+                writer.body(obj, order, passive, 1, False, mat_rows(Matrix.Identity(4)),
+                            walls(writer, tank[1]), (1 << 20)-1, 0, (1., 0., 0., 0., 0.), None)
+            else:
+                solid = obj in rigid
+                if (obj, solid) in errors:
+                    raise errors[obj, solid]
+                rb, xf, (shape, params), leaves, fluid, mask, properties = initial[obj, solid]
+                if obj in scales and scales[obj].collapsed:
+                    shape, params = scales[obj].box_hull()
+                if fluid is not None:
+                    fluid = writer.shape(*fluid)
+                encoded = [dict(part, shape=writer.shape(*part["shape"])) for part in leaves]
+                collision = writer.shape(shape, params, encoded)
+                writer.body(obj, order, rb, int(not receiving), False,
+                            xf, collision, mask, locks.get(obj, 0) if receiving else 0, properties, None,
+                            fluid=fluid if fluid != collision else None)
+            if not receiving:
+                writer.poses[writer.piece(obj)] = tracks[obj], None
+        for frame, obj, size in resize:
+            if obj in rigid:
+                writer.sample(frame, "resize", writer.piece(obj), size)
+        for index, link in enumerate(active):
+            kind, a, b, anchor, area = anchors[link]
+            samples = joint_samples[link]
+            writer.joint(link, index, kind, a, b, anchor, samples[0][1], area)
+            for frame, settings in samples[1:]:
+                writer.sample(frame, "joint", writer.link(link), *settings)
         for record in records:
             if "flows" in record and not record["flows"]:
                 raise ValueError("Enable a flow for at least one simulation interval.")
             order = {key:i for i,key in enumerate(record["targets"])}
             record.get("flows", []).sort(key=lambda f: order[f["target"]])
         writer.write(path, pose_sample)
+        return [o for o in slots if o in receivers], animated
     finally:
+        if paused:
+            world.enabled = True
+        for duplicate in copies:
+            bpy.data.objects.remove(duplicate, do_unlink=True)
         go_to(scene, current[0], subframe=current[1])
 
 
@@ -807,7 +1160,16 @@ def corner_mask(obj, settings, bounds):
     return weights
 
 
-def bake_domain(context, domain, engine):
+def bake_domain(context, domain, engine, *, liquid_fields=None, recover=False):
+    steps = domain_steps(context, domain, engine, liquid_fields=liquid_fields, recover=recover)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def domain_steps(context, domain, engine, *, liquid_fields=None, job=None, recover=False):
     from . import worker
     import tempfile
     from . import intent_v2, schema
@@ -823,17 +1185,43 @@ def bake_domain(context, domain, engine):
     report_path = folder / "translation.json"
     original = frame_position(scene)
     visible = modifier.show_viewport
+    hidden = liquid and domain.hide_viewport and any(
+        o.get("physika_domain") == domain and o.get("physika_first")
+        and not o.get("physika_domain_hide_viewport", True) for o in scene.objects)
+    eye = hidden and domain.name in context.view_layer.objects and domain.hide_get()
+    def restored():
+        nonlocal visible, hidden, original
+        if original is None:
+            return
+        try:
+            go_to(scene, original[0], subframe=original[1])
+        finally:
+            if hidden:
+                if eye:
+                    domain.hide_set(True)
+                domain.hide_viewport = True
+            if visible:
+                modifier.show_viewport = True
+            original = None
+
     try:
         # Evaluating the Replay modifier while sampling animated flows would
         # also simulate Mantaflow. We only read the cage and evaluated settings.
         if visible:
             modifier.show_viewport = False
+        # A hidden cage can have an unevaluated (identity) matrix after
+        # opening a saved partial bake. Evaluate the authored cage again.
+        if hidden:
+            domain.hide_viewport = False
+            if eye:
+                domain.hide_set(False)
         first = modifier.domain_settings.cache_frame_start
-        go_to(scene, first)
-        report = inspect_domain(context, domain)
+        sample_frame(scene, first, None)
+        report = inspect_domain(context, domain, liquid_fields=liquid_fields)
         if liquid:
             from .manta_liquid import bake
-            return bake(context, domain, engine, report, report_path)
+            return (yield from bake(context, domain, engine, report, report_path,
+                                    liquid_fields=liquid_fields, job=job, recover=recover, restored=restored))
         d = report["domain"]
         last = d["cache_frame_end"]
         def block(name, key, remedy):
@@ -869,8 +1257,8 @@ def bake_domain(context, domain, engine):
         if report["blockers"]:
             b = report["blockers"][0]
             raise ValueError(f"{b['object']}.{b['property']} — {b['remedy']} See {report_path}")
-        flows = [scene.objects[f["object"]] for f in report["flows"]]
-        obstacles = [scene.objects[e["object"]] for e in report["effectors"] if e["use_effector"] and e["effector_type"] == "COLLISION"]
+        flows = [f.owner for f in report["flows"]]
+        obstacles = [e.owner for e in report["effectors"] if e["use_effector"] and e["effector_type"] == "COLLISION"]
         sources = Sources(scene, len(flows))
         keys = [sources(o) for o in flows]
         # Blender burns the whole fuel population without an air mixing delay.
@@ -933,13 +1321,13 @@ def bake_domain(context, domain, engine):
         # interval per continuous inflow and a single event for geometry.
         templates, row["flows"] = row["flows"], []
         live = {}
-        def sample_frame(frame, graph):
+        def sample_flows(frame, graph):
             if frame != first:
                 current = inspect_domain(context, domain)
                 for group in ("domain", "effectors", "flows"):
                     old = [report[group]] if group=="domain" else report[group]
                     new = [current[group]] if group=="domain" else current[group]
-                    if len(old)!=len(new):
+                    if group != "domain" and not same_members(old, new):
                         raise ValueError(f"{domain.name}.{group} — Keep the collection membership fixed.")
                     for a, b in zip(old, new, strict=True):
                         for prop in a.keys() | b.keys():
@@ -1008,7 +1396,7 @@ def bake_domain(context, domain, engine):
             with worker.Request(engine, "export", "flows", dst) as process:
                 try:
                     export_colliders(context, flows+obstacles, [row], first, last, src,
-                                     sample=sample_frame, time_scale=d["time_scale"], domain=domain)
+                                     sample=sample_flows, time_scale=d["time_scale"], domain=domain)
                 except ValueError as exc:
                     if not report["blockers"]:
                         block(domain.name, "flow", str(exc))
@@ -1056,8 +1444,4 @@ def bake_domain(context, domain, engine):
         offset = d["cache_frame_offset"]
         return install_volume(scene, domain, folder/"dust_0000001.vdb", first+offset, last+offset), report_path
     finally:
-        try:
-            go_to(scene, original[0], subframe=original[1])
-        finally:
-            if visible:
-                modifier.show_viewport = True
+        restored()

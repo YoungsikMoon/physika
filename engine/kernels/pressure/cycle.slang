@@ -241,27 +241,9 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
         levelPass(p.op,p.mode>>1,p.mode&1,lane,p.count);
         return;
     }
-    if(p.op==19) {
-        // A sealed component has no atmospheric reference. Choose its
-        // minimum as gauge before enforcing unilateral pressure so a
-        // constant offset cannot change a single pressure difference.
-        if(lane>=p.count) return;
-        uint seed=p.base+lane;
-        if((order[meta+seed]&0x40000000u)==0) return;
-        float low=x[seed];
-        uint left=p.mode;
-        for(uint j=children1[seed];j!=none;j=children1[j],--left) {
-            if(roomOverrun(j,left,p.mode)) return;
-            low=min(low,x[j]);
-        }
-        left=p.mode;
-        for(uint j=seed;j!=none;j=children1[j],--left) {
-            if(roomOverrun(j,left,p.mode)) return;
-            x[j]-=low;
-        }
-        return;
-    }
-    if(p.op==9 || p.op==14) {
+    // Only a residual replacement clears the previous PCG dot product.
+    if(p.op==19 && (scalars[2]!=0 || scalars[0]!=0)) return;
+    if(p.op==9 || p.op==14 || p.op==19) {
         if(lane>=p.count) return;
         uint seed=p.base+lane;
         if((order[meta+seed]&0x40000000u)==0) return;
@@ -376,10 +358,11 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
                 if(p.base==0) scalars[1]=pair.y>0?pair.x/pair.y:0;
                 else {
                     // Leave margin below the projected relative L2 limit of 1e-4.
+                    if(scalars[3]==0) scalars[5]=pair.y;
+                    else scalars[6]=pair.y;
                     scalars[3]+=1;
                     scalars[4]=pair.x;
-                    scalars[5]=pair.y;
-                    if(pair.x<=2.5e-9*pair.y) scalars[2]=1;
+                    if(pair.x<=2.5e-9*scalars[5]) scalars[2]=1;
                 }
             } else if(p.base==0) {
                 scalars[1]=scalars[0]>0?pair.x/scalars[0]:0;
@@ -410,7 +393,15 @@ void pressure_cycle(uint3 tid:SV_DispatchThreadID) {
                 // Normalize before squaring. Even representable velocities
                 // can have a squared norm below the FP32 range.
                 float scale=asfloat(stats[2]);
-                pair=float2(value-ax,value);
+                // The RHS norm is invariant. After the first cycle use its
+                // reduction lane for the recursive residual instead.
+                pair=float2(value-ax,scalars[3]==0?value:r[j]);
+                // Keep conjugacy unless the last recursive residual was
+                // negligible even relative to the measured residual.
+                if((uint(scalars[3])+1)%p.mode==0 && scalars[6]<=2.5e-9*scalars[4]) {
+                    r[j]=pair.x;
+                    if(j==0) scalars[0]=0;
+                }
                 if(scale>0) pair/=scale;
                 pair*=pair;
             }

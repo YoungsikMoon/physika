@@ -7,6 +7,7 @@
 #include "solvers/smoke/module.h"
 #include "solvers/liquid/module.h"
 #include "solvers/rigid/solver.h"
+#include "solvers/rigid/response.h"
 #include <chrono>
 #include <numeric>
 #include <sstream>
@@ -107,7 +108,9 @@ void validate_sample(const Table &t) {
     ordered(t.get<Id>("id"));
   size_t i = 0;
   for (auto &c : t.schema().columns) {
-    if (c.type == Type::f32 && c.name != "break_force") {
+    // Joint limits that allow infinity are checked with the motor flags in joints().
+    if (c.type == Type::f32 && c.name != "break_force" &&
+        !(t.schema().name == "rigid.joint" && c.name == "rigid.motor_impulse")) {
       auto values = static_cast<const float *>(t.data(i));
       for (size_t j = 0; j < size_t(t.count()) * c.lanes; ++j)
         check(std::isfinite(values[j]), c.name);
@@ -163,6 +166,7 @@ void collision(PieceSetup &b, const Assets &assets, Hash hash, std::set<Hash> &p
 struct Rigid final : Module {
   Order pieces, links;
   std::vector<uint32_t> tracked, sorted;
+  bool parented=false;
   std::vector<float> forces;
   std::map<int, std::vector<std::pair<uint32_t, float>>> force_samples;
 
@@ -196,14 +200,6 @@ struct Rigid final : Module {
       solver->pressure(index,body.impulse,body.moment,body.closing,body.magnitude,
                        blast.linear,blast.angular);
     }
-  }
-  void finish_interval(Generation &g) override {
-    if (liquids.empty() || !solver->settings().dt) return;
-    apply_pressure(liquids,g.serial&1,{});
-    // Positions and knots describe the completed sweep. Publish the
-    // corrected velocities and activation state before checkpointing.
-    motion(g.tables.at("pieces"),0,0);
-    if (g.tables.count("impact.poses")) shard_velocities(g.tables.at("impact.poses"));
   }
   bool skip_gas = false;
   bool needs_host = false;
@@ -301,7 +297,7 @@ struct Rigid final : Module {
       if (angular) std::copy_n(m.w.data(),3,angular+3*i);
     }
   }
-  void publish_shards(Context &);
+  void publish_shards(Context &,bool final);
   struct ShardKnot {
     physika::Frame poses;
     size_t live;
@@ -339,11 +335,17 @@ struct Rigid final : Module {
     }
   }
   void publish(Context &);
-  void motion(Table &, uint32_t offset, float frac, int tick = -1);
+  void motion(Table &, uint32_t offset, float frac, std::optional<int> tick = -1, bool rebase = false);
   RigidSetup setup;
   void admit(const Intent &) override;
   void init(Context &) override;
   StepResult step(Context &, const Tick &) override;
+  size_t liquid_domains() const override { return liquids.size(); }
+  bool drift(Context &,const Tick &) override;
+  int completed_steps=0;
+  double elapsed=0,until=0;
+  std::vector<size_t> live_roots;
+  void advance_to(Context &,const Tick &,int);
   uint64_t retained() const override {
     uint64_t bytes=waves.capacity()*sizeof(rigid::Solver::Front);
     for (auto& w:waves) bytes+=w.open.capacity()*sizeof(rigid::Solver::Beam);
@@ -443,8 +445,10 @@ void Rigid::bodies(const Intent &in, RigidSetup &scene) {
     b.xf = transform(p + 3 * r, q + 4 * r, scale + 3 * r);
     if (parent[r])
       b.parent = pieces.index(parent[r]);
-    if (b.kinematic)
+    if (b.kinematic) {
       tracked.push_back(i);
+      parented |= b.parent>=0;
+    }
     if (b.recorded())
       ++recorded;
     if (b.kinematic || b.recorded())
@@ -558,7 +562,7 @@ void Rigid::joints(const Table &t, std::vector<LinkSetup> &out, Changes *change)
     for (int k = 0; k < 2; ++k) {
       auto j = 2 * r + k;
       check(motors[j] <= 1 && std::abs(velocity[j]) <= coordinate_limit && impulse[j] >= 0 &&
-                impulse[j] <= coordinate_limit,
+                (impulse[j] <= coordinate_limit || (c.type == "MOTOR" && motors[j] && std::isinf(impulse[j]))),
             "invalid motor");
       c.motors[k] = {motors[j], velocity[j], impulse[j]};
     }
@@ -836,7 +840,7 @@ Changes Rigid::inputs(Context &ctx) {
   return changes;
 }
 
-void Rigid::motion(Table &t, uint32_t offset, float frac, int tick) {
+void Rigid::motion(Table &t, uint32_t offset, float frac, std::optional<int> tick,bool rebase) {
   auto p = t.get<float>("P", 3), q = t.get<float>("orient", 4);
   auto v = t.get<float>("v", 3), w = t.get<float>("w", 3);
   bool knot = frac > 0;
@@ -850,7 +854,8 @@ void Rigid::motion(Table &t, uint32_t offset, float frac, int tick) {
   for (size_t j = 0; j < n; ++j) {
     auto i = knot ? sorted[j] : j;
     auto row = knot ? j * (solver->settings().substeps - 1) + offset : pieces.rows[i];
-    auto m = solver->motion(i, tick);
+    if (rebase && !solver->mobility(i).inverseMass) continue;
+    auto m = tick ? solver->motion(i, *tick) : solver->predict(i,knot ? frac : 1);
     std::copy_n(m.pose.data(), 3, p + 3 * row);
     std::copy_n(m.pose.data() + 3, 4, q + 4 * row);
     std::copy_n(m.v.data(), 3, v + 3 * row);
@@ -868,9 +873,21 @@ void Rigid::motion(Table &t, uint32_t offset, float frac, int tick) {
   }
 }
 
-void Rigid::publish_shards(Context &ctx) {
+void Rigid::publish_shards(Context &ctx,bool final) {
   auto &g = ctx.next;
   auto births = solver->births();
+  if (!final && births.empty()) return;
+  // The rebuilt sweep starts a fresh correction bound for all receivers.
+  // Rebase moving pieces too, retaining the full-tick keyed endpoints.
+  if (!final) {
+    motion(g.tables.at("pieces"),0,0,-1,true);
+    // Rebased mobile endpoints hold the contact pose. Keep the
+    // remaining keyed arc, and hold only the free bodies at the cut.
+    auto &knots=g.tables.at("knots");
+    int steps=solver->settings().substeps;
+    if(knots.count()) for(int j=completed_steps-1;j<steps-1;++j)
+      motion(knots,j,float(j+1)/steps,-1,true);
+  }
   auto poses = solver->shards();
   auto table = [&](const char *name, size_t n) -> Table & {
     auto &t = g.tables.at(name);
@@ -878,19 +895,28 @@ void Rigid::publish_shards(Context &ctx) {
     t.resize(count(n));
     return t;
   };
-  size_t nv = 0, nf = 0;
+  // A water tick may have several fracture boundaries. Append topology
+  // once per birth, and replace just the live pose roster at each cut.
+  auto prior=[&](const char *name) -> size_t {
+    return !liquids.empty() && ctx.previous ? g.tables.at(name).count() : 0;
+  };
+  size_t base=prior("impact.births"),vi=prior("impact.vertices"),fi=prior("impact.faces");
+  size_t nv=vi,nf=fi;
   for (auto &b : births) {
     nv += b.solid->xyz.size()/3;
     nf += b.solid->source.size();
   }
-  auto &t = table("impact.births",births.size());
+  auto &t = table("impact.births",base+births.size());
   auto &v = table("impact.vertices",nv);
   auto &f = table("impact.faces",nf);
   auto &p = table("impact.poses",poses.size());
-  size_t vi = 0, fi = 0;
   std::map<Stream,uint64_t> next;
-  for (size_t i = 0; i < births.size(); ++i) {
-    auto &b = births[i];
+  for (size_t i=0;i<base && !births.empty();++i) {
+    auto id=t.get<Id>("id")[i];
+    next[stream(id)]=sequence(id)+1;
+  }
+  for (size_t i=base;i<base+births.size();++i) {
+    auto &b = births[i-base];
     auto &s = *b.solid;
     auto root = pieces.ids.at(b.root);
     auto parent = b.parent == b.root ? root : shard_id(b.parent);
@@ -914,7 +940,7 @@ void Rigid::publish_shards(Context &ctx) {
   }
   // Include the final departing sample and first child sample at the same
   // substep boundary. The playback table still contains only live endpoints.
-  if (g.tables.count("impact.motion")) {
+  if (final && g.tables.count("impact.motion")) {
     size_t samples=root_samples.size();
     for (auto &path:paths) samples+=path.poses.size();
     auto &motion=table("impact.motion",samples);
@@ -946,7 +972,7 @@ void Rigid::publish_shards(Context &ctx) {
 }
 
 void Rigid::publish(Context &ctx) {
-  if (ctx.next.tables.count("impact.births")) publish_shards(ctx);
+  if (ctx.next.tables.count("impact.births")) publish_shards(ctx,true);
   auto &g = ctx.next;
   int k = int(g.tick.k);
   this->tick = k;
@@ -1153,6 +1179,80 @@ StepResult Rigid::step(Context &ctx, const Tick &tick) {
   poses(ctx, nullptr);
   int k = int(tick.k);
   solver->sample_inputs(k, inputs(ctx));
+  solver->begin_frame(k - 1);
+  std::copy_n(solver->settings().gravity,3,ctx.next.gravity.begin());
+  // The liquid prediction must already include the committed gas and blast loads.
+  if (solver->settings().dt && !gas.empty())
+    apply_pressure(gas,ctx.previous->serial&1,pending);
+  ctx.gravity=ctx.next.gravity;
+  if(!liquids.empty()) {
+    // Applied loads and blast impulses arrive during drift, after the
+    // free sweep. They can drive a body into a previously distant wall.
+    bool driven=ctx.inputs.count("rigid.load") || !pending.empty() || !waves.empty();
+    auto steps=rigid::waterSteps(*solver,pieces.ids.size(),driven ||
+        ctx.previous->tables.at("links").count() || ctx.next.tables.count("impact.births"),ctx.info.collider_h);
+    for(auto &grid:liquids) {
+      grid->boundary=0;
+      grid->substeps=steps;
+      grid->drifts=solver->settings().substeps/steps;
+      grid->intervals.clear();
+    }
+  }
+  completed_steps=0;
+  if(liquids.empty()) drift(ctx,tick);
+  else {
+    auto &dst=ctx.next.tables.at("pieces");
+    auto &src=ctx.previous->tables.at("pieces");
+    dst.resize(src.count());
+    for(auto &c:dst.schema().columns)
+      std::memcpy(dst.data(dst.index(c.name)),src.data(src.index(c.name)),src.count()*c.stride());
+    motion(dst,0,0,std::nullopt);
+    if(solver->settings().dt)
+      ctx.grow(ctx.next.tables.at("knots"),count(sorted.size()*(solver->settings().substeps-1)));
+    // The slot can have births and motion from an older generation.
+    // Only the already-live shards participate in the prediction.
+    for(auto name:{"events","event_sites","knots","impact.births","impact.vertices","impact.faces","impact.motion"})
+      if(auto it=ctx.next.tables.find(name);it!=ctx.next.tables.end()) it->second.resize(0);
+    if(solver->settings().dt && parented) {
+      auto &knots=ctx.next.tables.at("knots");
+      int steps=solver->settings().substeps;
+      knots.resize(count(sorted.size()*(steps-1)));
+      for(int j=0;j<steps-1;++j)
+        motion(knots,j,float(j+1)/steps,std::nullopt);
+    }
+    if(ctx.next.tables.count("impact.poses")) {
+      auto &p=ctx.next.tables.at("impact.poses");
+      auto &prev=ctx.previous->tables.at("impact.poses");
+      ctx.grow(p,prev.count());
+      p.resize(prev.count());
+      for(uint32_t j=0;j<p.count();++j) {
+        auto id=prev.get<Id>("id")[j];
+        p.get<Id>("id")[j]=id;
+        auto m=solver->predict(piece_index(id));
+        std::copy_n(m.pose.data(),3,p.get<float>("P",3)+3*j);
+        std::copy_n(m.pose.data()+3,4,p.get<float>("orient",4)+4*j);
+      }
+      shard_velocities(p);
+    }
+    ctx.next.knot_h=0;
+    solver->prepare_water(0);
+  }
+  return {};
+}
+
+bool Rigid::drift(Context &ctx,const Tick &tick) {
+  bool more=!liquids.empty() && liquids.front()->boundary+1<liquids.front()->substeps;
+  int steps=solver->settings().substeps;
+  advance_to(ctx,tick,more ? completed_steps+steps/int(liquids.front()->substeps):steps);
+  if(more) {
+    solver->prepare_water(completed_steps);
+    if(ctx.next.tables.count("impact.births")) publish_shards(ctx,false);
+    for(auto &grid:liquids) ++grid->boundary;
+  } else publish(ctx);
+  return more;
+}
+void Rigid::advance_to(Context &ctx,const Tick &tick,int target) {
+  int k=int(tick.k);
   HostSampler host = [&](int tick, size_t i, const auto &p) {
     std::vector<std::array<float, 4>> out(p.size());
     check(bool(ctx.host_field), "host field callback");
@@ -1162,49 +1262,49 @@ StepResult Rigid::step(Context &ctx, const Tick &tick) {
       ctx.host_field(request, p.front().data(), p.size(), out.front().data());
     return out;
   };
-  solver->begin_frame(k - 1);
-  std::copy_n(solver->settings().gravity,3,ctx.next.gravity.begin());
   // Use scene-relative clock endpoints with one rounding per boundary.
   // Accumulating rounded dt can move ignition across a substep boundary.
   auto& origin=ctx.intent.clock.start();
-  bool fronts=!pending.empty() || std::any_of(gas.begin(),gas.end(),
-      [](const auto& g) { return !g->outlets.empty(); });
-  double elapsed=fronts ? tick.boundary(origin,0,1) : 0;
-  double until=fronts ? tick.boundary(origin,1,1) : 0;
-  // Gas and blast arrivals are carried over from the committed interval.
-  if (solver->settings().dt && !gas.empty()) {
-    apply_pressure(gas,ctx.previous->serial&1,pending);
-    if (waves.empty()) decltype(pending){}.swap(pending);
-    else pending.clear();
-  }
-  decltype(paths){}.swap(paths);
-  path_bytes = 0;
   int steps = solver->settings().substeps;
   ctx.subdivisions = steps;
   std::copy_n(solver->settings().gravity, 3, ctx.gravity.begin());
   auto &knots = ctx.next.tables.at("knots");
   // Record the full trajectory when a volume consumes the moving solids.
   auto n = (ctx.intent.records.empty() && !ctx.info.pose_h) || !solver->settings().dt ? 0 : count(sorted.size() * (steps - 1));
-  ctx.grow(knots, n);
-  knots.resize(n);
-  root_samples.clear();
-  std::vector<size_t> live;
-  if (ctx.next.tables.count("impact.births") && (!ctx.intent.records.empty() || ctx.info.pose_h)) {
-    path_bytes=uint64_t(steps+1)*impact_roots.size()*sizeof(Sample);
-    sample_shards(ctx.remaining + ctx.charged);
-    root_samples.reserve(size_t(steps+1)*impact_roots.size());
-    for (auto i:impact_roots) {
-      auto m=solver->motion(i,-1);
-      if (m.alive) {
-        live.push_back(i);
-        root_samples.push_back({pieces.ids[i],0,m.pose,{m.v,m.w}});
+  auto &live=live_roots;
+  if(!completed_steps) {
+    bool fronts=!pending.empty() || std::any_of(gas.begin(),gas.end(),
+        [](const auto& g) { return !g->outlets.empty(); });
+    elapsed=fronts ? tick.boundary(origin,0,1) : 0;
+    until=fronts ? tick.boundary(origin,1,1) : 0;
+    // Gas and blast arrivals are carried over from the committed interval.
+    if (solver->settings().dt && !gas.empty()) {
+      if (waves.empty()) decltype(pending){}.swap(pending);
+      else pending.clear();
+    }
+    decltype(paths){}.swap(paths);
+    path_bytes = 0;
+    if(liquids.empty()) ctx.grow(knots, n);
+    root_samples.clear();
+    live.clear();
+    if (ctx.next.tables.count("impact.births") && (!ctx.intent.records.empty() || ctx.info.pose_h)) {
+      path_bytes=uint64_t(steps+1)*impact_roots.size()*sizeof(Sample);
+      sample_shards(ctx.remaining + ctx.charged);
+      root_samples.reserve(size_t(steps+1)*impact_roots.size());
+      for (auto i:impact_roots) {
+        auto m=solver->motion(i,-1);
+        if (m.alive) {
+          live.push_back(i);
+          root_samples.push_back({pieces.ids[i],0,m.pose,{m.v,m.w}});
+        }
       }
     }
+    if (!ctx.intent.records.empty() || ctx.info.pose_h)
+      ctx.next.knot_h = 0;
   }
-  if (!ctx.intent.records.empty() || ctx.info.pose_h)
-    ctx.next.knot_h = 0;
+  knots.resize(n);
   float start = ctx.intent.programs.empty() ? 0 : ctx.intent.clock.at(k-1).time.seconds();
-  for (int j = 0; j < steps; ++j) {
+  for (int j = completed_steps; j < target; ++j) {
     for (auto& g:gas) {
       if (g->outlets.empty() || g->start<elapsed || g->start>=until) continue;
       auto boundary=[&](int i) { return tick.boundary(origin,i,steps); };
@@ -1220,7 +1320,64 @@ StepResult Rigid::step(Context &ctx, const Tick &tick) {
     }
     if (!waves.empty()) ctx.account(retained()+solver->blast_count()*sizeof(rigid::Solver::Pose));
     auto prior=waves.empty() ? std::vector<rigid::Solver::Pose>{} : solver->blast_poses();
-    solver->step(k - 1, j, host, start);
+    // Split timed sweep impulses around Jolt integration to preserve
+    // both the free displacement and the final momentum.
+    struct Hit { size_t piece; Vec3 impulse, torque, arm; };
+    std::vector<Hit> hits;
+    if(solver->settings().dt) for(auto &grid:liquids) {
+      int n=int(grid->intervals.size());
+      for(int u=j*n/steps;u*steps<(j+1)*n;++u) {
+        float share=rigid::waterShare(j,steps,u,n);
+        for(auto r:grid->intervals[u]) {
+          for(int a=0;a<3;++a) {
+            r.impulse[a]*=share;
+            r.moment[a]*=share;
+          }
+          solver->pressure(piece_index(r.id),{},{},0,0,r.impulse,r.moment);
+        }
+      }
+      size_t count=grid->hits.size()/grid->drifts;
+      if(!count) continue;
+      auto part=grid->hits.begin()+(j%grid->drifts)*count;
+      using Row=rigid::Mobility::Row;
+      if(std::none_of(part,part+count,[](auto &r) { return r.total!=Row{} || r.late!=Row{}; })) continue;
+      // Project the late part as one load. A wet body can accelerate
+      // dry joint partners even when they receive no direct impulse.
+      std::vector<rigid::Mobility> bodies;
+      std::vector<Row> free;
+      for(size_t i=0;i<count;++i) {
+        bodies.push_back(solver->mobility(piece_index(part[i].id)));
+        free.push_back(part[i].late);
+      }
+      free=rigid::Response(bodies).freePart(free);
+      for(size_t i=0;i<count;++i) {
+        auto index=piece_index(part[i].id);
+        Hit hit{index,{},{},bodies[i].arm};
+        Vec3 impulse{},moment{};
+        for(int a=0;a<3;++a) {
+          hit.impulse[a]=float(free[i][a]);
+          hit.torque[a]=float(free[i][a+3]);
+          impulse[a]=float(part[i].total[a]-free[i][a]);
+          moment[a]=float(part[i].total[a+3]-free[i][a+3]);
+        }
+        solver->pressure(index,{},{},0,0,impulse,moment);
+        if(hit.impulse!=Vec3{} || hit.torque!=Vec3{}) hits.push_back(hit);
+      }
+    }
+    auto land=[&](rigid::Solver &world) {
+      for(auto &hit:hits) {
+        // The group arm below is added again by Glue::pressure at the
+        // replay pose. Transport the sampled moment to that reference.
+        auto arm=world.mobility(hit.piece).arm;
+        for(int a=0;a<3;++a) arm[a]=hit.arm[a]-arm[a];
+        for(int a=0;a<3;++a) {
+          int b=(a+1)%3,c=(a+2)%3;
+          hit.torque[a]+=arm[b]*hit.impulse[c]-arm[c]*hit.impulse[b];
+        }
+        world.pressure(hit.piece,{},{},0,0,hit.impulse,hit.torque);
+      }
+    };
+    solver->step(k - 1, j, host, start, {}, land);
     if (!waves.empty()) {
       // Index loads by the same stable piece slots used for the poses.
       // Charge both vectors before growth, including newly born shards.
@@ -1261,8 +1418,10 @@ StepResult Rigid::step(Context &ctx, const Tick &tick) {
     if (n && j + 1 < steps)
       motion(knots, j, float(j + 1) / steps);
   }
-  publish(ctx);
-  return {};
+  // A partial replay without predicted knots is private until the
+  // last boundary. Table::resize preserves the already written rows.
+  if(target<steps && !parented) knots.resize(0);
+  completed_steps=target;
 }
 std::string Rigid::diagnostics() const {
   if (!solver)
@@ -1450,6 +1609,8 @@ struct DebrisModule final : Module {
       auto limit = ctx.remaining + retained();
       bool started = false;
       for (int j = 0; j < s.substeps; ++j) {
+        auto pathBytes=trails ? trails->capacity()*sizeof(debris::Trail) : 0;
+        population->emit(groups[j], k-1, birth, limit-pathBytes);
         if (population->size()) {
           if (!started) {
             colliders(rigid, j ? g : *ctx.previous, j ? j-1 : -2, poses);
@@ -1468,8 +1629,6 @@ struct DebrisModule final : Module {
           }
           population->advance(j, poses, motion, trails.get());
         }
-        auto pathBytes=trails ? trails->capacity()*sizeof(debris::Trail) : 0;
-        population->emit(groups[j], k-1, birth, limit-pathBytes);
       }
     }
   }
@@ -1485,20 +1644,26 @@ void add_modules(std::vector<std::unique_ptr<Module>> &modules, const Intent &in
   modules.push_back(std::move(rigid));
   auto chips = std::make_unique<DebrisModule>(source);
   auto& population = *chips;
-  modules.push_back(std::move(chips));
+
   auto receiver = [&]() {
     auto feedback = std::make_shared<smoke::Feedback>();
     feedback->local_center=[&source](Id id) {
       return source.solver->local_center(source.piece_index(id));
     };
 
+    feedback->mobility=[&source](Id id) {
+      return source.solver->mobility(source.piece_index(id));
+    };
     return feedback;
   };
   size_t liquid_index=0;
   for (auto &r:in.records) if (r.kind=="liquid") {
-    source.liquids.push_back(receiver());
+    auto grid=receiver();
+    if(!source.liquids.empty()) grid->preceding=source.liquids.back().get();
+    source.liquids.push_back(grid);
     modules.push_back(liquid::create(r,"liquid."+std::to_string(liquid_index++),source.liquids.back()));
   }
+  modules.push_back(std::move(chips));
   if (skip_gas) return;
   auto add_gas = [&](const Record& r, std::string name) {
     auto feedback = receiver();

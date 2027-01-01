@@ -1,8 +1,69 @@
 # What it can't do
 
-What we refuse, what we do worse than Blender, and what isn't there yet, for [cloth](cloth.md), [soft bodies](soft-body.md) and [hair](hair.md)
-in Blender, and [one thing about smoke on a Mac](#smoke-and-fire-on-a-mac). When the button refuses something it says so in words and changes nothing. What it doesn't say is what you
-should read here.
+See the limits for [water](#water), [cloth](cloth.md), [soft bodies](soft-body.md)
+and [hair](hair.md) in Blender. Some settings stop a bake. Other problems
+only show up in the picture.
+
+## Water
+
+* **Foam.** A patch of foam can look glassy, especially up close. Check
+  the last part of the wave as well as the breaking crest.
+* **Long folder names on Windows.** A water bake can fail when the path of
+  the project folder is longer than about 140 characters. Move the project
+  to a shorter folder.
+* **Another drive on Windows.** With `physika bake`, a file delivered to
+  another drive than its project can't find its water. Deliver on the same
+  drive.
+* **Fine lines and rings.** Shallow water that runs fast over the floor of
+  the domain can show fine parallel lines for about half a second. The first
+  splash off a box can leave in a few separate rings. Both showed in our
+  flood scene with crates at Standard.
+* **Deforming walls.** The drawn water surface uses the starting shape of a passive rigid body and can cut into it as it deforms. Move or rotate the whole wall if possible.
+* **Python export.** USD and Alembic export require a take with one clock span and a positive time step. In Blender, keep **Rigid Body World → Speed** constant.
+* **Thin walls.** Glasses, bowls and mugs held water in our tests even
+  when the wall was thinner than one cell. With coarse cells the drawn
+  surface can briefly stick through a wall by a few millimetres. Keep the
+  [domain close around the vessel](water.md#choosing-quality).
+* **Boxes on the floor.** A box sitting flush on the floor can stay there
+  as the tank fills. Water reaches the edges but leaves the middle
+  of the underside dry. Start a light box in the water with room beneath
+  it, or drop it into a filled tank. If you use supports, keep a gap at
+  least two cells high open until the box lifts. A gap two cells high
+  worked in our filling test, though the box lifted late. Small gaps of
+  1 and 5 mm did not lift the box with 50 mm cells.
+* **Gaps and slots.** An opening narrower than about one cell can let
+  through too little water or none at all. Try a smaller cell.
+* **Smallest detail.** Cell width can range from 0.1 mm to 1 m. Sheets
+  thinner than a cell can merge or disappear. Spray can be smaller than a
+  cell. Its sizes are statistical. Drops up to 0.2 mm in diameter contribute
+  to mist where there is room for it. This is a drawing threshold. There
+  is no setting for the smallest drop.
+* **Surface tension.** Physika has no adjustable surface tension. With
+  **Diffusion** on, a nonzero **Surface Tension** stops a domain bake.
+  Keep Mantaflow if the shot depends on that control.
+* **Repeat bakes.** Small differences can appear when you bake the same
+  scene again. Keep the finished [water folders](bake-with-physika.md#moving-a-liquid-bake)
+  if a shot must match exactly.
+* **Graphics hardware.** Water uses Vulkan on Linux and Windows and Metal
+  on a Mac with an Apple chip. We tested water on Linux with an NVIDIA L4
+  and on a Mac with Apple graphics. On Windows we tested only software
+  Vulkan, without a graphics card. We welcome [reports from Windows users
+  with graphics cards](https://github.com/voyager-so/physika/issues).
+
+### Water level in a glass and a bowl
+
+We used a 1 m domain and measured the water depth at the centre after
+the pour. The expected depth comes from the amount of water inside the
+vessel. A little water stayed in the dispenser.
+
+| Vessel | Wall | Starting water | Quality | Expected depth | Drawn depth |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Glass, 10 cm across | 2.5 mm | 0.4 L | Fast | 56.2 mm | 57.3 mm |
+| Same glass | 2.5 mm | 0.4 L | Standard | 56.2 mm | 55.7 mm |
+| Bowl, 20 cm across | 3 mm | 0.8 L | Fast | 56.8 mm | 57.6 mm |
+
+See also [EEVEE depth and masks](#water-in-eevees-depth-and-mask-passes)
+and [baking beside rigid bodies](#blender-can-crash-beside-rigid-bodies).
 
 ## Where Blender's own bake is the better choice
 
@@ -11,7 +72,7 @@ should read here.
 * **Small cloth on a Mac.** Under some 4,000 points Blender is mostly done sooner there, often several times.
 * **Cushions sewn from two flat pieces.** Creases can stay in ours where Blender's gets smooth. A pillow with a low Pressure
   goes flat when it falls on an edge, in Blender as well: raise [Pressure](cloth.md#pressure), the panel suggests how far.
-* **Computers without a [supported card](cloth.md#which-computer-it-needs).** AMD and Intel graphics and Intel Macs can't compute it at all.
+* **Cloth on computers without a [supported card](cloth.md#which-computer-it-needs).** AMD and Intel graphics and Intel Macs cannot run the cloth solver on the GPU.
 * **What is refused below**, if you need it.
 
 ## Cloth that looks wrong without a word
@@ -145,18 +206,36 @@ With **Disk Cache** on, choose the name before you bake. A change while the bake
 
 ## Blender can crash beside rigid bodies
 
-**Save before you bake** cloth, a soft body or hair in a scene that has a rigid body, active or passive, with Collision or with a shape that changes. Blender can crash then while the bake begins, in 4.5 as well as in 5.2, and what isn't saved is lost.
-The fault is Blender's own: it rebuilds its rigid body world without waiting for the mesh of the body, and crashes there without Physika, too. During our bakes it happens more often. In our tests with one small active body it was about one bake of cloth or a soft body in 200 in Blender 5.2, and one of particle hair in 45 in Blender 4.5. Physika 0.4.0 has it, too.
+**Save before baking and check the rigid bodies afterwards.** Blender can rebuild its rigid body world before it finishes updating a body's mesh. This can happen even without Physika. Blender may quit or a body may briefly lose its collision shape and take a different path. Baking the rigid bodies first or choosing **Base** as the collision source doesn't rule this out.
 
-Joints and a busy machine can make the crash much more frequent. On an M2 Mac running several Blenders at once, 7 of 8 sessions baking a sheet beside jointed bodies crashed within 10 rounds even with **Source** set to **Base**, and all 8 sessions without a bake finished (Blender 4.5.18 and 5.2.1, Physika 0.4.2 and 0.5.0).
+From Physika 0.6.0, cloth, soft body, hair and particle bakes automatically change the order of work on the second frame of the rigid body cache. Physika briefly adds an empty metaball with a force field of strength zero. In Blender 4.5.18 and 5.2.1 this delays the rebuild until parallel mesh updates finish. Scripts that run on a frame change can see this temporary object.
 
-**Look at your rigid bodies after the bake, also when nothing crashed.** The same fault can leave a body without its collision shape for a moment. Then it moves differently, and so does what it touches, without a word. In a hard test, a stack of boxes and a ball on a slope beside hair in Blender 4.5,
-that was so in 38 of 542 bakes, and one box was up to 30 cm off.
+Only the second frame is protected. If you change the collision shape or margin of an animated body, Blender can rebuild that shape on later frames too, without waiting for its mesh. On macOS this crashed Blender repeatedly while a water bake sampled the scene. From Physika 0.6.0, a water bake leaves out Blender's own rigid body preview when nothing in the scene needs it. It still runs, and can still crash, if an active body is animated or if another object follows a body that floats in the water, for example through a parent, a driver or Geometry Nodes. Save before such a bake. In a script, write these settings only when they really change.
 
-Baking the rigid bodies first doesn't prevent the crash. Set **Source** to **Base** on every rigid body, active and passive, in Physics Properties → Rigid Body → Collisions. Blender shows it for the shapes Convex Hull and Mesh. The collision shape is then that of the mesh without its modifiers and shape keys.
-It doesn't rule the crash out, as Blender still reads the size of every body: beside one falling box there was none in 120 runs of 12 bakes each, of cloth in 5.2 and of hair in 4.5, but in a test with many such scenes 2 of 15 Blenders crashed on a Mac.
-In a short M2 repeat with the jointed scene and Physika 0.5.0, **Base** had fewer crashes than **Deform** in Blender 4.5.18 (0 of 2 sessions versus 1 of 2) and the same count in Blender 5.2.1 (1 of 2 each).
-To rule it out, start Blender with `--debug-depsgraph-no-threads` for the bake. That is slower. We are working on a way that needs nothing from you.
+In our Linux test, four Blenders ran at once. The scenes included a sheet beside two jointed boxes, particle hair and an emitter beside a falling box, and a soft body beside a box with an animated modifier. We compared every rigid body's position and rotation at each of 12 frames with playback without a bake.
+
+| Blender | Sessions that crashed before | Bakes with a wrong path before | Sessions that crashed with the change | Bakes with a wrong path with the change |
+| --- | ---: | ---: | ---: | ---: |
+| 4.5.18 | 2 of 40 | 88 of 579 | 0 of 140 | 0 of 4,200 |
+| 5.2.1 | 1 of 40 | 146 of 596 | 0 of 140 | 0 of 4,200 |
+
+This step can add time, especially in large scenes. In paired 12-frame tests it added less than 0.4% for cloth, soft bodies and hair. A 30-particle bake took about 17 ms instead of 15 ms. With 10,000 falling boxes, a 12-frame cloth bake took 1.2 to 1.8 seconds longer (18–25%).
+
+With **Time Stretching**, Blender can miss the exact time for rebuilding the world. With Old 100, New 83 and the rigid cache starting at frame 4, we measured 5.00000048 instead of 5. Neither Blender's rebuild nor Physika's change of order runs at that time.
+
+These tests don't rule out a crash in other scenes or on other machines. On an M2 Mac with Physika 0.4.2 and 0.5.0, 7 of 8 sessions baking beside jointed bodies crashed within 10 rounds. All 8 sessions without a bake finished.
+
+We repeated the test on that Mac with four Blenders at once, 24 sessions of up to 10 rounds with 0.5.0 and 24 with the change:
+
+| | 0.5.0 | With the change |
+|---|---:|---:|
+| Sessions that crashed | 10 of 24 | 4 of 24 |
+| of these, during a bake | 6 | 0 |
+| Finished bakes with a wrong path | 61 of 171 | 0 of 216 |
+
+All four remaining crashes came in ordinary playback before or after a bake, while Blender rebuilt its rigid body world and read a mesh that wasn't ready. All four were in scenes with **Source** set to **Deform**. The change protects only the bake itself, so save first.
+
+On Linux, Blender still reported missing collision shapes during ordinary playback after a bake. A collision mesh that depends on a metaball can also be delayed until the same stage as the rebuild. The change doesn't prevent the [separate crash when clearing a scene with a joint](#blender-can-crash-when-clearing-a-scene-with-a-rigid-body-joint).
 
 ## Blender can crash when clearing a scene with a rigid body joint
 
@@ -185,11 +264,23 @@ a cloth, soft body, hair or particle bake. The [crash beside rigid bodies](#blen
 **Two scenes that share the same rigid bodies** can crash Blender 5.2, or make 4.5 hang when you quit, as soon as a body has changed and both have been played. That happens without Physika, too, and a bake beside such a body with a modifier behind Collision counts as such a change;
 in 4.5 bakes of 0.4.0 happened to get past it. Save first, or give each scene bodies of its own.
 
+## Water in EEVEE's depth and mask passes
+
+EEVEE leaves the default **Liquid water** material out of the **Cryptomatte Object** mask.
+The **Z** pass showed the water surface in our tests on Blender 4.5 and 5.2 with **Transparency Overlap**
+off, as Physika sets it. With overlap on, Z showed the floor behind the water.
+
+For a water mask, select the water, open **Material Properties → Settings → Surface** and change
+**Render Method** from **Blended** to **Dithered**. Render the mask separately if needed. Dithered can
+make the water dark and grainy, and some Z pixels can still show through to the floor.
+Switch back to **Blended** with **Transparency Overlap** off for the original picture.
+
 ## What Clear and a new bake delete besides Physika's own
 
 `v.clear()` and the **Clear** button delete the rigid body bake of the scene also if Blender made it and not Physika: in the file the two look the same.
 A [liquid study](liquid-study.md) by `v.bake_liquid` goes with the scene's other liquid on Clear, and with every `v.bake()`. Keep it in a scene or a file of its own.
 If the source of a liquid has a bake of its own, as a cloth or an emitter of particles, that goes too when you clear the first frame of the liquid, selected or by `v.clear(obj)`. Any other frame takes the liquid alone.
+Replaced liquid playback folders stay beside the project until you delete them.
 
 ## Smoke and fire on a Mac
 

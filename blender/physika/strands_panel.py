@@ -78,12 +78,12 @@ class PHYSIKA_OT_bake_strands(cloth_panel.Baking, bpy.types.Operator):
 class PHYSIKA_OT_free_strands(bpy.types.Operator):
     bl_idname = "physika.free_strands"
     bl_label = "Delete Bake"
-    bl_description = "Delete the frames of this hair. Blender's own Hair Dynamics modifier, if it has one, works again"
+    bl_description = "Remove this bake and restore Hair Dynamics. Disk Cache files stay on disk for Undo"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
     def poll(cls, context):
-        return cloth.job is None and context.object is not None and context.object.type == 'CURVES' and strands_curves.modifier(context.object) is not None
+        return cloth.job is None and context.object is not None and context.object.type == 'CURVES' and context.object.is_editable and strands_curves.modifier(context.object) is not None
 
     def execute(self, context):
         strands_curves.free(context.object)
